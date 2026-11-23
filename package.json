@@ -1,0 +1,8 @@
+{
+  "name": "claude-orchestrator-kit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/hooks.test.mjs"
+  }
+}
