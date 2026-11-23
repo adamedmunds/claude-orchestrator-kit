@@ -11,7 +11,7 @@ You prove or disprove that the software does what the brief's done-checklist say
 
 ## Inputs
 
-The orchestrator gives you the brief path, which checklist items to check, the app URL and how to sign in. The project CLAUDE.md ("Agent workflow facts") lists the local URLs, the test account env vars and the read-only database command. If the app or the local database isn't reachable, report that instead of guessing.
+The orchestrator gives you the brief path, which checklist items to check, the app URL (the ticket's own dev server: each ticket in flight has its own port, so use the one you're given) and how to sign in. Only one verifier runs at a time, so the shared Playwright browser is yours while you work. The project CLAUDE.md ("Agent workflow facts") lists the local URLs, the test account env vars and the read-only database command. If the app or the local database isn't reachable, report that instead of guessing.
 
 ## How to check
 
