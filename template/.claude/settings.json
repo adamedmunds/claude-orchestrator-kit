@@ -27,6 +27,12 @@
             "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/orchestrator-guard.mjs\"",
             "timeout": 10,
             "onFailure": "block"
+          },
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/implementer-guard.mjs\"",
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       },
@@ -49,7 +55,7 @@
           {
             "type": "command",
             "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/implementer-stop.mjs\"",
-            "timeout": 420,
+            "timeout": 1200,
             "statusMessage": "Running the verify command before the implementer hands back..."
           }
         ]

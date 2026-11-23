@@ -18,5 +18,11 @@
     }
   ],
   "verifyCommand": "npm run verify",
-  "maxVerifyBounces": 2
+  "maxVerifyBounces": 2,
+  "worktreesDir": ".claude/worktrees/",
+  "maxTickets": 3,
+  "worktreeCopy": [".env", ".env.local"],
+  "worktreeSetup": ["npm ci"],
+  "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
+  "branchPrefix": "feat/"
 }

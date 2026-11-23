@@ -11,6 +11,13 @@ export const DEFAULTS = {
   blockedCommands: [],
   verifyCommand: "npm run verify",
   maxVerifyBounces: 2,
+  // Parallel tickets: scripts/worktree.mjs and the orchestrator prompt.
+  worktreesDir: ".claude/worktrees/", // one worktree per ticket, inside the main checkout
+  maxTickets: 3, // tickets in flight at once (read by the orchestrator, not enforced)
+  worktreeCopy: [".env", ".env.local"], // gitignored files copied into a new worktree
+  worktreeSetup: ["npm ci"], // run in a new worktree; an entry may be { dir, command }
+  ticketPattern: "^[a-z][a-z0-9]*-\\d+$", // ticket keys, matched lowercased (e.g. abc-123)
+  branchPrefix: "feat/", // ticket branches are <branchPrefix><ticket>-<slug>
 };
 
 export function projectRoot(input) {

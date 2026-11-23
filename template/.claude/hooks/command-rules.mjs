@@ -1,24 +1,85 @@
 // The command guard's logic, kept separate from the hook entry point so it can
 // be tested directly. See command-guard.mjs for what is enforced.
-import { spawnSync } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import { branchOf, fromBashPath } from "./worktrees.mjs";
 
 /**
  * @param {string} command  the Bash or PowerShell command line
- * @param {string} cwd      where it runs (for the current branch)
+ * @param {string} cwd      where it starts running
  * @param {boolean} ps      true for the PowerShell tool
  * @param {object} config   loaded guard-config.json
+ * @param {number} depth    nesting of `bash -c` / `pwsh -Command` (internal)
+ * @param {string} home     the session's folder: a git command whose folder
+ *                          can't be known (a variable, or not a checkout) is
+ *                          judged by this folder's branch. Defaults to `cwd`.
  * @returns {{decision: "deny"|"ask", reason: string} | null}
  */
-export function check(command, cwd, ps, config, depth = 0) {
-  let branch; // looked up lazily, once
-  const current = () => (branch ??= currentBranch(cwd));
+export function check(command, cwd, ps, config, depth = 0, home = cwd) {
+  const branches = new Map(); // folder -> checked-out branch (null: not a checkout)
+  const branchAt = (dir) => {
+    const key = path.resolve(dir);
+    if (!branches.has(key)) branches.set(key, branchOf(key));
+    return branches.get(key);
+  };
+  return walk(command, cwd, ps, config, depth, home, branchAt);
+}
+
+// `dir` follows cd / Set-Location / pushd with literal paths, and is reset when
+// a ( ... ) subshell closes or on popd. null means unknown, in which case git
+// commands are judged by `home`.
+function walk(command, cwd, ps, config, depth, home, branchAt) {
+  let dir = cwd;
+  const subshells = [];
+  const pushed = [];
   let ask = null;
   for (const words of simpleCommands(command, ps)) {
-    const verdict = checkOne(words, current, ps, cwd, config, depth);
+    if (words === OPEN) {
+      subshells.push(dir);
+      continue;
+    }
+    if (words === CLOSE) {
+      if (subshells.length) dir = subshells.pop();
+      continue;
+    }
+    const nav = cdTarget(words, ps);
+    if (nav) {
+      if (nav.kind === "pop") dir = pushed.length ? pushed.pop() : null;
+      else {
+        if (nav.kind === "push") pushed.push(dir);
+        dir = nav.to === null || dir === null ? null : path.resolve(dir, nav.to);
+      }
+      continue;
+    }
+    const verdict = checkOne(words, dir, home, ps, config, depth, branchAt);
     if (verdict?.decision === "deny") return verdict;
     if (verdict) ask = verdict;
   }
   return ask;
+}
+
+// Git Bash writes Windows paths as /c/Users/...; PowerShell doesn't.
+const toPath = (p, ps) => (ps ? p : fromBashPath(p));
+// A folder we can't know before it runs: a variable, ~user, a glob, `cd -`.
+const unknowable = (p) => /[$`~*?]/.test(p) || p === "-";
+
+// cd / Set-Location / pushd / popd (and PowerShell aliases): what it does to
+// the folder, with the literal target or null when unknowable; null for any
+// other command.
+function cdTarget(words, ps) {
+  let w = dropRedirects(words);
+  while (w.length && LEAD.has(w[0].toLowerCase())) w = w.slice(1); // `if cd x; then`
+  if (!w.length) return null;
+  const c = w[0].toLowerCase();
+  if (["popd", "pop-location", "popl"].includes(c)) return { kind: "pop" };
+  const push = ["pushd", "push-location", "pushl"].includes(c);
+  if (!push && !["cd", "set-location", "sl", "chdir"].includes(c)) return null;
+  const args = w
+    .slice(1)
+    .filter((x) => !/^-(path|literalpath)$/i.test(x) && !/^-[PLe@]+$|^--$/.test(x));
+  const arg = args.length === 1 ? args[0].replace(/^~(?=[\\/]|$)/, os.homedir()) : null;
+  const to = arg !== null && !unknowable(arg) ? toPath(arg, ps) : null;
+  return { kind: push ? "push" : "cd", to };
 }
 
 const LEAD = new Set(
@@ -46,7 +107,10 @@ function dropRedirects(words) {
   return out;
 }
 
-function checkOne(words, current, ps, cwd, config, depth) {
+// Flags that carry on or abandon a stopped merge/cherry-pick/revert/am.
+const CONTROL = ["--abort", "--continue", "--skip", "--quit"];
+
+function checkOne(words, cwd, home, ps, config, depth, branchAt) {
   let w = dropRedirects(words);
   for (;;) {
     if (!w.length) return null;
@@ -65,7 +129,8 @@ function checkOne(words, current, ps, cwd, config, depth) {
         (x, i) => i > 0 && (x.toLowerCase() === flag || x.toLowerCase() === "-c"),
       );
       if (k !== -1 && w[k + 1] !== undefined) {
-        return check(w[k + 1], cwd, cmd === "pwsh" || cmd === "powershell", config, depth + 1);
+        const nestedPs = cmd === "pwsh" || cmd === "powershell";
+        return walk(w[k + 1], cwd ?? home, nestedPs, config, depth + 1, home, branchAt);
       }
     }
   }
@@ -116,18 +181,26 @@ function checkOne(words, current, ps, cwd, config, depth) {
     return null;
   }
 
-  // --- git push --------------------------------------------------------------
+  // --- git: pushes to a protected branch, commits and merges on one ----------
   if (cmd !== "git") return null;
   const protectedBranches = config.protectedBranches ?? [];
   if (!protectedBranches.length) return null;
-  const isProtected = (b) => protectedBranches.includes(b.replace(/^refs\/heads\//, ""));
-  const denyProtected = {
+  const isProtected = (b) => !!b && protectedBranches.includes(b.replace(/^refs\/heads\//, ""));
+  const denyPush = {
     decision: "deny",
     reason: `Never push to ${protectedBranches.join(" or ")}. Push the feature branch and open a PR.`,
   };
+  const denyCommit = (b) => ({
+    decision: "deny",
+    reason: `That would commit to ${b}. Ticket work goes on the ticket's branch in its worktree (\`git -C <worktree> ...\` or \`cd <worktree> && ...\`, with the literal path); the main checkout stays on ${b}.`,
+  });
 
   let i = 1;
+  let gitDir = cwd;
   while (i < w.length && w[i].startsWith("-")) {
+    if (w[i] === "-C" && w[i + 1] !== undefined)
+      gitDir =
+        gitDir === null || unknowable(w[i + 1]) ? null : path.resolve(gitDir, toPath(w[i + 1], ps));
     const takesValue = [
       "-C",
       "-c",
@@ -139,9 +212,41 @@ function checkOne(words, current, ps, cwd, config, depth) {
     ].includes(w[i]);
     i += takesValue ? 2 : 1;
   }
-  if (w[i] !== "push") return null;
-  const args = w.slice(i + 1);
-  if (args.some((x) => x === "--all" || x === "--mirror")) return denyProtected;
+  // The branch where this git command runs. If that folder is unknown (a
+  // variable) or not a checkout, judge by the session's folder instead.
+  let branch; // looked up lazily, once
+  const current = () =>
+    (branch ??= (gitDir === null ? null : branchAt(gitDir)) ?? branchAt(home) ?? "");
+
+  const sub = w[i];
+  const subArgs = w.slice(i + 1);
+  const control = subArgs.some((x) => CONTROL.includes(x));
+  if (["commit", "cherry-pick", "revert", "am"].includes(sub)) {
+    return !control && isProtected(current()) ? denyCommit(current()) : null;
+  }
+  if (sub === "merge") {
+    // Updating the branch from its upstream is fine; merging anything else into it isn't.
+    if (control || !isProtected(current())) return null;
+    const valued = ["-m", "-F", "-s", "-X", "--message", "--file", "--strategy", "--strategy-option"];
+    const pos = [];
+    for (let j = 0; j < subArgs.length; j++) {
+      if (valued.includes(subArgs[j])) j++;
+      else if (subArgs[j] === "-" || !subArgs[j].startsWith("-")) pos.push(subArgs[j]);
+    }
+    const upstream = [`origin/${current()}`, "@", "@{u}", "@{upstream}"];
+    return pos.every((x) => upstream.includes(x)) ? null : denyCommit(current());
+  }
+  if (sub === "pull") {
+    // `git pull [remote] [<this branch>]` updates it; pulling another branch merges it in.
+    if (!isProtected(current())) return null;
+    const pos = subArgs.filter((x) => !x.startsWith("-"));
+    const same = [current(), `refs/heads/${current()}`];
+    return pos.slice(1).some((x) => !same.includes(x)) ? denyCommit(current()) : null;
+  }
+
+  if (sub !== "push") return null;
+  const args = subArgs;
+  if (args.some((x) => x === "--all" || x === "--mirror")) return denyPush;
 
   const positional = [];
   for (let j = 0; j < args.length; j++) {
@@ -156,7 +261,7 @@ function checkOne(words, current, ps, cwd, config, depth) {
 
   if (refspecs.length === 0) {
     if (args.includes("--tags")) return null; // pushes tags, no branch
-    return isProtected(current()) ? denyProtected : null;
+    return isProtected(current()) ? denyPush : null;
   }
   for (let r of refspecs) {
     r = r.replace(/^\+/, "");
@@ -164,7 +269,7 @@ function checkOne(words, current, ps, cwd, config, depth) {
     // HEAD, @, or anything computed at run time ($var, $(...), `...`) is the
     // current branch as far as we can tell.
     if (dst === "HEAD" || dst === "@" || /[$`]/.test(dst)) dst = current();
-    if (isProtected(dst)) return denyProtected;
+    if (isProtected(dst)) return denyPush;
   }
   return null;
 }
@@ -182,11 +287,18 @@ function dropRunner(rest) {
   return rest.slice(k);
 }
 
+// Markers for `(` and `)` in simpleCommands' output, so a `cd` inside a
+// subshell ends with it. Compare by identity.
+export const OPEN = Object.freeze(["("]);
+export const CLOSE = Object.freeze([")"]);
+
 // Split a Bash or PowerShell command line into simple commands (arrays of
-// words, quotes removed). Order matters: here-string and heredoc bodies are
-// dropped first (they are data), then line continuations are joined.
-// Separators outside quotes: && || ; | & newline ( ) { }. `#` starting a word
-// begins a comment. Escapes: `\` in Bash, the backtick in PowerShell.
+// words, quotes removed), with OPEN/CLOSE markers where `(` and `)` are.
+// Order matters: here-string and heredoc bodies are dropped first (they are
+// data), then line continuations are joined. Separators outside quotes:
+// && || ; | & newline ( ) { }. `#` starting a word begins a comment. Escapes:
+// the backtick in PowerShell; `\` in Bash, which inside double quotes only
+// escapes $ ` " \ and newline (so "C:\Users" keeps its backslashes).
 export function simpleCommands(src, ps) {
   let s = src.replace(/@(['"])\r?\n[\s\S]*?\r?\n\1@/g, " "); // PowerShell here-strings
   s = stripHeredocs(s);
@@ -233,7 +345,7 @@ export function simpleCommands(src, ps) {
     } else if (c === '"') {
       let j = i + 1;
       while (j < s.length && s[j] !== '"') {
-        if (s[j] === esc && j + 1 < s.length) {
+        if (s[j] === esc && j + 1 < s.length && (ps || '$`"\\\n'.includes(s[j + 1]))) {
           word += s[j + 1];
           j += 2;
         } else word += s[j++];
@@ -249,7 +361,10 @@ export function simpleCommands(src, ps) {
       word += c; // 2>&1, >&2
     } else if (/\s/.test(c) && c !== "\n") {
       endWord();
-    } else if ("\n;|&(){}".includes(c)) {
+    } else if (c === "(" || c === ")") {
+      endCmd();
+      cmds.push(c === "(" ? OPEN : CLOSE);
+    } else if ("\n;|&{}".includes(c)) {
       endCmd();
     } else {
       word += c;
@@ -279,9 +394,4 @@ function stripHeredocs(s) {
     }
   }
   return out.join("\n");
-}
-
-function currentBranch(cwd) {
-  const res = spawnSync("git", ["branch", "--show-current"], { cwd, encoding: "utf8" });
-  return res.status === 0 ? res.stdout.trim() : "";
 }

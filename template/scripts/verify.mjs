@@ -8,13 +8,18 @@
 // EDIT THE STEPS for your project. Each step: a name, a shell command, and a
 // time limit in seconds (a step that runs over counts as a failure). Mark slow
 // steps (production build, e2e) with `full: true`.
+//
+// The limits are generous on purpose: with parallel tickets, several worktrees
+// (up to `maxTickets` in guard-config.json) may run verify at the same time on
+// one machine, and everything gets slower. The implementer stop hook's own
+// timeout (1200s in .claude/settings.json) must stay above the fast steps' total.
 import { spawnSync } from "node:child_process";
 
 const steps = [
-  { name: "unit tests", cmd: "npm test", limit: 120 },
-  { name: "types", cmd: "npx tsc --noEmit", limit: 60 },
-  { name: "lint", cmd: "npm run lint", limit: 60 },
-  { name: "production build", cmd: "npm run build", limit: 300, full: true },
+  { name: "unit tests", cmd: "npm test", limit: 240 },
+  { name: "types", cmd: "npx tsc --noEmit", limit: 180 },
+  { name: "lint", cmd: "npm run lint", limit: 180 },
+  { name: "production build", cmd: "npm run build", limit: 600, full: true },
 ];
 
 const full = process.argv.includes("--full");
