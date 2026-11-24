@@ -486,6 +486,50 @@ describe("implementer guard", () => {
   });
 });
 
+// From Claude Code v2.1.271 an agent may hand its report over with the
+// SubagentHandback tool: last_assistant_message then holds only its closing
+// text, and the report is that call's `message` input in its transcript.
+// These are the entry shapes Claude Code writes.
+const handback = (message) =>
+  JSON.stringify({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_x", name: "SubagentHandback", input: { message } }] },
+  });
+const toolResult = JSON.stringify({
+  type: "user",
+  message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_x" }] },
+});
+const brief = JSON.stringify({ type: "user", message: { content: "brief" } });
+// A SendMessage resume: the start of a new run in the same transcript.
+const coordinator = (text) =>
+  JSON.stringify({
+    type: "user",
+    isMeta: true,
+    origin: { kind: "coordinator" },
+    message: { role: "user", content: `The coordinator sent a message while you were working:${NL}${text}` },
+  });
+const said = (text) => JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
+const hookFeedback = JSON.stringify({
+  type: "user",
+  isMeta: true,
+  hookText: true,
+  hookTextLead: "Stop hook feedback",
+  message: { content: `Stop hook feedback:${NL}npm run verify failed in ...` },
+});
+const enforceNudge = JSON.stringify({
+  type: "user",
+  isMeta: true,
+  message: { content: "[handback-send-enforce] Your report has not been delivered. Call SubagentHandback." },
+});
+let transcripts = 0;
+const transcript = (...entries) => {
+  const t = path.join(tmp, `handback-${transcripts++}.jsonl`);
+  fs.writeFileSync(t, entries.join(NL));
+  return t;
+};
+const closing = "Report delivered.";
+const asksForLine = /End your report with a line `WORKTREE: <absolute path>`/;
+
 describe("implementer stop gate: worktrees", () => {
   const stop = (input, project = main) => runHook("implementer-stop.mjs", { cwd: main, ...input }, { CLAUDE_PROJECT_DIR: project });
   let n = 0;
@@ -543,6 +587,77 @@ describe("implementer stop gate: worktrees", () => {
       ].join(NL),
     );
     withFail(main, () => assert.equal(gate(stop({ agent_id: id(), agent_transcript_path: t })), "stop"));
+  });
+
+  // The report handed over with SubagentHandback.
+  const handedBack = (t, extra = {}) => stop({ agent_id: id(), agent_transcript_path: t, last_assistant_message: closing, ...extra });
+  test("a WORKTREE line only in the handback report runs verify there", () => {
+    const t = transcript(
+      JSON.stringify({ type: "user", message: { content: "go" } }),
+      "{not json", // one broken line doesn't hide the rest
+      handback(`Done: the slice.${NL}${NL}WORKTREE: ${wt}`),
+      toolResult,
+    );
+    assert.equal(gate(handedBack(t)), "stop");
+    withFail(wt, () => assert.match(gateReason(handedBack(t)), /failed in .*abc-1/));
+  });
+  test("the last handback wins over an older one", () => {
+    const t = transcript(
+      handback(`First go.${NL}WORKTREE: ${main}`),
+      toolResult,
+      JSON.stringify({ type: "user", message: { content: "fix the lint" } }),
+      handback(`Second go.${NL}WORKTREE: ${wt}`),
+      toolResult,
+    );
+    withFail(wt, () => assert.match(gateReason(handedBack(t)), /failed in .*abc-1/));
+  });
+  test("a BLOCKED handback report may stop without the line", () => {
+    const t = transcript(handback(`BLOCKED: which colour?${NL}${NL}Options: red, blue.`), toolResult);
+    assert.equal(gate(handedBack(t)), "stop");
+  });
+  test("an unreadable transcript: asks for the line as before", () =>
+    assert.match(gateReason(handedBack(path.join(tmp, "missing.jsonl"))), asksForLine));
+  // A SendMessage resume adds to the same transcript, so a handback from an
+  // earlier run is still in it. Only one written after the latest coordinator
+  // message is the current run's report.
+  test("a handback from before a resume doesn't stand in for the current run", () => {
+    const t = transcript(brief, handback(`BLOCKED: which colour?${NL}Options: red, blue.`), toolResult, coordinator("Use red."), said("Done, used red."));
+    assert.match(gateReason(handedBack(t, { last_assistant_message: "Done." })), asksForLine);
+    // Without a final message, the current run's last text is the report.
+    assert.match(gateReason(stop({ agent_id: id(), agent_transcript_path: t })), asksForLine);
+  });
+  test("a handback after a coordinator message counts", () => {
+    const toWorktree = transcript(
+      brief,
+      handback("BLOCKED: which colour?"),
+      toolResult,
+      coordinator("Use red."),
+      handback(`Done, used red.${NL}WORKTREE: ${wt}`),
+      toolResult,
+    );
+    withFail(wt, () => assert.match(gateReason(handedBack(toWorktree)), /failed in .*abc-1/));
+    const blockedNow = transcript(
+      brief,
+      handback(`Done.${NL}WORKTREE: ${wt}`),
+      toolResult,
+      coordinator("Now make it blue."),
+      handback("BLOCKED: which blue?"),
+      toolResult,
+    );
+    withFail(wt, () => assert.equal(gate(handedBack(blockedNow)), "stop"));
+  });
+  test("a handback after stop-hook feedback or the enforce nudge counts", () => {
+    const t = transcript(
+      brief,
+      coordinator("Fix the lint."),
+      said("Fixed."),
+      hookFeedback,
+      said("Added the line."),
+      enforceNudge,
+      handback(`Fixed the lint.${NL}WORKTREE: ${wt}`),
+      toolResult,
+    );
+    withFail(wt, () => assert.match(gateReason(handedBack(t)), /failed in .*abc-1/));
   });
 });
 
@@ -949,8 +1064,10 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
     assert.match(gateReason(r), /The stop check failed \(.*EISDIR.*\); try again/);
     // The counter can't be used, so Claude Code's loop guard ends it.
     assert.equal(gate(stop({ agent_id: a, last_assistant_message: msg, stop_hook_active: true })), "stop");
-    // A BLOCKED report may still stop.
+    // A BLOCKED report may still stop, also when it's a handback report.
     assert.equal(gate(stop({ agent_id: a, last_assistant_message: "BLOCKED: which colour?" })), "stop");
+    const t = transcript(handback("BLOCKED: which colour?"), toolResult);
+    assert.equal(gate(stop({ agent_id: a, agent_transcript_path: t, last_assistant_message: closing })), "stop");
   });
   // A counter that reads fine but can't be written never rises, so it can't
   // end the bouncing: Claude Code's loop guard must.
