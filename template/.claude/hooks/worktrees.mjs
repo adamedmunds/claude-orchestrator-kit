@@ -3,22 +3,80 @@
 // the file system. Ticket work runs in worktrees under `worktreesDir`
 // (guard-config.json, default .claude/worktrees/); the main checkout stays on
 // a protected branch.
+//
+// The guards built on these fail closed: git's answer is a value, "not a
+// checkout" (null), or unknown (a thrown GitUnknown), and unknown is a deny.
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 
-const git = (args, cwd) => {
-  const r = spawnSync("git", args, { cwd, encoding: "utf8" });
-  return r.status === 0 ? r.stdout.trim() : null;
-};
+// spawnSync, tried again when the process didn't start at all (no pid). That
+// happens now and then on a busy Windows machine, and without the retry a
+// hook would read the missing output as "not a checkout" or "verify failed".
+// A process that ran (whatever its exit) is returned as is, never run again.
+export function spawnRetry(cmd, args, opts, tries = 4) {
+  for (let attempt = 1; ; attempt++) {
+    const r = spawnSync(cmd, args, opts);
+    if (!r.error || r.pid || attempt >= tries) return r;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250 * attempt);
+  }
+}
+
+// Thrown when git's answer is unknown: it didn't start, died, or failed with
+// anything other than "not a git repository". The guards must block on this,
+// never read it as "not a checkout".
+export class GitUnknown extends Error {
+  constructor(dir, reason) {
+    super(`git didn't run in ${dir} (${reason})`);
+    this.dir = dir;
+    this.reason = reason;
+  }
+}
+
+// Why a git run gave no answer, in a few words: the exit and git's first
+// "fatal:" line (or its first line, if none says fatal).
+function why(r) {
+  if (r.error) return r.error.code ? `${r.error.code}: ${r.error.message}` : r.error.message;
+  if (r.signal) return `killed by ${r.signal}`;
+  if (r.status === null) return "no exit status";
+  const code = r.status > 0xffff ? `0x${r.status.toString(16).toUpperCase()}` : r.status;
+  const lines = String(r.stderr ?? "")
+    .trim()
+    .split(/\r?\n/);
+  const err = lines.find((l) => /^fatal:/i.test(l)) ?? lines[0];
+  return `exit ${code}${err ? `: ${err.slice(0, 200)}` : ""}`;
+}
+
+// git's answer in `cwd`, one of three outcomes:
+//   - its output (trimmed), when it exited 0;
+//   - null, "not a checkout": the folder doesn't exist (checked first, so no
+//     retry pauses), or git ran and said "not a git repository";
+//   - a thrown GitUnknown for anything else. That includes every other exit
+//     128: 128 is git's code for any fatal error (a bad line in .git/config,
+//     a config file being rewritten, out of memory), not only "not a repo".
+// git runs with LC_ALL/LANGUAGE=C so that message is never translated.
+function git(args, cwd) {
+  if (cwd && !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return null;
+  const r = spawnRetry("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" },
+  });
+  if (r.status === 0 && !r.error) return r.stdout.trim();
+  if (r.status === 128 && !r.error && /not a git repository/i.test(String(r.stderr ?? "")))
+    return null;
+  throw new GitUnknown(path.resolve(cwd ?? process.cwd()), why(r));
+}
 
 // Absolute path of the main checkout, from any folder inside the repo or one
-// of its worktrees. Null outside a git repo.
+// of its worktrees. Null outside a git repo; throws GitUnknown if git can't tell.
 export function mainRoot(from) {
   const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], from);
   return common ? path.dirname(path.resolve(common)) : null;
 }
 
 // Every checkout of the repo (main checkout first), as resolved absolute paths.
+// Empty outside a git repo; throws GitUnknown if git can't tell.
 export function worktrees(from) {
   const out = git(["worktree", "list", "--porcelain"], from);
   if (!out) return [];
@@ -29,7 +87,7 @@ export function worktrees(from) {
 }
 
 // The branch checked out in `dir` ("" when detached), or null if `dir` isn't
-// a checkout (or doesn't exist).
+// a checkout (or doesn't exist); throws GitUnknown if git can't tell.
 export const branchOf = (dir) => git(["branch", "--show-current"], dir);
 
 // Git Bash writes Windows paths as /c/Users/...; Node needs C:/Users/...
