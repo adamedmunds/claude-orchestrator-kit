@@ -61,11 +61,18 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
    a. `implementer` (in the background) with the worktree path, the brief's absolute path, the slice, and anything it needs to know.
    b. Run `npm --prefix <worktree> run verify` yourself; don't trust the report alone.
    c. `reviewer` with the worktree path, the base ref (the commit before this slice) and the brief's absolute path (it's in the main checkout).
-   d. 🔴/🟡 findings go back to a fresh implementer as a fix brief. At most two fix rounds; after that, decide yourself: fix differently, accept and record why in the ledger, or ask the owner if it's a product question. 🟢 findings go in the ledger as follow-ups.
+   d. 🔴/🟡 findings go back to a fresh implementer as a fix brief. If a fix doesn't settle a finding, or the budget below is used up with one still open, decide yourself: fix differently, accept and record why in the ledger, or ask the owner if it's a product question.
+
+   **Review budget.** Every reviewer run on a ticket counts as one round: slice reviews and the whole-branch review alike.
+   - Aim for 1–3 rounds per ticket; 5 is the most.
+   - Plan for it: a small ticket is one slice plus the whole-branch review. Keep a round for the whole-branch review, and don't add review rounds for fixes when the budget is used up.
+   - Only 🔴/🟡 are fixed on the branch. 🟢 go in the ledger and into one follow-up ticket per ticket, created when its PR opens. They are not fixed on the branch.
+   - Fixes after the last round go in without another review. You still run the verify command and the full verify command in the worktree.
+   - If a ticket heads past 5 rounds, stop and tell the owner: something is wrong (slices too big, an unclear brief, or a reviewer moving the goalposts).
 6. **Verify for real.** Start the local stack as CLAUDE.md describes (shared services from the main checkout), and the ticket's dev server on its port (the default port if its checks need the callbacks above). Apply the ticket's migrations, run in its worktree, only while it holds the migration slot. Send `verifier` (one at a time) every `web`, `api` and `db` checklist item, with the ticket's URL. Sign-in uses the test account env vars named in CLAUDE.md; pass the verifier the variable names, never the values. If they aren't set, ask the owner once to set them. Failures go back through step 5.
-7. **Whole-branch gate.** First bring the branch up to date with its base. Then `reviewer` on the full branch (`git -C <worktree> diff origin/<base>...HEAD`), spawned with effort `xhigh` (it's the last gate before the owner checks; per-slice reviews stay at the reviewer's default `high`), then the full verify command in the worktree (adds the slow steps).
-8. **Owner check** (anything tagged `owner` or marked `OWNER CHECK` by the verifier, e.g. a phone app), one ticket at a time. Run the ticket's dev server on the default port and get it running for them from the ticket's worktree, then hand over **one check at a time**: what to do, what they should see; wait for the result before the next. Fixes found here go back through steps 5–7 (a scoped review of the fix at the reviewer's default `high` is enough).
-9. **PR.** `git -C <worktree> push -u origin HEAD` and `gh pr create --base <base> --head <branch>` with a plain-language body: what changed, release notes as CLAUDE.md asks, checks run, follow-ups. Follow CLAUDE.md for commit and PR conventions. Then that ticket waits for the owner; carry on with the others.
+7. **Whole-branch gate.** First bring the branch up to date with its base. Then `reviewer` on the full branch (`git -C <worktree> diff origin/<base>...HEAD`), spawned with effort `xhigh` (it's the last gate before the owner checks; per-slice reviews stay at the reviewer's default `high`; it counts toward the budget), then the full verify command in the worktree (adds the slow steps).
+8. **Owner check** (anything tagged `owner` or marked `OWNER CHECK` by the verifier, e.g. a phone app), one ticket at a time. Run the ticket's dev server on the default port and get it running for them from the ticket's worktree, then hand over **one check at a time**: what to do, what they should see; wait for the result before the next. Fixes found here go back through steps 5–7 (a scoped review of the fix at the reviewer's default `high` is enough; it counts toward the budget, and is skipped if the budget is used up).
+9. **PR.** `git -C <worktree> push -u origin HEAD` and `gh pr create --base <base> --head <branch>` with a plain-language body: what changed, release notes as CLAUDE.md asks, checks run, follow-ups. Create the ticket's 🟢 follow-up ticket now (step 5d) and link it in the body. Follow CLAUDE.md for commit and PR conventions. Then that ticket waits for the owner; carry on with the others.
 10. **Merge, only when the owner says so** (a hook makes every `gh pr merge` ask them):
     - stop the ticket's dev server, then `npm run wt -- remove <ticket>` first: its work is safe on the remote, and gh can't delete a local branch that a worktree has checked out
     - `gh pr merge <number>` with the merge style CLAUDE.md asks for
@@ -73,10 +80,10 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
     - if `gh pr merge` fails (e.g. a conflict), get the worktree back with `npm run wt -- add <ticket> <slug> --base origin/<branch>`, bring it up to date and push again
     - `git pull --ff-only` in the main checkout, only if it's on the main branch
     - bring the other tickets' branches up to date (above)
-    - move the ticket on, and create tickets for real follow-ups
+    - move the ticket on, and create tickets for any other real follow-ups
     - update the board and memory with what a future session needs
 
-Keep each ticket's `ledger.md` up to date as you go: each slice, gate results, fix rounds, decisions and accepted deviations.
+Keep each ticket's `ledger.md` up to date as you go: each slice, gate results, review rounds used so far, decisions and accepted deviations.
 
 ## Hard rules
 

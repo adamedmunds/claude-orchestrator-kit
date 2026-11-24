@@ -27,6 +27,6 @@ Rank findings most severe first:
 
 - 🔴 **BLOCKING**: wrong behaviour, data loss or security issue.
 - 🟡 **IMPORTANT**: a real defect or gap a user could hit, or a broken project rule.
-- 🟢 **NICE-TO-HAVE**: worth doing, not a merge gate.
+- 🟢 **NICE-TO-HAVE**: worth doing, not a merge gate. These are not fixed on the branch but go to a follow-up ticket, so be strict about what is really 🟡.
 
 Each finding: `file:line`, what is wrong, a concrete failure scenario (input/state → wrong result), and a suggested fix. End with a one-line verdict: `READY` (no 🔴/🟡) or `NOT READY (n blocking, m important)`.
