@@ -6,11 +6,13 @@
 // failure when it re-runs verify itself.
 //
 // Which folder: the implementer ends its report with `WORKTREE: <path>` (its
-// ticket worktree, or the main checkout; Git Bash /c/... paths are fine).
-// Without that line it uses the folder from this implementer's earlier
-// report, or the main checkout when no ticket worktrees exist; otherwise it's
-// sent back to add it. A `BLOCKED:` report without the line may stop: there's
-// nothing to verify yet, and the orchestrator re-runs verify itself.
+// ticket worktree, or the main checkout; Git Bash /c/... paths are fine), read
+// from its final message or from the report it handed over with
+// SubagentHandback in this run (see reports). Without that line it uses the
+// folder from this implementer's earlier report, or the main checkout when no
+// ticket worktrees exist; otherwise it's sent back to add it. A `BLOCKED:`
+// report without the line may stop: there's nothing to verify yet, and the
+// orchestrator re-runs verify itself.
 //
 // If the gate itself can't tell (git gives no answer, guard-config.json exists
 // but can't be used, a state file can't be read or written), it sends the
@@ -61,8 +63,8 @@ try {
 // (stop_hook_active) stops it bouncing forever. A BLOCKED report without a
 // WORKTREE line may still stop, as it can when the gate works.
 function failed(e) {
-  const message = lastMessage(input);
-  if (BLOCKED.test(message) && !worktreeLine(message)) process.exit(0);
+  const texts = reports(input);
+  if (blocked(texts) && !worktreeLine(texts)) process.exit(0);
   let bounces = input.stop_hook_active ? maxBounces : 0;
   try {
     if (counterFile && fs.existsSync(counterFile))
@@ -138,11 +140,11 @@ function gate() {
     sendBack(message.replace("{n}", `attempt ${bounces + 1} of ${maxBounces}`));
   };
 
-  const message = lastMessage(input);
-  let claimed = worktreeLine(message);
+  const texts = reports(input);
+  let claimed = worktreeLine(texts);
   if (!claimed && folderFile && fs.existsSync(folderFile))
     claimed = fs.readFileSync(folderFile, "utf8").trim();
-  else if (!claimed && BLOCKED.test(message)) pass();
+  else if (!claimed && blocked(texts)) pass();
 
   // The checkouts. If git can't list them, don't guess (verifying the main
   // checkout or the project folder instead would let unverified work
@@ -214,31 +216,105 @@ function gate() {
   );
 }
 
-// The implementer's final message: from the hook input, else the transcript.
-function lastMessage(input) {
-  if (typeof input.last_assistant_message === "string") return input.last_assistant_message;
+// The implementer's report, as the texts to search for its WORKTREE (or
+// BLOCKED) line, in this order:
+//   1. its final message (last_assistant_message);
+//   2. the last report it handed over with the SubagentHandback tool in this
+//      run. From Claude Code v2.1.271 the report goes there, and
+//      last_assistant_message holds only the closing text after it. The last
+//      one, so an older report can't stand in for a newer one;
+//   3. when the hook input has no final message, the last text in its
+//      transcript in this run.
+// Never throws: an unreadable transcript just adds nothing, and the gate then
+// asks for the line as it would without one.
+function reports(input) {
+  const own = typeof input.last_assistant_message === "string";
+  const entries = currentRun(transcript(input.agent_transcript_path));
+  return [own ? input.last_assistant_message : "", lastHandback(entries), own ? "" : lastText(entries)].filter((t) =>
+    t.trim(),
+  );
+}
+
+// The transcript entries after the latest coordinator message. A SendMessage
+// resume adds to the same transcript, so a report from an earlier run (a
+// BLOCKED handback, say) is still in it and mustn't stand in for this run's.
+// Only a coordinator message starts a new run: stop-hook feedback and the
+// handback reminder are user entries too, but a report written after them is
+// this run's. A WORKTREE line from an earlier run is still remembered in the
+// per-agent folder file.
+function currentRun(entries) {
+  for (let i = entries.length - 1; i >= 0; i--)
+    if (entries[i].type === "user" && entries[i].origin?.kind === "coordinator") return entries.slice(i + 1);
+  return entries;
+}
+
+// The agent's own transcript entries (agent_transcript_path), oldest first.
+// A line that isn't JSON is skipped rather than hiding the rest.
+function transcript(file) {
+  let text;
   try {
-    const lines = fs.readFileSync(input.agent_transcript_path, "utf8").trim().split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const e = JSON.parse(lines[i]);
-      if (e.type !== "assistant") continue;
-      const c = e.message?.content;
-      const text = Array.isArray(c)
-        ? c
-            .filter((b) => b.type === "text")
-            .map((b) => b.text)
-            .join("\n")
-        : String(c ?? "");
-      if (text.trim()) return text;
-    }
+    if (typeof file !== "string" || !file) return [];
+    text = fs.readFileSync(file, "utf8");
   } catch {
-    // no transcript: no message
+    return []; // no transcript: no entries
+  }
+  const entries = [];
+  for (const line of text.split(/\r?\n/)) {
+    try {
+      const e = JSON.parse(line);
+      if (e && typeof e === "object") entries.push(e);
+    } catch {}
+  }
+  return entries;
+}
+
+// What the agent says in its own turns ("assistant" entries; other entries,
+// such as api-request-blob, can hold copies of the same blocks). Function
+// declarations, not consts: the gate runs at the top of this module, before
+// a const further down is set.
+function blocks(e) {
+  return e.type === "assistant" && Array.isArray(e.message?.content) ? e.message.content : [];
+}
+
+// The `message` input of the agent's last SubagentHandback call.
+function lastHandback(entries) {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const calls = blocks(entries[i]).filter(
+      (b) => b?.type === "tool_use" && b.name === "SubagentHandback" && typeof b.input?.message === "string",
+    );
+    if (calls.length) return calls[calls.length - 1].input.message;
   }
   return "";
 }
 
-// The last `WORKTREE: <path>` line, markdown decoration (bold, code, bullets) allowed.
-function worktreeLine(text) {
-  const m = [...String(text).matchAll(/^[\s>*_`-]*WORKTREE:[\s*_`]*(.+?)[\s*_`]*$/gim)].pop();
-  return m ? m[1].trim() : null;
+// The agent's last non-empty text in the transcript.
+function lastText(entries) {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.type !== "assistant") continue;
+    const c = e.message?.content;
+    const text = Array.isArray(c)
+      ? c
+          .filter((b) => b?.type === "text")
+          .map((b) => b.text)
+          .join("\n")
+      : String(c ?? "");
+    if (text.trim()) return text;
+  }
+  return "";
+}
+
+// The first WORKTREE line found, going through the reports in order: in each,
+// the last `WORKTREE: <path>` line, markdown decoration (bold, code, bullets)
+// allowed.
+function worktreeLine(texts) {
+  for (const text of texts) {
+    const m = [...String(text).matchAll(/^[\s>*_`-]*WORKTREE:[\s*_`]*(.+?)[\s*_`]*$/gim)].pop();
+    if (m) return m[1].trim();
+  }
+  return null;
+}
+
+function blocked(texts) {
+  return texts.some((t) => BLOCKED.test(t));
 }
