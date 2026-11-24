@@ -44,7 +44,8 @@ const slug = path.resolve(root).replace(/[^a-zA-Z0-9]/g, "-").slice(-40);
 const counterFile = id ? path.join(os.tmpdir(), `orch-kit-bounces-${slug}-${id}`) : null;
 // The folder this implementer named last, for follow-up reports without it.
 const folderFile = id ? path.join(os.tmpdir(), `orch-kit-worktree-${slug}-${id}`) : null;
-// The bounce budget: the default until the project's config has been read.
+// The bounce budget: the default until the project's config has been read
+// (first thing in gate()).
 let maxBounces = DEFAULTS.maxVerifyBounces;
 
 try {
@@ -110,6 +111,12 @@ function sendBack(reason) {
 }
 
 function gate() {
+  // The budget first, from the project folder, so a configured budget holds
+  // even when git fails below. If the config can't be used, keep the default
+  // for now: loadConfig(main) below throws again and that bounces.
+  try {
+    maxBounces = loadConfig(root).maxVerifyBounces;
+  } catch {}
   const counted = counterFile
     ? Number(fs.existsSync(counterFile) ? fs.readFileSync(counterFile, "utf8") : 0) || 0
     : null;
@@ -161,9 +168,11 @@ function gate() {
     );
   }
 
-  const config = loadConfig(main); // throws ConfigError on an unreadable file
-  // A budget that isn't a number would never be reached: keep the default.
-  if (Number.isFinite(config.maxVerifyBounces)) maxBounces = config.maxVerifyBounces;
+  // The main checkout's config (usually the same file as above). Throws
+  // ConfigError on a file that can't be used; loadConfig has checked that
+  // maxVerifyBounces is a whole number.
+  const config = loadConfig(main);
+  maxBounces = config.maxVerifyBounces;
 
   let dir;
   if (claimed) {

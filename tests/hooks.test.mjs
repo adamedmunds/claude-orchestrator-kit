@@ -985,6 +985,18 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
       fs.rmSync(path.join(wt, "FAIL"));
     }
   });
+  // The budget comes from the config even when the gate fails before it
+  // would normally read it (git can't list the checkouts).
+  test("a configured budget above 2 holds when git can't run", () => {
+    const d = mkrepo("budget-no-git");
+    const p = path.join(d, ".claude", "hooks", "guard-config.json");
+    fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(fs.readFileSync(p, "utf8")), maxVerifyBounces: 4 }));
+    const a = id();
+    const answers = [1, 2, 3, 4, 5].map(() =>
+      gate(runIn(noGit, "implementer-stop.mjs", { agent_id: a, last_assistant_message: "Done.", cwd: d }, d)),
+    );
+    assert.deepEqual(answers, ["block", "block", "block", "block", "stop"]);
+  });
   test("without an agent id, a larger configured budget still ends on the loop guard", () => {
     const d = mkrepo("big-budget");
     const p = path.join(d, ".claude", "hooks", "guard-config.json");
