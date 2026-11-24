@@ -24,7 +24,7 @@
 // commands pass. This guards against accidents, not deliberate obfuscation.
 //
 // If it can't tell, it blocks: unreadable hook input, a guard-config.json
-// that exists but isn't valid JSON, git not giving an answer where the branch
+// that exists but can't be used, git not giving an answer where the branch
 // matters, or an error in the guard itself is a deny, never an allow.
 import { check } from "./command-rules.mjs";
 import { ConfigError, emitDecision, loadConfig, projectRoot, readStdin } from "./config.mjs";

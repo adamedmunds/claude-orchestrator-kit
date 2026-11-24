@@ -5,7 +5,7 @@
 // Subagents report their own agent_type, so implementers are unaffected.
 //
 // If it can't tell, it blocks: unreadable hook input, a guard-config.json that
-// exists but isn't valid JSON, or an error in the guard itself is a deny,
+// exists but can't be used, or an error in the guard itself is a deny,
 // never an allow.
 import os from "node:os";
 import path from "node:path";

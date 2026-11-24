@@ -7,7 +7,7 @@
 // (single-folder work), implementers may work there.
 //
 // If it can't tell, it blocks: unreadable hook input, a guard-config.json that
-// exists but isn't valid JSON, git not giving an answer, or an error in the
+// exists but can't be used, git not giving an answer, or an error in the
 // guard itself is a deny, never an allow.
 import path from "node:path";
 import { ConfigError, emitDecision, loadConfig, projectRoot, readStdin } from "./config.mjs";

@@ -13,7 +13,7 @@
 // nothing to verify yet, and the orchestrator re-runs verify itself.
 //
 // If the gate itself can't tell (git gives no answer, guard-config.json exists
-// but isn't valid JSON, a state file can't be read or written), it sends the
+// but can't be used, a state file can't be read or written), it sends the
 // implementer back instead of letting it stop, within the same budget.
 import fs from "node:fs";
 import os from "node:os";

@@ -593,10 +593,8 @@ describe("command guard: if it can't tell, it blocks", () => {
       assert.match(reason(r), /couldn't read the hook input/);
     });
   test("an error in the guard -> deny", () => {
-    // blockedCommands must be a list; a number makes the check throw.
-    const d = repo("odd-config", "feat/x");
-    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), '{ "blockedCommands": 5 }');
-    const r = guard(noGit, "echo hi", d, d);
+    // A cwd that isn't a path makes following the `cd` throw.
+    const r = runIn(noGit, "command-guard.mjs", { tool_name: "Bash", tool_input: { command: "cd x && echo hi" }, cwd: 5 }, onFeat);
     assert.equal(decision(r), "deny");
     assert.match(reason(r), /The command guard failed/);
   });
@@ -606,7 +604,7 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
   test("loadConfig: no file gives the defaults", () =>
     assert.deepEqual(loadConfig(noConfig).protectedBranches, DEFAULTS.protectedBranches));
   test("loadConfig: invalid JSON throws instead of using the defaults", () =>
-    assert.throws(() => loadConfig(badConfig), /guard-config\.json can't be read \(invalid JSON/));
+    assert.throws(() => loadConfig(badConfig), /guard-config\.json can't be used \(invalid JSON/));
   test("loadConfig: a JSON value that isn't an object throws", () => {
     const d = repo("array-config", "feat/x");
     fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), '["main"]');
@@ -623,7 +621,7 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
     for (const command of ["git commit -m x", "echo hi"]) {
       const r = cmd(command, badConfig);
       assert.equal(decision(r), "deny");
-      assert.match(reason(r), /guard-config\.json can't be read/);
+      assert.match(reason(r), /guard-config\.json can't be used/);
     }
   });
   test("command guard: no config file protects the default branch", () => {
@@ -637,7 +635,7 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
       { CLAUDE_PROJECT_DIR: badConfig },
     );
     assert.equal(decision(r), "deny");
-    assert.match(reason(r), /guard-config\.json can't be read/);
+    assert.match(reason(r), /guard-config\.json can't be used/);
   });
   test("implementer guard: a broken config denies", () => {
     const r = runHook(
@@ -646,17 +644,111 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
       { CLAUDE_PROJECT_DIR: badConfig },
     );
     assert.equal(decision(r), "deny");
-    assert.match(reason(r), /guard-config\.json can't be read/);
+    assert.match(reason(r), /guard-config\.json can't be used/);
   });
   test("other sessions' edits don't read the config", () =>
     assert.equal(
       decision(runHook("orchestrator-guard.mjs", { tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "a.ts") }, cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig })),
       "allow",
     ));
+  // A value of the wrong type must not quietly turn a rule off: `null` or an
+  // object for protectedBranches used to read as "no protected branches", and
+  // a string blockedCommands was walked letter by letter.
+  const withConfig = (name, value) => {
+    const d = repo(name, "main");
+    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), JSON.stringify(value));
+    return d;
+  };
+  const wrong = [
+    ["protectedBranches", null],
+    ["protectedBranches", { main: true }],
+    ["protectedBranches", "main"],
+    ["protectedBranches", true],
+    ["protectedBranches", 1],
+    ["protectedBranches", ["main", ""]],
+    ["protectedBranches", ["main", 1]],
+    ["blockedCommands", "supabase db push"],
+    ["blockedCommands", null],
+    ["blockedCommands", [{ args: ["db", "push"] }]],
+    ["blockedCommands", [{ command: "supabase", args: "db push" }]],
+    ["blockedCommands", [{ command: "supabase", args: ["db", 1] }]],
+    ["blockedCommands", ["supabase"]],
+    ["merge", null],
+    ["merge", true],
+    ["merge", ["blockSquash"]],
+    ["merge", { blockSquash: "yes" }],
+    ["maxVerifyBounces", -1],
+    ["maxVerifyBounces", 1.5],
+    ["maxVerifyBounces", "2"],
+    ["maxVerifyBounces", null],
+    ["notesDir", 5],
+    ["notesDir", ""],
+    ["verifyCommand", ["npm", "test"]],
+    ["worktreesDir", null],
+    ["maxTickets", "3"],
+    ["worktreeCopy", ".env"],
+    ["worktreeSetup", "npm ci"],
+    ["worktreeSetup", [{ dir: "apps/web" }]],
+    ["ticketPattern", 5],
+    ["branchPrefix", null],
+  ];
+  let k = 0;
+  for (const [key, value] of wrong)
+    test(`loadConfig: ${key} = ${JSON.stringify(value)} throws`, () => {
+      const d = withConfig(`typed-${k++}`, { [key]: value });
+      assert.throws(() => loadConfig(d), (e) => {
+        assert.match(e.message, /guard-config\.json can't be used/);
+        assert.match(e.message, new RegExp(`\`${key}\``));
+        return true;
+      });
+    });
+  test("loadConfig: present keys of the right type load, missing ones keep their defaults", () => {
+    const d = withConfig("typed-ok", {
+      protectedBranches: [],
+      blockedCommands: [{ command: "rm" }, { command: "supabase", args: ["db", "push"], reason: "no" }],
+      merge: { askOwner: false },
+      maxVerifyBounces: 0,
+      worktreeSetup: ["npm ci", { dir: "apps/web", command: "npm ci" }],
+      branchPrefix: "",
+      someFutureKey: { anything: 1 },
+    });
+    const c = loadConfig(d);
+    assert.deepEqual(c.protectedBranches, []);
+    assert.deepEqual(c.merge, { blockSquash: true, askOwner: false });
+    assert.equal(c.maxVerifyBounces, 0);
+    assert.equal(c.notesDir, DEFAULTS.notesDir);
+    assert.equal(c.verifyCommand, DEFAULTS.verifyCommand);
+  });
+  for (const value of [null, { main: true }, "main", true])
+    test(`command guard: protectedBranches = ${JSON.stringify(value)} denies a commit on main, with the reason`, () => {
+      const d = withConfig(`typed-cmd-${k++}`, { protectedBranches: value });
+      for (const command of ["git commit -m x", "git push origin main"]) {
+        const r = cmd(command, d);
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /guard-config\.json can't be used .*`protectedBranches`/);
+      }
+    });
+  test("command guard: a string blockedCommands denies, with the reason", () => {
+    const d = withConfig("typed-blocked", { blockedCommands: "supabase db push" });
+    const r = cmd("npx supabase db push", d);
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /guard-config\.json can't be used .*`blockedCommands`/);
+  });
+  for (const value of [null, { main: true }, "main"])
+    test(`implementer guard: protectedBranches = ${JSON.stringify(value)} denies, with the reason`, () => {
+      const d = withConfig(`typed-impl-${k++}`, { protectedBranches: value });
+      const r = runHook(
+        "implementer-guard.mjs",
+        { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: d },
+        { CLAUDE_PROJECT_DIR: d },
+      );
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /guard-config\.json can't be used .*`protectedBranches`/);
+    });
   test("stop gate: a broken config bounces, with the reason", () => {
     const r = runHook("implementer-stop.mjs", { agent_id: `cfg-${process.pid}`, last_assistant_message: "Done.", cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig });
     assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /The stop check failed \(guard-config\.json can't be read/);
+    assert.match(r.stderr, /The stop check failed \(guard-config\.json can't be used/);
   });
 });
 
