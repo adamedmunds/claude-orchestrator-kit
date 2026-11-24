@@ -1102,6 +1102,41 @@ describe("worktree script", () => {
   });
   test("remove refuses an unregistered ticket", () =>
     assert.match(wtCmd(["remove", "zzz-9"]).stderr, /isn't one of this repo's ticket worktrees/));
+  // A git that finds the repo, then gives no answer: listing the worktrees
+  // (or, once listed, reading the ticket's branch) fails. remove must say so
+  // in one line and refuse, not print a stack trace.
+  const brokenRemove = (name, scripts) => {
+    const d = fakeCheckout(name, (at) => ({
+      "rev-parse": says(path.join(at, ".git")),
+      ...scripts(at),
+    }));
+    fs.mkdirSync(path.join(d, ".claude", "hooks"), { recursive: true });
+    for (const f of ["config.mjs", "worktrees.mjs", "guard-config.json"])
+      fs.copyFileSync(path.join(hooks, f), path.join(d, ".claude", "hooks", f));
+    const ticket = path.join(d, ".claude", "worktrees", "abc-1");
+    fs.mkdirSync(ticket, { recursive: true });
+    const r = spawn(process.execPath, [script, "remove", "abc-1"], {
+      cwd: d,
+      encoding: "utf8",
+      env: { ...withoutPath, PATH: brokenGit },
+    });
+    return { r, ticket };
+  };
+  for (const [name, label, scripts] of [
+    ["wt-broken-list", "can't list the worktrees", () => ({})],
+    [
+      "wt-broken-branch",
+      "can't read the ticket's branch",
+      (d) => ({ worktree: says(`worktree ${d}\n\nworktree ${path.join(d, ".claude", "worktrees", "abc-1")}\n`) }),
+    ],
+  ])
+    test(`remove: git ${label} -> a clean message, not a stack trace`, () => {
+      const { r, ticket } = brokenRemove(name, scripts);
+      assert.equal(r.status, 1, r.stderr);
+      assert.match(r.stderr, /git didn't run in .*\(exit 1.*\); not removing\./);
+      assert.doesNotMatch(r.stderr, /^\s+at /m);
+      assert.ok(fs.existsSync(ticket));
+    });
   test("remove refuses uncommitted changes", () => {
     fs.writeFileSync(path.join(dir, "new.txt"), "x");
     try {
