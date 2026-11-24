@@ -8,7 +8,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
                    │
                    ├── ticket A ── .claude/worktrees/abc-1 (feat/abc-1-...)
                    │     ├─▶ implementer (Opus)  builds a slice there ── hook: verify must pass in that worktree
-                   │     ├─▶ reviewer   (Opus)  fresh, read-only review ── 🔴/🟡 go back, max 2 rounds
+                   │     ├─▶ reviewer   (Opus)  fresh, read-only review ── 🔴/🟡 go back, 1–3 rounds, 5 max
                    │     ├─▶ verifier   (Opus)  checks the done-checklist on the local stack (one at a time)
                    │     └─▶ you: owner checks (one at a time) ─▶ PR ─▶ you approve the merge
                    ├── ticket B ── .claude/worktrees/abc-2 (same steps, in parallel)
@@ -110,7 +110,7 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 - **Hook commands use `"$CLAUDE_PROJECT_DIR/..."`**, which works in Git Bash on Windows and on macOS/Linux.
 - **`.env` deny rules only cover Claude's file tools**, not `cat .env` in a shell. The agents are told never to print secrets; `wt add` copies env files without printing them.
 - **Superpowers** (if installed) injects a "use a skill on any 1% chance" rule that fights the orchestrator; the kit's settings turn it off for the project.
-- **Review loops**: two fix rounds, then the orchestrator decides. Reviewers always find *something*.
+- **Review budget**: 1–3 review rounds per ticket, 5 at most, and every reviewer run counts (slice and whole-branch alike); past 5, the orchestrator stops and tells you. 🟢 findings go to one follow-up ticket instead of being fixed on the branch. Reviewers always find *something*.
 - After the first ticket, run `/usage` to see what each agent costs, and `/fewer-permission-prompts` to cut the prompts you kept approving.
 
 ## Working on the kit
