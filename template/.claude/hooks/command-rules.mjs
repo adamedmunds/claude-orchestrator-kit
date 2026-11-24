@@ -2,7 +2,7 @@
 // be tested directly. See command-guard.mjs for what is enforced.
 import os from "node:os";
 import path from "node:path";
-import { branchOf, fromBashPath } from "./worktrees.mjs";
+import { branchOf, fromBashPath, GitUnknown } from "./worktrees.mjs";
 
 /**
  * @param {string} command  the Bash or PowerShell command line
@@ -14,15 +14,29 @@ import { branchOf, fromBashPath } from "./worktrees.mjs";
  *                          can't be known (a variable, or not a checkout) is
  *                          judged by this folder's branch. Defaults to `cwd`.
  * @returns {{decision: "deny"|"ask", reason: string} | null}
+ *
+ * If git gives no answer where the branch matters (it can't run, dies, or
+ * fails with anything but "not a git repository"), the command is denied:
+ * an unknown branch never falls back to the session's folder or to "allow".
  */
 export function check(command, cwd, ps, config, depth = 0, home = cwd) {
-  const branches = new Map(); // folder -> checked-out branch (null: not a checkout)
+  // folder -> checked-out branch ("" when detached, null: not a checkout).
+  // When git can't tell, branchOf throws GitUnknown, which ends the check.
+  const branches = new Map();
   const branchAt = (dir) => {
     const key = path.resolve(dir);
     if (!branches.has(key)) branches.set(key, branchOf(key));
     return branches.get(key);
   };
-  return walk(command, cwd, ps, config, depth, home, branchAt);
+  try {
+    return walk(command, cwd, ps, config, depth, home, branchAt);
+  } catch (e) {
+    if (!(e instanceof GitUnknown)) throw e;
+    return {
+      decision: "deny",
+      reason: `Couldn't read the branch in ${e.dir}: git didn't run (${e.reason}). Run the command again.`,
+    };
+  }
 }
 
 // `dir` follows cd / Set-Location / pushd with literal paths, and is reset when
@@ -213,7 +227,9 @@ function checkOne(words, cwd, home, ps, config, depth, branchAt) {
     i += takesValue ? 2 : 1;
   }
   // The branch where this git command runs. If that folder is unknown (a
-  // variable) or not a checkout, judge by the session's folder instead.
+  // variable) or not a checkout (missing, or git says it isn't a repo), judge
+  // by the session's folder instead. If git can't answer, branchAt throws
+  // GitUnknown: that never falls back, it denies (see check()).
   let branch; // looked up lazily, once
   const current = () =>
     (branch ??= (gitDir === null ? null : branchAt(gitDir)) ?? branchAt(home) ?? "");

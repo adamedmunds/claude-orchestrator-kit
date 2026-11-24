@@ -14,32 +14,53 @@
 // `cd`/`Set-Location`/`pushd`/`popd`, ( ... ) subshells and `git -C <dir>` are
 // followed (Git Bash /c/... paths too), so `git -C <worktree> push origin HEAD`
 // from the main checkout is judged by the worktree's branch. A folder that
-// can't be known (a variable) or isn't a checkout is judged by the session's.
+// can't be known (a variable) or isn't a checkout is judged by the session's;
+// a folder where git gives no answer is a deny.
 //
 // Only commands that would actually run count. The command line is parsed
 // (quotes, escapes, comments, redirections, line continuations, heredoc and
 // here-string bodies) into simple commands, each checked from its command
 // word, so commit messages, PR bodies and echo text that mention these
 // commands pass. This guards against accidents, not deliberate obfuscation.
+//
+// If it can't tell, it blocks: unreadable hook input, a guard-config.json
+// that exists but can't be used, git not giving an answer where the branch
+// matters, or an error in the guard itself is a deny, never an allow.
 import { check } from "./command-rules.mjs";
-import { emitDecision, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { ConfigError, emitDecision, loadConfig, projectRoot, readStdin } from "./config.mjs";
 
-const raw = await readStdin();
-let input;
+let verdict;
 try {
-  input = JSON.parse(raw);
-} catch {
-  process.exit(0);
+  const raw = await readStdin();
+  let input;
+  try {
+    input = JSON.parse(raw);
+  } catch {}
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    verdict = {
+      decision: "deny",
+      reason: "The command guard couldn't read the hook input, so the command is blocked. Run it again.",
+    };
+  } else {
+    const root = projectRoot(input);
+    const session = input.cwd || root; // where the session's commands start
+    verdict = check(
+      String(input.tool_input?.command ?? ""),
+      session,
+      input.tool_name === "PowerShell",
+      loadConfig(root),
+      0,
+      session,
+    );
+  }
+} catch (e) {
+  verdict = {
+    decision: "deny",
+    reason:
+      e instanceof ConfigError
+        ? `${e.message} The command is blocked until then.`
+        : `The command guard failed (${e?.message ?? e}), so the command is blocked. Run it again.`,
+  };
 }
-const root = projectRoot(input);
-const session = input.cwd || root; // where the session's commands start
-const verdict = check(
-  String(input.tool_input?.command ?? ""),
-  session,
-  input.tool_name === "PowerShell",
-  loadConfig(root),
-  0,
-  session,
-);
 if (verdict) emitDecision(verdict.decision, verdict.reason);
 process.exit(0);

@@ -1,6 +1,8 @@
 // Shared config loader for the orchestrator-kit hooks.
 // Reads .claude/hooks/guard-config.json from the project; missing keys fall
-// back to the defaults below, so a partial file is fine.
+// back to the defaults below, so a partial file (or no file) is fine. A file
+// that exists but isn't valid JSON, or a known key with a value of the wrong
+// type, is an error, never "use the defaults".
 import fs from "node:fs";
 import path from "node:path";
 
@@ -24,15 +26,91 @@ export function projectRoot(input) {
   return process.env.CLAUDE_PROJECT_DIR || input?.cwd || process.cwd();
 }
 
-export function loadConfig(root) {
-  let user = {};
-  try {
-    user = JSON.parse(fs.readFileSync(path.join(root, ".claude", "hooks", "guard-config.json"), "utf8"));
-  } catch {
-    // no file or invalid JSON: defaults only
+// Thrown when guard-config.json exists but can't be used (unreadable, invalid
+// JSON, not an object, a known key with a value of the wrong type). The guards
+// deny on it: falling back to the defaults, or reading `null` as "no protected
+// branches", would quietly drop the project's own rules.
+export class ConfigError extends Error {
+  constructor(file, reason) {
+    super(
+      `guard-config.json can't be used (${reason}), so the hooks can't tell what's allowed. Fix ${file} (it must be a plain JSON object, no comments); a missing file uses the defaults, and so does a missing key.`,
+    );
+    this.file = file;
+    this.reason = reason;
   }
-  return { ...DEFAULTS, ...user, merge: { ...DEFAULTS.merge, ...(user.merge ?? {}) } };
 }
+
+// What each known key must hold when it's present. A missing key keeps its
+// default; unknown keys are left alone.
+const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const isText = (v) => typeof v === "string" && v.length > 0;
+const listOf = (ok) => (v) => Array.isArray(v) && v.every(ok);
+const isCount = (v) => Number.isInteger(v) && v >= 0;
+const TYPES = {
+  notesDir: [isText, "a non-empty string (a folder)"],
+  protectedBranches: [listOf(isText), "a list of branch names (non-empty strings)"],
+  merge: [
+    (v) => isObject(v) && ["blockSquash", "askOwner"].every((k) => v[k] === undefined || typeof v[k] === "boolean"),
+    'an object, like { "blockSquash": true, "askOwner": true }',
+  ],
+  blockedCommands: [
+    listOf(
+      (r) =>
+        isObject(r) &&
+        isText(r.command) &&
+        (r.args === undefined || listOf((a) => typeof a === "string")(r.args)) &&
+        (r.reason === undefined || typeof r.reason === "string"),
+    ),
+    'a list of objects, each { "command": "...", "args": ["..."] } (args and reason optional)',
+  ],
+  verifyCommand: [isText, "a non-empty string (a command)"],
+  maxVerifyBounces: [isCount, "a whole number, 0 or more"],
+  worktreesDir: [isText, "a non-empty string (a folder)"],
+  maxTickets: [(v) => Number.isInteger(v) && v > 0, "a whole number, 1 or more"],
+  worktreeCopy: [listOf(isText), "a list of file paths (non-empty strings)"],
+  worktreeSetup: [
+    listOf((e) => isText(e) || (isObject(e) && isText(e.command) && (e.dir === undefined || isText(e.dir)))),
+    'a list of commands, each a string or { "dir": "...", "command": "..." }',
+  ],
+  ticketPattern: [isText, "a non-empty string (a regular expression)"],
+  branchPrefix: [(v) => typeof v === "string", "a string"],
+};
+
+// A short spelling of a bad value for the error message.
+function shown(v) {
+  const s = JSON.stringify(v) ?? String(v);
+  return s.length > 60 ? `${s.slice(0, 57)}...` : s;
+}
+
+// The project's config over the defaults. No file: defaults only. A file that
+// exists but can't be used: throws ConfigError.
+export function loadConfig(root) {
+  const file = path.join(root, ".claude", "hooks", "guard-config.json");
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT" || e.code === "ENOTDIR") return loadFrom({});
+    throw new ConfigError(file, e.code ?? e.message);
+  }
+  let user;
+  try {
+    user = JSON.parse(text.replace(/^\uFEFF/, "")); // Windows editors may add a BOM
+  } catch (e) {
+    throw new ConfigError(file, `invalid JSON: ${e.message}`);
+  }
+  if (!isObject(user)) throw new ConfigError(file, "not a JSON object");
+  for (const [key, [ok, want]] of Object.entries(TYPES))
+    if (Object.hasOwn(user, key) && !ok(user[key]))
+      throw new ConfigError(file, `\`${key}\` must be ${want}, not ${shown(user[key])}`);
+  return loadFrom(user);
+}
+
+const loadFrom = (user) => ({
+  ...DEFAULTS,
+  ...user,
+  merge: { ...DEFAULTS.merge, ...(user.merge ?? {}) },
+});
 
 export function readStdin() {
   return new Promise((resolve) => {

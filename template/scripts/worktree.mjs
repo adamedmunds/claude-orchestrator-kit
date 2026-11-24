@@ -55,8 +55,13 @@ try {
 } catch (e) {
   fail(`Couldn't load ${hooks}/config.mjs and worktrees.mjs (${e.message}). Install the orchestrator kit first.`);
 }
-const { branchOf, inside, samePath, worktrees } = helpers;
-const config = loadConfig(main);
+const { branchOf, GitUnknown, inside, samePath, worktrees } = helpers;
+let config;
+try {
+  config = loadConfig(main);
+} catch (e) {
+  fail(e.message);
+}
 let TICKET;
 try {
   TICKET = new RegExp(config.ticketPattern);
@@ -158,11 +163,21 @@ function remove() {
   const [ticketArg] = rest;
   if (!ticketArg) fail("Usage: npm run wt -- remove <ticket>");
   const { dir } = ticketDir(ticketArg);
-  if (!worktrees(main).some((d) => samePath(d, dir)))
+  // The shared helpers throw GitUnknown when git gives no answer: say so in
+  // one line and don't remove, rather than print a stack trace.
+  const known = (fn) => {
+    try {
+      return fn();
+    } catch (e) {
+      if (e instanceof GitUnknown) fail(`${e.message}; not removing.`);
+      throw e;
+    }
+  };
+  if (!known(() => worktrees(main)).some((d) => samePath(d, dir)))
     fail(`${dir} isn't one of this repo's ticket worktrees (see npm run wt -- list).`);
   const cwd = path.resolve(process.cwd());
   if (samePath(cwd, dir) || inside(dir, cwd)) fail(`Run this from the main checkout (${main}), not from inside ${dir}.`);
-  const branch = branchOf(dir);
+  const branch = known(() => branchOf(dir));
 
   // Every check must succeed; anything we can't read means "don't remove".
   const dirty = out(["status", "--porcelain"], dir);

@@ -7,19 +7,56 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check } from "../template/.claude/hooks/command-rules.mjs";
-import { loadConfig } from "../template/.claude/hooks/config.mjs";
+import { DEFAULTS, loadConfig } from "../template/.claude/hooks/config.mjs";
+import { spawnRetry } from "../template/.claude/hooks/worktrees.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hooks = path.join(kit, "template", ".claude", "hooks");
 // realpath: git reports resolved paths, so compare against the same spelling.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-test-")));
-after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+after(() => {
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+  // The stop gate's per-agent state files for this run's projects (their
+  // names hold the end of the project path, so this run's folder name).
+  for (const f of fs.readdirSync(os.tmpdir()))
+    if (/^orch-kit-(bounces|worktree)-/.test(f) && f.includes(path.basename(tmp)))
+      fs.rmSync(path.join(os.tmpdir(), f), { recursive: true, force: true });
+});
+
+// On a busy machine a process sometimes fails to start at all. That says
+// nothing about the hook under test, so retry it, and never read a run that
+// didn't happen as an answer.
+function spawn(cmd, args, opts) {
+  const r = spawnRetry(cmd, args, opts, 5);
+  if (r.error) assert.fail(`couldn't run ${cmd} ${args.join(" ")}: ${r.error.message}`);
+  return r;
+}
+// A guard says nothing (exit 0, no output) to allow; anything else is a crash.
+const decision = (r) => {
+  assert.equal(r.status, 0, `hook exited ${r.status}: ${r.stderr}`);
+  return r.stdout ? JSON.parse(r.stdout).hookSpecificOutput.permissionDecision : "allow";
+};
+const reason = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+// The stop gate always exits 0. It lets the agent stop by printing nothing, and
+// sends it back with {"decision":"block","reason"} on stdout. An exit 2 with
+// the reason on stderr can be read as a non-blocking error (when stderr says a
+// file is missing), so it must never be the way it bounces; stderr stays empty.
+const gate = (r) => {
+  assert.equal(r.status, 0, `stop gate exited ${r.status}: ${r.stderr}`);
+  assert.equal(r.stderr, "", "the stop gate writes nothing on stderr");
+  if (!r.stdout) return "stop";
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.decision, "block", r.stdout);
+  assert.equal(typeof out.reason, "string");
+  return "block";
+};
+const gateReason = (r) => (gate(r) === "block" ? JSON.parse(r.stdout).reason : "");
 
 function repo(name, branch) {
   const dir = path.join(tmp, name);
   fs.mkdirSync(dir);
-  spawnSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
-  if (branch !== "main") spawnSync("git", ["checkout", "-q", "-b", branch], { cwd: dir });
+  spawn("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  if (branch !== "main") spawn("git", ["checkout", "-q", "-b", branch], { cwd: dir });
   fs.mkdirSync(path.join(dir, ".claude", "hooks"), { recursive: true });
   fs.copyFileSync(path.join(hooks, "guard-config.json"), path.join(dir, ".claude", "hooks", "guard-config.json"));
   return dir;
@@ -156,8 +193,8 @@ describe("command guard: config", () => {
 });
 
 function runHook(file, input, env = {}) {
-  return spawnSync("node", [path.join(hooks, file)], {
-    input: JSON.stringify(input),
+  return spawn(process.execPath, [path.join(hooks, file)], {
+    input: typeof input === "string" ? input : JSON.stringify(input),
     encoding: "utf8",
     env: { ...process.env, ...env },
   });
@@ -165,10 +202,8 @@ function runHook(file, input, env = {}) {
 
 describe("orchestrator guard", () => {
   const env = { CLAUDE_PROJECT_DIR: onFeat };
-  const decide = (agent_type, file_path, extra = {}) => {
-    const r = runHook("orchestrator-guard.mjs", { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: onFeat, ...extra }, env);
-    return r.stdout.includes('"deny"') ? "deny" : "allow";
-  };
+  const decide = (agent_type, file_path, extra = {}) =>
+    decision(runHook("orchestrator-guard.mjs", { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: onFeat, ...extra }, env));
   test("blocks the orchestrator editing code", () => assert.equal(decide("orchestrator", path.join(onFeat, "src", "a.ts")), "deny"));
   test("allows its notes folder", () => assert.equal(decide("orchestrator", path.join(onFeat, "docs", "agents", "runs", "x", "brief.md")), "allow"));
   test("blocks .. escapes", () => assert.equal(decide("orchestrator", "docs/agents/../../src/a.ts"), "deny"));
@@ -191,40 +226,48 @@ describe("implementer stop gate", () => {
     const c = JSON.parse(fs.readFileSync(p, "utf8"));
     fs.writeFileSync(p, JSON.stringify({ ...c, verifyCommand: cmd }));
   };
-  const stop = (input) => runHook("implementer-stop.mjs", { cwd: proj, ...input }, { CLAUDE_PROJECT_DIR: proj }).status;
+  const stop = (input) => gate(runHook("implementer-stop.mjs", { cwd: proj, ...input }, { CLAUDE_PROJECT_DIR: proj }));
   test("passes when verify passes", () => {
     setVerify('node -e "process.exit(0)"');
-    assert.equal(stop({ agent_id: "a1" }), 0);
+    assert.equal(stop({ agent_id: "a1" }), "stop");
   });
   test("sends back twice, then lets it stop, then a resumed run is gated again", () => {
     setVerify('node -e "process.exit(1)"');
-    assert.deepEqual([1, 2, 3, 4].map(() => stop({ agent_id: "b1" })), [2, 2, 0, 2]);
+    assert.deepEqual([1, 2, 3, 4].map(() => stop({ agent_id: "b1" })), ["block", "block", "stop", "block"]);
     setVerify('node -e "process.exit(0)"');
-    assert.equal(stop({ agent_id: "b1" }), 0); // and clears the counter
+    assert.equal(stop({ agent_id: "b1" }), "stop"); // and clears the counter
   });
   test("without an agent id it bounces once", () => {
     setVerify('node -e "process.exit(1)"');
-    assert.equal(stop({}), 2);
-    assert.equal(stop({ stop_hook_active: true }), 0);
+    assert.equal(stop({}), "block");
+    assert.equal(stop({ stop_hook_active: true }), "stop");
+  });
+  // Claude Code reads an exit 2 with empty stdout whose stderr says a file is
+  // missing as a non-blocking error, which would let the agent stop unverified.
+  test("a verify failure that mentions a missing file still blocks", () => {
+    setVerify(`node -e "console.log('Error: ENOENT: No such file or directory, open x.json'); process.exit(1)"`);
+    const r = runHook("implementer-stop.mjs", { cwd: proj, agent_id: "c1" }, { CLAUDE_PROJECT_DIR: proj });
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /No such file or directory/);
   });
 });
 
 // --- parallel tickets: a real repo with a ticket worktree ---------------------
 
 const g = (args, cwd) => {
-  const r = spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf8" });
+  const r = spawn("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   return r.stdout.trim();
 };
 // A committed repo on main whose verify command fails while a FAIL file
-// exists in the folder it runs in.
+// exists in the folder it runs in, printing the file's text on stderr.
 function mkrepo(name) {
   const d = path.join(tmp, name);
   fs.mkdirSync(path.join(d, "scripts"), { recursive: true });
   fs.mkdirSync(path.join(d, ".claude", "hooks"), { recursive: true });
   fs.writeFileSync(
     path.join(d, "scripts", "verify.mjs"),
-    'import fs from "node:fs"; process.exit(fs.existsSync("FAIL") ? 1 : 0);\n',
+    'import fs from "node:fs";\nif (fs.existsSync("FAIL")) {\n  process.stderr.write(fs.readFileSync("FAIL", "utf8"));\n  process.exit(1);\n}\n',
   );
   const c = JSON.parse(fs.readFileSync(path.join(hooks, "guard-config.json"), "utf8"));
   fs.writeFileSync(
@@ -243,7 +286,71 @@ const solo = mkrepo("wt-solo"); // a repo with no worktrees
 const rel = ".claude/worktrees/abc-1";
 const fwd = (p) => p.replaceAll("\\", "/");
 const bash = (p) => fwd(p).replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
-const decision = (r) => (r.stdout ? JSON.parse(r.stdout).hookSpecificOutput.permissionDecision : "allow");
+
+// --- when the hooks can't tell: git with no answer, odd folders, bad config ----
+
+// A repo (on main, with a ticket worktree) whose .git/config has a bad line:
+// every git command in it exits 128 with "fatal: bad config line ...". Git
+// uses 128 for any fatal error, so that must not read as "not a checkout".
+const corrupt = mkrepo("corrupt");
+g(["worktree", "add", "-q", path.join(corrupt, ".claude", "worktrees", "abc-2"), "-b", "feat/abc-2-x"], corrupt);
+fs.appendFileSync(path.join(corrupt, ".git", "config"), NL + "[[[bad" + NL);
+// A real folder outside any repo: git says "not a git repository".
+const plain = path.join(tmp, "plain");
+fs.mkdirSync(plain);
+// The same answer must hold when the user's locale would translate git's message.
+const german = { LANG: "de_DE.UTF-8", LC_ALL: "de_DE.UTF-8", LANGUAGE: "de" };
+
+// Runs a hook with only `bin` on PATH, so git is whatever `bin` holds (or
+// missing). `input` is sent as is when it's a string.
+const withoutPath = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
+const runIn = (bin, file, input, project = main) =>
+  spawn(process.execPath, [path.join(hooks, file)], {
+    input: typeof input === "string" ? input : JSON.stringify(input),
+    encoding: "utf8",
+    env: { ...withoutPath, PATH: bin, CLAUDE_PROJECT_DIR: project },
+  });
+const noGit = path.join(tmp, "bin-empty"); // a PATH with no git on it
+fs.mkdirSync(noGit);
+// A git that starts but gives no answer: it runs node on a script named after
+// its first argument in the folder it runs in (`git branch ...` runs
+// ./branch), and with no such script node exits 1. Stands in for git dying at
+// start-up (on Windows, exit 0xC0000142) or failing in some other way.
+const brokenGit = path.join(tmp, "bin-broken");
+fs.mkdirSync(brokenGit);
+if (process.platform === "win32") {
+  const exe = path.join(brokenGit, "git.exe");
+  try {
+    fs.linkSync(process.execPath, exe);
+  } catch {
+    fs.copyFileSync(process.execPath, exe);
+  }
+} else {
+  const sh = path.join(brokenGit, "git");
+  fs.writeFileSync(sh, `#!/bin/sh\n[ -f "$1" ] && exec "${process.execPath}" "$@"\nexit 1\n`);
+  fs.chmodSync(sh, 0o755);
+}
+// A folder where that broken git answers from scripts: `scripts(dir)` maps a
+// git subcommand to the JS it runs there. Used for answers real git only gives
+// in a race (it finds the main checkout, then contradicts itself).
+function fakeCheckout(name, scripts) {
+  const d = path.join(tmp, name);
+  fs.mkdirSync(d, { recursive: true });
+  for (const [sub, js] of Object.entries(scripts(d))) fs.writeFileSync(path.join(d, sub), js);
+  return d;
+}
+const says = (text) => `process.stdout.write(${JSON.stringify(text)});\n`;
+const notARepo =
+  'process.stderr.write("fatal: not a git repository (or any of the parent directories): .git\\n"); process.exit(128);\n';
+// A repo whose guard-config.json exists but isn't valid JSON (a trailing
+// comma). It protects `develop`, and it's on develop: falling back to the
+// defaults would protect only main and let a commit here through.
+const badConfig = repo("bad-config", "develop");
+fs.writeFileSync(path.join(badConfig, ".claude", "hooks", "guard-config.json"), '{ "protectedBranches": ["develop"], }\n');
+// A repo with no guard-config.json at all: the defaults apply.
+const noConfig = path.join(tmp, "no-config");
+fs.mkdirSync(noConfig);
+g(["init", "-q", "-b", "main"], noConfig);
 
 describe("command guard: following cd, git -C and subshells to the branch", () => {
   const v = (cmd, where, ps = false) => check(cmd, where, ps, config)?.decision ?? "allow";
@@ -392,40 +499,40 @@ describe("implementer stop gate: worktrees", () => {
     }
   };
   test("passes when verify passes in the named worktree", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: `Done.${NL}WORKTREE: ${wt}` }).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `Done.${NL}WORKTREE: ${wt}` })), "stop"));
   test("reads a markdown-wrapped line", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: `- **WORKTREE:** ${BT}${wt}${BT}` }).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `- **WORKTREE:** ${BT}${wt}${BT}` })), "stop"));
   if (process.platform === "win32")
     test("reads a Git Bash path", () =>
-      assert.equal(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${bash(wt)}` }).status, 0));
+      assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${bash(wt)}` })), "stop"));
   test("runs verify in the worktree, not the main checkout", () =>
     withFail(wt, () => {
       const r = stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` });
-      assert.equal(r.status, 2);
-      assert.match(r.stderr, /failed in .*abc-1/);
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /failed in .*abc-1/);
     }));
   test("a failing main checkout doesn't block a passing worktree", () =>
-    withFail(main, () => assert.equal(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` }).status, 0)));
+    withFail(main, () => assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` })), "stop")));
   test("the main checkout can be named (e.g. a mockup-only run)", () =>
-    withFail(wt, () => assert.equal(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${main}` }).status, 0)));
+    withFail(wt, () => assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${main}` })), "stop")));
   test("missing line while worktrees exist bounces twice, then lets it stop", () => {
     const a = id();
-    assert.deepEqual([1, 2, 3].map(() => stop({ agent_id: a, last_assistant_message: "Done." }).status), [2, 2, 0]);
+    assert.deepEqual([1, 2, 3].map(() => gate(stop({ agent_id: a, last_assistant_message: "Done." }))), ["block", "block", "stop"]);
   });
   test("a follow-up report without the line reuses the earlier folder", () => {
     const a = id();
-    withFail(wt, () => assert.equal(stop({ agent_id: a, last_assistant_message: `WORKTREE: ${wt}` }).status, 2));
-    assert.equal(stop({ agent_id: a, last_assistant_message: "Fixed the lint." }).status, 0);
+    withFail(wt, () => assert.equal(gate(stop({ agent_id: a, last_assistant_message: `WORKTREE: ${wt}` })), "block"));
+    assert.equal(gate(stop({ agent_id: a, last_assistant_message: "Fixed the lint." })), "stop");
   });
   test("a BLOCKED report may stop without the line", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: "BLOCKED: which colour?" }).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: "BLOCKED: which colour?" })), "stop"));
   test("a bogus path bounces", () => {
     const r = stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${path.join(tmp, "nope")}` });
-    assert.equal(r.status, 2);
-    assert.match(r.stderr, /isn't a checkout/);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /isn't a checkout/);
   });
   test("no worktrees: the main checkout without the line", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: "Done.", cwd: solo }, solo).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: "Done.", cwd: solo }, solo)), "stop"));
   test("falls back to the transcript", () => {
     const t = path.join(tmp, "t.jsonl");
     fs.writeFileSync(
@@ -435,7 +542,521 @@ describe("implementer stop gate: worktrees", () => {
         JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `ok${NL}WORKTREE: ${wt}` }] } }),
       ].join(NL),
     );
-    withFail(main, () => assert.equal(stop({ agent_id: id(), agent_transcript_path: t }).status, 0));
+    withFail(main, () => assert.equal(gate(stop({ agent_id: id(), agent_transcript_path: t })), "stop"));
+  });
+});
+
+describe("command guard: if it can't tell, it blocks", () => {
+  const guard = (bin, command, cwd, project = main) =>
+    runIn(bin, "command-guard.mjs", { tool_name: "Bash", tool_input: { command }, cwd }, project);
+  const unreadable = [
+    ["git can't run", (command) => guard(noGit, command, main), /\(.+\)/],
+    [
+      "git fails (bad .git/config)",
+      (command) =>
+        runHook("command-guard.mjs", { tool_name: "Bash", tool_input: { command }, cwd: corrupt }, { CLAUDE_PROJECT_DIR: corrupt }),
+      /\(exit 128: fatal: bad config line/,
+    ],
+  ];
+  const needBranch = [
+    "git commit -m x",
+    "git push",
+    "git push origin HEAD",
+    "git cherry-pick abc123",
+    "git revert abc123",
+    "git am fix.patch",
+    "git merge feat/abc-1-x",
+    "git pull origin feat/abc-1-x",
+  ];
+  for (const [label, attempt, detail] of unreadable)
+    for (const command of needBranch)
+      test(`${label}: ${command} on main -> deny`, () => {
+        const r = attempt(command);
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /Couldn't read the branch in .*: git didn't run \(.+\)\. Run the command again\./);
+        assert.match(reason(r), detail);
+      });
+  test("check() itself denies when git can't answer", () => {
+    const cfg = loadConfig(corrupt);
+    assert.equal(check("git commit -m x", corrupt, false, cfg)?.decision, "deny");
+  });
+  test("a folder outside any repo is not a checkout: judged by the session's folder", () => {
+    for (const env of [{}, german]) {
+      const at = (where) =>
+        decision(
+          runHook(
+            "command-guard.mjs",
+            { tool_name: "Bash", tool_input: { command: `cd ${fwd(plain)} && git commit -m x` }, cwd: where },
+            { ...env, CLAUDE_PROJECT_DIR: main },
+          ),
+        );
+      assert.equal(at(wt), "allow");
+      assert.equal(at(main), "deny");
+    }
+  });
+  test("git can't run: a command that needs no branch is allowed", () => {
+    assert.equal(decision(guard(noGit, "echo hi", main)), "allow");
+    assert.equal(decision(guard(noGit, "git push origin feat/x", main)), "allow");
+  });
+  test("git started but gave no answer: deny, and never fall back to the session's folder", () => {
+    // `home` answers feat/x through the broken git; `bare` gets no answer.
+    const home = fakeCheckout("fake-feat", () => ({ branch: 'console.log("feat/x");\n' }));
+    const bare = fakeCheckout("fake-bare", () => ({}));
+    assert.equal(decision(guard(brokenGit, "git commit -m x", home)), "allow");
+    const r = guard(brokenGit, `git -C ${fwd(bare)} commit -m x`, home);
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /Couldn't read the branch in .*fake-bare: git didn't run \(exit 1/);
+    assert.equal(decision(guard(brokenGit, `cd ${fwd(bare)} && git push`, home)), "deny");
+  });
+  for (const raw of ["not json", "null", "42"])
+    test(`unreadable hook input ${JSON.stringify(raw)} -> deny`, () => {
+      const r = runIn(noGit, "command-guard.mjs", raw);
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /couldn't read the hook input/);
+    });
+  test("an error in the guard -> deny", () => {
+    // A cwd that isn't a path makes following the `cd` throw.
+    const r = runIn(noGit, "command-guard.mjs", { tool_name: "Bash", tool_input: { command: "cd x && echo hi" }, cwd: 5 }, onFeat);
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /The command guard failed/);
+  });
+});
+
+describe("guard-config.json: a missing file uses the defaults, a broken one fails closed", () => {
+  test("loadConfig: no file gives the defaults", () =>
+    assert.deepEqual(loadConfig(noConfig).protectedBranches, DEFAULTS.protectedBranches));
+  test("loadConfig: invalid JSON throws instead of using the defaults", () =>
+    assert.throws(() => loadConfig(badConfig), /guard-config\.json can't be used \(invalid JSON/));
+  test("loadConfig: a JSON value that isn't an object throws", () => {
+    const d = repo("array-config", "feat/x");
+    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), '["main"]');
+    assert.throws(() => loadConfig(d), /not a JSON object/);
+  });
+  test("loadConfig: a byte-order mark is fine", () => {
+    const d = repo("bom-config", "feat/x");
+    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), '\uFEFF{ "protectedBranches": ["trunk"] }');
+    assert.deepEqual(loadConfig(d).protectedBranches, ["trunk"]);
+  });
+  const cmd = (command, project) =>
+    runHook("command-guard.mjs", { tool_name: "Bash", tool_input: { command }, cwd: project }, { CLAUDE_PROJECT_DIR: project });
+  test("command guard: a broken config denies, with the reason", () => {
+    for (const command of ["git commit -m x", "echo hi"]) {
+      const r = cmd(command, badConfig);
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /guard-config\.json can't be used/);
+    }
+  });
+  test("command guard: no config file protects the default branch", () => {
+    assert.equal(decision(cmd("git commit -m x", noConfig)), "deny");
+    assert.equal(decision(cmd("echo hi", noConfig)), "allow");
+  });
+  test("orchestrator guard: a broken config denies, even in the notes folder", () => {
+    const r = runHook(
+      "orchestrator-guard.mjs",
+      { agent_type: "orchestrator", tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "docs", "agents", "b.md") }, cwd: badConfig },
+      { CLAUDE_PROJECT_DIR: badConfig },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /guard-config\.json can't be used/);
+  });
+  test("implementer guard: a broken config denies", () => {
+    const r = runHook(
+      "implementer-guard.mjs",
+      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "src", "a.ts") }, cwd: badConfig },
+      { CLAUDE_PROJECT_DIR: badConfig },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /guard-config\.json can't be used/);
+  });
+  test("other sessions' edits don't read the config", () =>
+    assert.equal(
+      decision(runHook("orchestrator-guard.mjs", { tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "a.ts") }, cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig })),
+      "allow",
+    ));
+  // A value of the wrong type must not quietly turn a rule off: `null` or an
+  // object for protectedBranches used to read as "no protected branches", and
+  // a string blockedCommands was walked letter by letter.
+  const withConfig = (name, value) => {
+    const d = repo(name, "main");
+    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), JSON.stringify(value));
+    return d;
+  };
+  const wrong = [
+    ["protectedBranches", null],
+    ["protectedBranches", { main: true }],
+    ["protectedBranches", "main"],
+    ["protectedBranches", true],
+    ["protectedBranches", 1],
+    ["protectedBranches", ["main", ""]],
+    ["protectedBranches", ["main", 1]],
+    ["blockedCommands", "supabase db push"],
+    ["blockedCommands", null],
+    ["blockedCommands", [{ args: ["db", "push"] }]],
+    ["blockedCommands", [{ command: "supabase", args: "db push" }]],
+    ["blockedCommands", [{ command: "supabase", args: ["db", 1] }]],
+    ["blockedCommands", ["supabase"]],
+    ["merge", null],
+    ["merge", true],
+    ["merge", ["blockSquash"]],
+    ["merge", { blockSquash: "yes" }],
+    ["maxVerifyBounces", -1],
+    ["maxVerifyBounces", 1.5],
+    ["maxVerifyBounces", "2"],
+    ["maxVerifyBounces", null],
+    ["notesDir", 5],
+    ["notesDir", ""],
+    ["verifyCommand", ["npm", "test"]],
+    ["worktreesDir", null],
+    ["maxTickets", "3"],
+    ["worktreeCopy", ".env"],
+    ["worktreeSetup", "npm ci"],
+    ["worktreeSetup", [{ dir: "apps/web" }]],
+    ["ticketPattern", 5],
+    ["branchPrefix", null],
+  ];
+  let k = 0;
+  for (const [key, value] of wrong)
+    test(`loadConfig: ${key} = ${JSON.stringify(value)} throws`, () => {
+      const d = withConfig(`typed-${k++}`, { [key]: value });
+      assert.throws(() => loadConfig(d), (e) => {
+        assert.match(e.message, /guard-config\.json can't be used/);
+        assert.match(e.message, new RegExp(`\`${key}\``));
+        return true;
+      });
+    });
+  // People copy the README's example into guard-config.json, so it must be
+  // plain JSON (no comments) that loadConfig accepts, with every known key.
+  test("the README's guard-config.json example is plain JSON that loads", () => {
+    const readme = fs.readFileSync(path.join(kit, "README.md"), "utf8").replace(/\r\n/g, "\n");
+    const section = readme.slice(readme.indexOf("## guard-config.json"));
+    const m = /```(\w*)\n([\s\S]*?)\n```/.exec(section);
+    assert.ok(m, "no code block under ## guard-config.json");
+    assert.equal(m[1], "json");
+    const example = JSON.parse(m[2]);
+    assert.deepEqual(Object.keys(example).sort(), Object.keys(DEFAULTS).sort());
+    const d = withConfig("readme-example", example);
+    assert.doesNotThrow(() => loadConfig(d));
+  });
+  test("loadConfig: present keys of the right type load, missing ones keep their defaults", () => {
+    const d = withConfig("typed-ok", {
+      protectedBranches: [],
+      blockedCommands: [{ command: "rm" }, { command: "supabase", args: ["db", "push"], reason: "no" }],
+      merge: { askOwner: false },
+      maxVerifyBounces: 0,
+      worktreeSetup: ["npm ci", { dir: "apps/web", command: "npm ci" }],
+      branchPrefix: "",
+      someFutureKey: { anything: 1 },
+    });
+    const c = loadConfig(d);
+    assert.deepEqual(c.protectedBranches, []);
+    assert.deepEqual(c.merge, { blockSquash: true, askOwner: false });
+    assert.equal(c.maxVerifyBounces, 0);
+    assert.equal(c.notesDir, DEFAULTS.notesDir);
+    assert.equal(c.verifyCommand, DEFAULTS.verifyCommand);
+  });
+  for (const value of [null, { main: true }, "main", true])
+    test(`command guard: protectedBranches = ${JSON.stringify(value)} denies a commit on main, with the reason`, () => {
+      const d = withConfig(`typed-cmd-${k++}`, { protectedBranches: value });
+      for (const command of ["git commit -m x", "git push origin main"]) {
+        const r = cmd(command, d);
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /guard-config\.json can't be used .*`protectedBranches`/);
+      }
+    });
+  test("command guard: a string blockedCommands denies, with the reason", () => {
+    const d = withConfig("typed-blocked", { blockedCommands: "supabase db push" });
+    const r = cmd("npx supabase db push", d);
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /guard-config\.json can't be used .*`blockedCommands`/);
+  });
+  for (const value of [null, { main: true }, "main"])
+    test(`implementer guard: protectedBranches = ${JSON.stringify(value)} denies, with the reason`, () => {
+      const d = withConfig(`typed-impl-${k++}`, { protectedBranches: value });
+      const r = runHook(
+        "implementer-guard.mjs",
+        { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: d },
+        { CLAUDE_PROJECT_DIR: d },
+      );
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /guard-config\.json can't be used .*`protectedBranches`/);
+    });
+  test("stop gate: a broken config bounces, with the reason", () => {
+    const r = runHook("implementer-stop.mjs", { agent_id: `cfg-${process.pid}`, last_assistant_message: "Done.", cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig });
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /The stop check failed \(guard-config\.json can't be used/);
+  });
+});
+
+describe("implementer guard: if it can't tell, it blocks", () => {
+  const edit = (bin, agent_type, file_path) =>
+    runIn(bin, "implementer-guard.mjs", { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: main });
+  test("git can't run: an implementer edit is denied", () => {
+    const r = edit(noGit, "implementer", path.join(main, "src", "a.ts"));
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /git didn't run in .*\(.+\)\. Try the edit again\./);
+  });
+  test("git started but gave no answer: an implementer edit is denied", () =>
+    assert.equal(decision(edit(brokenGit, "implementer", path.join(wt, "src", "a.ts"))), "deny"));
+  test("git fails (bad .git/config): an implementer edit of the main checkout is denied", () => {
+    const r = runHook(
+      "implementer-guard.mjs",
+      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(corrupt, "src", "a.ts") }, cwd: corrupt },
+      { CLAUDE_PROJECT_DIR: corrupt },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /git didn't run in .*\(exit 128: fatal: bad config line.*\)\. Try the edit again\./);
+  });
+  test("a folder outside any repo: an implementer edit there is left alone", () => {
+    for (const env of [{}, german])
+      assert.equal(
+        decision(
+          runHook(
+            "implementer-guard.mjs",
+            { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(plain, "a.ts") }, cwd: plain },
+            { ...env, CLAUDE_PROJECT_DIR: plain },
+          ),
+        ),
+        "allow",
+      );
+  });
+  // Git finds the main checkout (with a ticket worktree), then contradicts itself.
+  const contradicts = (name, answers) => {
+    const d = fakeCheckout(name, (dir) => ({
+      "rev-parse": says(path.join(dir, ".git")),
+      worktree: says(`worktree ${dir}\nbranch refs/heads/main\n\nworktree ${path.join(dir, "wt")}\nbranch refs/heads/feat/x\n`),
+      branch: says("main"),
+      ...answers,
+    }));
+    return runIn(
+      brokenGit,
+      "implementer-guard.mjs",
+      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: d },
+      d,
+    );
+  };
+  test("fake git answers like a healthy repo: the edit is denied as usual", () => {
+    const r = contradicts("fake-healthy", {});
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /is in the main checkout/);
+  });
+  test("git finds the main checkout, then says it isn't one: the edit is denied", () => {
+    const r = contradicts("fake-no-branch", { branch: notARepo });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /isn't a checkout/);
+  });
+  test("git finds the main checkout, then lists no checkouts: the edit is denied", () => {
+    const r = contradicts("fake-no-list", { worktree: says("") });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /git listed no checkouts/);
+  });
+  test("git can't run: other agents are left alone", () =>
+    assert.equal(decision(edit(noGit, "claude", path.join(main, "src", "a.ts"))), "allow"));
+  for (const raw of ["{", "null", "42"])
+    test(`unreadable hook input ${JSON.stringify(raw)} -> deny`, () => {
+      const r = runIn(noGit, "implementer-guard.mjs", raw);
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /couldn't read the hook input/);
+    });
+  test("an error in the guard -> deny", () => {
+    const r = runHook(
+      "implementer-guard.mjs",
+      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: 5 }, cwd: main },
+      { CLAUDE_PROJECT_DIR: main },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /The implementer guard failed/);
+  });
+});
+
+describe("orchestrator guard: if it can't tell, it blocks", () => {
+  const orch = (input) => runIn(noGit, "orchestrator-guard.mjs", input, onFeat);
+  for (const raw of ["{", "null", "42"])
+    test(`unreadable hook input ${JSON.stringify(raw)} -> deny`, () => {
+      const r = orch(raw);
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /couldn't read the hook input/);
+    });
+  test("an error in the guard -> deny", () => {
+    const r = orch({ agent_type: "orchestrator", tool_input: { file_path: 5 }, cwd: onFeat });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /The orchestrator guard failed/);
+  });
+});
+
+describe("implementer stop gate: if it can't tell, it bounces", () => {
+  const stop = (input, project = main, env = {}) =>
+    runHook("implementer-stop.mjs", { cwd: main, ...input }, { ...env, CLAUDE_PROJECT_DIR: project });
+  let n = 0;
+  const id = () => `fc-${process.pid}-${n++}`;
+  // The gate's per-agent state files, as it names them.
+  const slug = (project) => path.resolve(project).replace(/[^a-zA-Z0-9]/g, "-").slice(-40);
+  const counterOf = (a, project = main) => path.join(os.tmpdir(), `orch-kit-bounces-${slug(project)}-${a}`);
+  const savedFolder = (a, project = main) => path.join(os.tmpdir(), `orch-kit-worktree-${slug(project)}-${a}`);
+
+  // If git can't list the checkouts, don't verify the main checkout instead:
+  // bounce, and don't remember a folder.
+  for (const [label, bin] of [
+    ["can't run", noGit],
+    ["started but gave no answer", brokenGit],
+  ])
+    test(`git ${label}: bounces instead of verifying the main checkout`, () => {
+      const a = id();
+      for (const msg of ["Done.", `Done.${NL}WORKTREE: ${wt}`]) {
+        const r = runIn(bin, "implementer-stop.mjs", { agent_id: a, last_assistant_message: msg, cwd: main });
+        assert.equal(gate(r), "block");
+        assert.match(gateReason(r), /Couldn't list the checkouts: git didn't run \(.+\); try again/);
+        assert.equal(fs.existsSync(savedFolder(a)), false);
+      }
+    });
+  test("not a git checkout: bounces instead of verifying it", () => {
+    const a = id();
+    const r = stop({ agent_id: a, last_assistant_message: "Done.", cwd: plain }, plain);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /Couldn't list the checkouts: git says .* isn't a checkout/);
+    assert.equal(fs.existsSync(savedFolder(a, plain)), false);
+  });
+  test("git fails (bad .git/config): bounces with git's error", () => {
+    const a = id();
+    const r = stop({ agent_id: a, last_assistant_message: "Done.", cwd: corrupt }, corrupt);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /Couldn't list the checkouts: git didn't run \(exit 128: fatal: bad config line.*\); try again/);
+    assert.equal(fs.existsSync(savedFolder(a, corrupt)), false);
+  });
+  test("git finds the main checkout but lists no checkouts: bounces", () => {
+    const d = fakeCheckout("fake-empty-list", (dir) => ({
+      "rev-parse": says(path.join(dir, ".git")),
+      worktree: says(""),
+    }));
+    const a = id();
+    const r = runIn(brokenGit, "implementer-stop.mjs", { agent_id: a, last_assistant_message: `Done.${NL}WORKTREE: ${d}`, cwd: d }, d);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /Couldn't list the checkouts: git listed no checkouts; try again/);
+    assert.equal(fs.existsSync(savedFolder(a, d)), false);
+  });
+  test("a BLOCKED report may still stop when git can't run", () =>
+    assert.equal(
+      gate(runIn(noGit, "implementer-stop.mjs", { agent_id: id(), last_assistant_message: "BLOCKED: which colour?", cwd: main })),
+      "stop",
+    ));
+  // An unexpected error in the gate (here: its counter file is a folder, so
+  // reading it throws) must send the implementer back, not let it stop.
+  test("an error in the gate bounces, within the usual budget", () => {
+    const a = id();
+    fs.mkdirSync(counterOf(a));
+    const msg = `Done.${NL}WORKTREE: ${wt}`;
+    const r = stop({ agent_id: a, last_assistant_message: msg });
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /The stop check failed \(.*EISDIR.*\); try again/);
+    // The counter can't be used, so Claude Code's loop guard ends it.
+    assert.equal(gate(stop({ agent_id: a, last_assistant_message: msg, stop_hook_active: true })), "stop");
+    // A BLOCKED report may still stop.
+    assert.equal(gate(stop({ agent_id: a, last_assistant_message: "BLOCKED: which colour?" })), "stop");
+  });
+  // A counter that reads fine but can't be written never rises, so it can't
+  // end the bouncing: Claude Code's loop guard must.
+  test(
+    "a counter that can't be written falls back to the loop guard",
+    { skip: process.getuid?.() === 0 && "root can write a read-only file" },
+    () => {
+      const a = id();
+      const f = counterOf(a);
+      fs.writeFileSync(f, "0");
+      fs.chmodSync(f, 0o444);
+      try {
+        const r = stop({ agent_id: a, last_assistant_message: "Done.", stop_hook_active: false });
+        assert.equal(gate(r), "block");
+        assert.match(gateReason(r), /The stop check failed .*; try again/);
+        assert.equal(gate(stop({ agent_id: a, last_assistant_message: "Done.", stop_hook_active: true })), "stop");
+      } finally {
+        fs.chmodSync(f, 0o666);
+      }
+    },
+  );
+  // Once verify has passed, failing to clear the counter (a lock from
+  // antivirus or the indexer, say) must not send the agent back. Here verify
+  // leaves a non-empty folder where the counter goes, which can't be removed
+  // without `recursive`.
+  test("a passing verify stops even if the counter can't be removed", () => {
+    const d = mkrepo("locked-counter");
+    fs.writeFileSync(
+      path.join(d, "scripts", "verify.mjs"),
+      'import fs from "node:fs";\nimport path from "node:path";\nfs.mkdirSync(path.join(process.env.COUNTER, "x"), { recursive: true });\n',
+    );
+    const a = id();
+    const counter = counterOf(a, d);
+    const r = stop({ agent_id: a, last_assistant_message: "Done.", cwd: d }, d, { COUNTER: counter });
+    assert.equal(fs.existsSync(path.join(counter, "x")), true, "verify didn't run");
+    assert.equal(gate(r), "stop");
+  });
+  test("a verify failure shows the end of its stderr", () => {
+    fs.writeFileSync(path.join(wt, "FAIL"), `first line${NL}boom from verify's stderr${NL}`);
+    try {
+      const r = stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` });
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /failed in [\s\S]*boom from verify's stderr/);
+    } finally {
+      fs.rmSync(path.join(wt, "FAIL"));
+    }
+  });
+  // The budget comes from the config even when the gate fails before it
+  // would normally read it (git can't list the checkouts).
+  test("a configured budget above 2 holds when git can't run", () => {
+    const d = mkrepo("budget-no-git");
+    const p = path.join(d, ".claude", "hooks", "guard-config.json");
+    fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(fs.readFileSync(p, "utf8")), maxVerifyBounces: 4 }));
+    const a = id();
+    const answers = [1, 2, 3, 4, 5].map(() =>
+      gate(runIn(noGit, "implementer-stop.mjs", { agent_id: a, last_assistant_message: "Done.", cwd: d }, d)),
+    );
+    assert.deepEqual(answers, ["block", "block", "block", "block", "stop"]);
+  });
+  test("without an agent id, a larger configured budget still ends on the loop guard", () => {
+    const d = mkrepo("big-budget");
+    const p = path.join(d, ".claude", "hooks", "guard-config.json");
+    fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(fs.readFileSync(p, "utf8")), maxVerifyBounces: 5 }));
+    fs.writeFileSync(path.join(d, "FAIL"), "");
+    assert.equal(gate(stop({ last_assistant_message: "Done.", cwd: d }, d)), "block");
+    assert.equal(gate(stop({ last_assistant_message: "Done.", cwd: d, stop_hook_active: true }, d)), "stop");
+  });
+});
+
+describe("spawnRetry", () => {
+  test("a process that ran and failed is returned, not run again", () => {
+    const log = path.join(tmp, "ran.txt");
+    const r = spawnRetry(process.execPath, ["-e", `require("fs").appendFileSync(${JSON.stringify(log)}, "x"); process.exit(3)`]);
+    assert.equal(r.status, 3);
+    assert.equal(fs.readFileSync(log, "utf8"), "x");
+  });
+  test("a process that started is never run again, even when its run errors", () => {
+    const log = path.join(tmp, "ran-once.txt");
+    const r = spawnRetry(
+      process.execPath,
+      ["-e", `require("fs").appendFileSync(${JSON.stringify(log)}, "x"); console.log("hello")`],
+      { encoding: "utf8", maxBuffer: 1 },
+    );
+    assert.equal(r.error?.code, "ENOBUFS");
+    assert.ok(r.pid > 0, `pid ${r.pid}`);
+    assert.equal(fs.readFileSync(log, "utf8"), "x");
+  });
+  test("a command that never starts gives up with the error", () => {
+    const r = spawnRetry("orch-kit-no-such-command", [], {}, 2);
+    assert.equal(r.pid, 0);
+    assert.equal(r.error?.code, "ENOENT");
+  });
+});
+
+// On Windows the shell itself comes from ComSpec, so pointing that at nothing
+// makes every step fail to start (elsewhere the shell is /bin/sh, always there).
+describe("verify script", { skip: process.platform !== "win32" && "only Windows can stop the shell starting" }, () => {
+  test("a step that never started says so, instead of 'exited null'", () => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "COMSPEC"));
+    const r = spawn(process.execPath, [path.join(kit, "template", "scripts", "verify.mjs")], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...env, ComSpec: path.join(tmp, "no-such-shell.exe") },
+    });
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /FAIL {2}unit tests .*didn't start: /);
   });
 });
 
@@ -494,6 +1115,41 @@ describe("worktree script", () => {
   });
   test("remove refuses an unregistered ticket", () =>
     assert.match(wtCmd(["remove", "zzz-9"]).stderr, /isn't one of this repo's ticket worktrees/));
+  // A git that finds the repo, then gives no answer: listing the worktrees
+  // (or, once listed, reading the ticket's branch) fails. remove must say so
+  // in one line and refuse, not print a stack trace.
+  const brokenRemove = (name, scripts) => {
+    const d = fakeCheckout(name, (at) => ({
+      "rev-parse": says(path.join(at, ".git")),
+      ...scripts(at),
+    }));
+    fs.mkdirSync(path.join(d, ".claude", "hooks"), { recursive: true });
+    for (const f of ["config.mjs", "worktrees.mjs", "guard-config.json"])
+      fs.copyFileSync(path.join(hooks, f), path.join(d, ".claude", "hooks", f));
+    const ticket = path.join(d, ".claude", "worktrees", "abc-1");
+    fs.mkdirSync(ticket, { recursive: true });
+    const r = spawn(process.execPath, [script, "remove", "abc-1"], {
+      cwd: d,
+      encoding: "utf8",
+      env: { ...withoutPath, PATH: brokenGit },
+    });
+    return { r, ticket };
+  };
+  for (const [name, label, scripts] of [
+    ["wt-broken-list", "can't list the worktrees", () => ({})],
+    [
+      "wt-broken-branch",
+      "can't read the ticket's branch",
+      (d) => ({ worktree: says(`worktree ${d}\n\nworktree ${path.join(d, ".claude", "worktrees", "abc-1")}\n`) }),
+    ],
+  ])
+    test(`remove: git ${label} -> a clean message, not a stack trace`, () => {
+      const { r, ticket } = brokenRemove(name, scripts);
+      assert.equal(r.status, 1, r.stderr);
+      assert.match(r.stderr, /git didn't run in .*\(exit 1.*\); not removing\./);
+      assert.doesNotMatch(r.stderr, /^\s+at /m);
+      assert.ok(fs.existsSync(ticket));
+    });
   test("remove refuses uncommitted changes", () => {
     fs.writeFileSync(path.join(dir, "new.txt"), "x");
     try {

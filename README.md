@@ -28,7 +28,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
 | `template/.claude/hooks/implementer-stop.mjs` | Runs the verify command when an implementer stops, in the folder on its report's `WORKTREE:` line; sends it back (up to twice) while it fails, or when the line is missing while worktrees exist. |
 | `template/.claude/hooks/command-guard.mjs` | Blocks the project's never-run commands, pushes to protected branches, commits/merges on them, and squash merges; makes every `gh pr merge` ask you. Parses the command line properly, so commit messages and PR bodies that *mention* these commands pass, and follows `cd`/`pushd`/subshells/`git -C` to the branch a git command really touches. |
 | `template/.claude/hooks/command-rules.mjs` | The command guard's logic (`check()`), kept separate so it can be tested directly. |
-| `template/.claude/hooks/config.mjs` | Loads `guard-config.json` over the defaults. |
+| `template/.claude/hooks/config.mjs` | Loads `guard-config.json` over the defaults (a file that isn't valid JSON, or a known key with a value of the wrong type, is an error, not "use the defaults"). |
 | `template/.claude/hooks/worktrees.mjs` | Shared git helpers: the main checkout, the worktree list, path comparisons, Git Bash `/c/...` paths. |
 | `template/.claude/hooks/guard-config.json` | What the hooks and the worktree script use (see below). |
 | `template/.claude/settings.json` | Wires the hooks, sets the orchestrator's effort, denies reading real `.env` files, turns off the superpowers plugin for the project. |
@@ -36,7 +36,13 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
 | `template/scripts/worktree.mjs` | `npm run wt -- add <ticket> <slug> \| list \| remove <ticket>`: one worktree per ticket, with env files copied and packages installed; `remove` refuses while anything would be lost. |
 | `template/CLAUDE.workflow.md` | The section to paste into the project's CLAUDE.md, with the project facts the agents need. |
 | `install.mjs` | Copies the template into a project and prints the manual steps. |
-| `tests/hooks.test.mjs` | 199 tests for the hooks and the worktree script. `npm test`. |
+| `tests/hooks.test.mjs` | Tests for the hooks and the worktree script. `npm test`. |
+
+## Requirements
+
+- **Claude Code v2.1.295 or later.** The guards are wired with `"onFailure": "block"`, which older versions ignore: there, a guard that fails to load or crashes lets the tool run.
+- **git 2.31 or later.** The hooks and the worktree script use `git rev-parse --path-format=absolute`.
+- **Node** on PATH (the hooks and scripts are plain `.mjs`).
 
 ## Install into a project
 
@@ -58,26 +64,41 @@ It never overwrites existing files unless you pass `--force`, and never overwrit
 
 ## guard-config.json
 
-```jsonc
+Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a key below with a value of the wrong type (say `"protectedBranches": null`), makes every guard deny until it's fixed. A missing key keeps its default, and a missing file means all the defaults.
+
+```json
 {
-  "notesDir": "docs/agents/",            // where the orchestrator may write (briefs, ledgers, board, mockups)
-  "protectedBranches": ["main"],          // no pushes to these, no commits or merges on them; the first is the default base for worktrees
+  "notesDir": "docs/agents/",
+  "protectedBranches": ["main"],
   "merge": { "blockSquash": true, "askOwner": true },
-  "blockedCommands": [                    // matched on the command actually run, also via npx / npm exec / bunx / pnpm dlx
+  "blockedCommands": [
     { "command": "supabase", "args": ["db", "push"], "reason": "..." }
   ],
-  "verifyCommand": "npm run verify",      // what the implementer stop gate runs (in the implementer's worktree)
+  "verifyCommand": "npm run verify",
   "maxVerifyBounces": 2,
-
-  // Parallel tickets (scripts/worktree.mjs and the orchestrator)
-  "worktreesDir": ".claude/worktrees/",   // one worktree per ticket, inside the main checkout; must be gitignored
-  "maxTickets": 3,                        // tickets in flight at once (the orchestrator reads it; nothing enforces it)
-  "worktreeCopy": [".env", ".env.local"], // gitignored files copied from the main checkout into a new worktree (never printed)
-  "worktreeSetup": ["npm ci"],            // run in a new worktree; an entry may be { "dir": "apps/web", "command": "npm ci" }
-  "ticketPattern": "^[a-z][a-z0-9]*-\\d+$", // ticket keys, matched lowercased; also the worktree folder name
-  "branchPrefix": "feat/"                 // ticket branches are <branchPrefix><ticket>-<slug>
+  "worktreesDir": ".claude/worktrees/",
+  "maxTickets": 3,
+  "worktreeCopy": [".env", ".env.local"],
+  "worktreeSetup": ["npm ci"],
+  "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
+  "branchPrefix": "feat/"
 }
 ```
+
+| Key | Type | What it does |
+| --- | --- | --- |
+| `notesDir` | non-empty string | Where the orchestrator may write (briefs, ledgers, board, mockups). |
+| `protectedBranches` | list of non-empty strings | No pushes to these, no commits or merges on them. The first is the default base for worktrees. `[]` turns branch protection off. |
+| `merge` | object: `blockSquash`, `askOwner` (true/false) | Deny `gh pr merge --squash`; make every other `gh pr merge` ask you. |
+| `blockedCommands` | list of `{ "command": string, "args"?: [strings], "reason"?: string }` | Never-run commands, matched on the command actually run, also via npx / npm exec / bunx / pnpm dlx. |
+| `verifyCommand` | non-empty string | What the implementer stop gate runs (in the implementer's worktree). |
+| `maxVerifyBounces` | whole number, 0 or more | How many times the stop gate sends an implementer back before letting it stop. |
+| `worktreesDir` | non-empty string | One worktree per ticket, inside the main checkout; must be gitignored. |
+| `maxTickets` | whole number, 1 or more | Tickets in flight at once (the orchestrator reads it; nothing enforces it). |
+| `worktreeCopy` | list of non-empty strings | Gitignored files copied from the main checkout into a new worktree (never printed). |
+| `worktreeSetup` | list of strings or `{ "dir": string, "command": string }` | Run in a new worktree, e.g. `{ "dir": "apps/web", "command": "npm ci" }`. |
+| `ticketPattern` | non-empty string (a regular expression) | Ticket keys, matched lowercased; also the worktree folder name. |
+| `branchPrefix` | string | Ticket branches are `<branchPrefix><ticket>-<slug>`. |
 
 ## Parallel tickets
 
@@ -101,12 +122,13 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 - **GitHub branch protection** needs a paid plan for private repos. On a free plan the command guard is the only thing protecting `main`, so keep it on.
 - **The command guard is for accidents, not adversaries.** It handles quotes, escapes (Bash `\`, PowerShell backtick), comments, redirections, continuations, heredocs and here-strings, `bash -c` / `pwsh -Command`, PowerShell `$x = …`, `env`/`sudo`, and HEAD/`$(…)` refspecs. Deliberately disguised commands can get past it.
 - **The guard follows literal paths only.** `cd <dir>`, `pushd`/`popd`, `( … )` subshells, `if cd …; then` and `git -C <dir>` are followed to the branch a git command really touches (Git Bash `/c/...` paths too, and Bash keeps `\` inside double quotes so `"C:\Users\..."` works). A variable (`cd $WT`) or a folder that isn't a checkout is judged by the session's own folder, so agents are told to use literal worktree paths.
+- **The guards fail closed when they can't tell.** If git gives no answer (not installed, didn't start, a broken `.git/config`: anything but "not a git repository"), the hook input can't be read, or `guard-config.json` exists but can't be used (not valid JSON, or a known key with the wrong type, such as `"protectedBranches": null`), the guards deny and the stop gate sends the implementer back (within its bounce budget). A missing `guard-config.json` still means the defaults.
 - **`CLAUDE_PROJECT_DIR` stays at the main checkout** even when an agent works in a worktree. Hooks find the right folder themselves: the stop gate from the `WORKTREE:` line (remembered per agent for follow-up reports), the guards from git (`--git-common-dir`, `worktree list`).
 - **ESLint lints nested worktrees.** Worktrees live inside the main checkout, so the main checkout's `npm run lint` also lints every worktree's copy of the code (and fails on their in-progress work). Ignore `.claude/worktrees/**`; the same goes for any tool that globs the whole repo.
 - **Windows "Filename too long"** on `git worktree remove`: `node_modules` paths are too long for git there. `wt remove` deletes `node_modules` with Node first, and falls back to deleting the (already checked) folder itself and running `git worktree prune`.
 - **Why not `claude -w` or agent `isolation: worktree`?** `claude -w` means one whole session per ticket: several orchestrators, each with its own view of the shared resources, and nothing handing them out one at a time. `isolation: worktree` gives each agent spawn a fresh worktree from origin: the implementer's commits, the reviewer's view and the next slice's implementer would all be in different folders. One long-lived worktree per ticket, created by a script, keeps a ticket's agents on the same branch and lets one orchestrator see everything.
 - **One Playwright browser per session.** Subagents share the session's Playwright MCP browser, so two verifiers at once navigate each other's pages. The orchestrator runs one verifier at a time.
-- **Hooks fail closed** (`onFailure: block`) for the guards: if one crashes or times out, the action is blocked. The stop gate doesn't, since the orchestrator re-runs verify itself. Its timeout is 1200s, because several worktrees may run verify at once; `verify.mjs`'s step limits are generous for the same reason.
+- **Hooks fail closed** (`onFailure: block`, Claude Code v2.1.295+) for the guards: if one crashes, times out or fails to load, the action is blocked. On older versions the field is ignored and a failed guard lets the action run. The stop gate has no `onFailure` (it has no effect on SubagentStop hooks); if it crashes the implementer may stop, and the orchestrator re-runs verify itself. When it works, it sends the implementer back with a JSON `{"decision": "block", "reason": ...}` on stdout, not exit 2: Claude Code reads an exit 2 whose stderr says a file is missing as a non-blocking error. The stop gate's timeout is 1200s, because several worktrees may run verify at once; `verify.mjs`'s step limits are generous for the same reason.
 - **Hook commands use `"$CLAUDE_PROJECT_DIR/..."`**, which works in Git Bash on Windows and on macOS/Linux.
 - **`.env` deny rules only cover Claude's file tools**, not `cat .env` in a shell. The agents are told never to print secrets; `wt add` copies env files without printing them.
 - **Superpowers** (if installed) injects a "use a skill on any 1% chance" rule that fights the orchestrator; the kit's settings turn it off for the project.
@@ -116,7 +138,7 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 ## Working on the kit
 
 ```bash
-npm test        # 199 tests: hooks and the worktree script (needs git on PATH)
+npm test        # the hooks and the worktree script (needs git on PATH)
 ```
 
 The live copy this came from is EvoCore's `.claude/` folder; keep fixes flowing both ways.

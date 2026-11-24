@@ -5,37 +5,58 @@
 // Allowed in the main checkout: the notes folder (mockups, briefs). With no
 // worktrees, or when the main checkout is on a branch that isn't protected
 // (single-folder work), implementers may work there.
+//
+// If it can't tell, it blocks: unreadable hook input, a guard-config.json that
+// exists but can't be used, git not giving an answer, or an error in the
+// guard itself is a deny, never an allow.
 import path from "node:path";
-import { emitDecision, loadConfig, projectRoot, readStdin } from "./config.mjs";
-import { branchOf, inside, mainRoot, worktrees } from "./worktrees.mjs";
+import { ConfigError, emitDecision, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { branchOf, GitUnknown, inside, mainRoot, worktrees } from "./worktrees.mjs";
 
-const raw = await readStdin();
-let input;
+let reason;
 try {
-  input = JSON.parse(raw);
-} catch {
-  process.exit(0);
+  reason = decide(await readStdin());
+} catch (e) {
+  reason =
+    e instanceof GitUnknown
+      ? `Couldn't check where this edit belongs: git didn't run in ${e.dir} (${e.reason}). Try the edit again.`
+      : e instanceof ConfigError
+        ? `${e.message} The edit is blocked until then.`
+        : `The implementer guard failed (${e?.message ?? e}), so the edit is blocked. Try it again.`;
 }
-if (input.agent_type !== "implementer") process.exit(0);
-
-const main = mainRoot(projectRoot(input));
-if (!main) process.exit(0);
-const all = worktrees(main);
-if (all.length <= 1) process.exit(0); // only the main checkout
-const { notesDir, protectedBranches } = loadConfig(main);
-if (!protectedBranches.includes(branchOf(main))) process.exit(0); // main checkout on a feature branch
-
-const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path ?? "";
-if (!target) process.exit(0);
-const abs = path.resolve(input.cwd || main, target);
-if (!inside(main, abs)) process.exit(0); // outside the repo (scratchpad etc.)
-if (all.slice(1).some((wt) => inside(wt, abs))) process.exit(0); // in a ticket worktree
-if (inside(path.join(main, notesDir), abs)) process.exit(0); // notes and mockups
-
-const rel = path.relative(main, abs).split(path.sep).join("/");
-const list = all.slice(1).map((w) => path.relative(main, w).split(path.sep).join("/"));
-emitDecision(
-  "deny",
-  `${rel} is in the main checkout, which stays on ${branchOf(main)}. Edit the file in your ticket's worktree instead (one of: ${list.join(", ")}), using that folder's path. If you weren't given a worktree, stop and say so in your report.`,
-);
+if (reason) emitDecision("deny", reason);
 process.exit(0);
+
+// Why the edit is denied, or null to allow it.
+function decide(raw) {
+  let input;
+  try {
+    input = JSON.parse(raw);
+  } catch {}
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    return "The implementer guard couldn't read the hook input, so the edit is blocked. Try it again.";
+  if (input.agent_type !== "implementer") return null;
+
+  const main = mainRoot(projectRoot(input));
+  if (!main) return null; // not in a git repo
+  const { notesDir, protectedBranches } = loadConfig(main);
+  // Once git has found the main checkout, "not a checkout" or an empty list
+  // from the next calls is git contradicting itself: unknown, so block.
+  const all = worktrees(main);
+  if (!all.length) throw new GitUnknown(main, "git listed no checkouts");
+  if (all.length <= 1) return null; // only the main checkout
+  const branch = branchOf(main);
+  if (branch === null) throw new GitUnknown(main, "git said the main checkout isn't a checkout");
+  if (!protectedBranches.includes(branch)) return null; // main checkout on a feature branch
+
+  const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path ?? "";
+  if (!target) return null;
+  const abs = path.resolve(input.cwd || main, target);
+  if (!inside(main, abs)) return null; // outside the repo (scratchpad etc.)
+  if (all.slice(1).some((wt) => inside(wt, abs))) return null; // in a ticket worktree
+  if (inside(path.join(main, notesDir), abs)) return null; // notes and mockups
+
+  const rel = path.relative(main, abs).split(path.sep).join("/");
+  const list = all.slice(1).map((w) => path.relative(main, w).split(path.sep).join("/"));
+  return `${rel} is in the main checkout, which stays on ${branch}. Edit the file in your ticket's worktree instead (one of: ${list.join(", ")}), using that folder's path. If you weren't given a worktree, stop and say so in your report.`;
+}
