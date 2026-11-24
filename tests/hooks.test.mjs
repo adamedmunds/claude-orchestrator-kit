@@ -37,6 +37,20 @@ const decision = (r) => {
   return r.stdout ? JSON.parse(r.stdout).hookSpecificOutput.permissionDecision : "allow";
 };
 const reason = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+// The stop gate always exits 0. It lets the agent stop by printing nothing, and
+// sends it back with {"decision":"block","reason"} on stdout. An exit 2 with
+// the reason on stderr can be read as a non-blocking error (when stderr says a
+// file is missing), so it must never be the way it bounces; stderr stays empty.
+const gate = (r) => {
+  assert.equal(r.status, 0, `stop gate exited ${r.status}: ${r.stderr}`);
+  assert.equal(r.stderr, "", "the stop gate writes nothing on stderr");
+  if (!r.stdout) return "stop";
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.decision, "block", r.stdout);
+  assert.equal(typeof out.reason, "string");
+  return "block";
+};
+const gateReason = (r) => (gate(r) === "block" ? JSON.parse(r.stdout).reason : "");
 
 function repo(name, branch) {
   const dir = path.join(tmp, name);
@@ -212,21 +226,29 @@ describe("implementer stop gate", () => {
     const c = JSON.parse(fs.readFileSync(p, "utf8"));
     fs.writeFileSync(p, JSON.stringify({ ...c, verifyCommand: cmd }));
   };
-  const stop = (input) => runHook("implementer-stop.mjs", { cwd: proj, ...input }, { CLAUDE_PROJECT_DIR: proj }).status;
+  const stop = (input) => gate(runHook("implementer-stop.mjs", { cwd: proj, ...input }, { CLAUDE_PROJECT_DIR: proj }));
   test("passes when verify passes", () => {
     setVerify('node -e "process.exit(0)"');
-    assert.equal(stop({ agent_id: "a1" }), 0);
+    assert.equal(stop({ agent_id: "a1" }), "stop");
   });
   test("sends back twice, then lets it stop, then a resumed run is gated again", () => {
     setVerify('node -e "process.exit(1)"');
-    assert.deepEqual([1, 2, 3, 4].map(() => stop({ agent_id: "b1" })), [2, 2, 0, 2]);
+    assert.deepEqual([1, 2, 3, 4].map(() => stop({ agent_id: "b1" })), ["block", "block", "stop", "block"]);
     setVerify('node -e "process.exit(0)"');
-    assert.equal(stop({ agent_id: "b1" }), 0); // and clears the counter
+    assert.equal(stop({ agent_id: "b1" }), "stop"); // and clears the counter
   });
   test("without an agent id it bounces once", () => {
     setVerify('node -e "process.exit(1)"');
-    assert.equal(stop({}), 2);
-    assert.equal(stop({ stop_hook_active: true }), 0);
+    assert.equal(stop({}), "block");
+    assert.equal(stop({ stop_hook_active: true }), "stop");
+  });
+  // Claude Code reads an exit 2 with empty stdout whose stderr says a file is
+  // missing as a non-blocking error, which would let the agent stop unverified.
+  test("a verify failure that mentions a missing file still blocks", () => {
+    setVerify(`node -e "console.log('Error: ENOENT: No such file or directory, open x.json'); process.exit(1)"`);
+    const r = runHook("implementer-stop.mjs", { cwd: proj, agent_id: "c1" }, { CLAUDE_PROJECT_DIR: proj });
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /No such file or directory/);
   });
 });
 
@@ -477,40 +499,40 @@ describe("implementer stop gate: worktrees", () => {
     }
   };
   test("passes when verify passes in the named worktree", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: `Done.${NL}WORKTREE: ${wt}` }).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `Done.${NL}WORKTREE: ${wt}` })), "stop"));
   test("reads a markdown-wrapped line", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: `- **WORKTREE:** ${BT}${wt}${BT}` }).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `- **WORKTREE:** ${BT}${wt}${BT}` })), "stop"));
   if (process.platform === "win32")
     test("reads a Git Bash path", () =>
-      assert.equal(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${bash(wt)}` }).status, 0));
+      assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${bash(wt)}` })), "stop"));
   test("runs verify in the worktree, not the main checkout", () =>
     withFail(wt, () => {
       const r = stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` });
-      assert.equal(r.status, 2);
-      assert.match(r.stderr, /failed in .*abc-1/);
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /failed in .*abc-1/);
     }));
   test("a failing main checkout doesn't block a passing worktree", () =>
-    withFail(main, () => assert.equal(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` }).status, 0)));
+    withFail(main, () => assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` })), "stop")));
   test("the main checkout can be named (e.g. a mockup-only run)", () =>
-    withFail(wt, () => assert.equal(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${main}` }).status, 0)));
+    withFail(wt, () => assert.equal(gate(stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${main}` })), "stop")));
   test("missing line while worktrees exist bounces twice, then lets it stop", () => {
     const a = id();
-    assert.deepEqual([1, 2, 3].map(() => stop({ agent_id: a, last_assistant_message: "Done." }).status), [2, 2, 0]);
+    assert.deepEqual([1, 2, 3].map(() => gate(stop({ agent_id: a, last_assistant_message: "Done." }))), ["block", "block", "stop"]);
   });
   test("a follow-up report without the line reuses the earlier folder", () => {
     const a = id();
-    withFail(wt, () => assert.equal(stop({ agent_id: a, last_assistant_message: `WORKTREE: ${wt}` }).status, 2));
-    assert.equal(stop({ agent_id: a, last_assistant_message: "Fixed the lint." }).status, 0);
+    withFail(wt, () => assert.equal(gate(stop({ agent_id: a, last_assistant_message: `WORKTREE: ${wt}` })), "block"));
+    assert.equal(gate(stop({ agent_id: a, last_assistant_message: "Fixed the lint." })), "stop");
   });
   test("a BLOCKED report may stop without the line", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: "BLOCKED: which colour?" }).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: "BLOCKED: which colour?" })), "stop"));
   test("a bogus path bounces", () => {
     const r = stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${path.join(tmp, "nope")}` });
-    assert.equal(r.status, 2);
-    assert.match(r.stderr, /isn't a checkout/);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /isn't a checkout/);
   });
   test("no worktrees: the main checkout without the line", () =>
-    assert.equal(stop({ agent_id: id(), last_assistant_message: "Done.", cwd: solo }, solo).status, 0));
+    assert.equal(gate(stop({ agent_id: id(), last_assistant_message: "Done.", cwd: solo }, solo)), "stop"));
   test("falls back to the transcript", () => {
     const t = path.join(tmp, "t.jsonl");
     fs.writeFileSync(
@@ -520,7 +542,7 @@ describe("implementer stop gate: worktrees", () => {
         JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `ok${NL}WORKTREE: ${wt}` }] } }),
       ].join(NL),
     );
-    withFail(main, () => assert.equal(stop({ agent_id: id(), agent_transcript_path: t }).status, 0));
+    withFail(main, () => assert.equal(gate(stop({ agent_id: id(), agent_transcript_path: t })), "stop"));
   });
 });
 
@@ -747,8 +769,8 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
     });
   test("stop gate: a broken config bounces, with the reason", () => {
     const r = runHook("implementer-stop.mjs", { agent_id: `cfg-${process.pid}`, last_assistant_message: "Done.", cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig });
-    assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /The stop check failed \(guard-config\.json can't be used/);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /The stop check failed \(guard-config\.json can't be used/);
   });
 });
 
@@ -868,23 +890,23 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
       const a = id();
       for (const msg of ["Done.", `Done.${NL}WORKTREE: ${wt}`]) {
         const r = runIn(bin, "implementer-stop.mjs", { agent_id: a, last_assistant_message: msg, cwd: main });
-        assert.equal(r.status, 2, r.stderr);
-        assert.match(r.stderr, /Couldn't list the checkouts: git didn't run \(.+\); try again/);
+        assert.equal(gate(r), "block");
+        assert.match(gateReason(r), /Couldn't list the checkouts: git didn't run \(.+\); try again/);
         assert.equal(fs.existsSync(savedFolder(a)), false);
       }
     });
   test("not a git checkout: bounces instead of verifying it", () => {
     const a = id();
     const r = stop({ agent_id: a, last_assistant_message: "Done.", cwd: plain }, plain);
-    assert.equal(r.status, 2);
-    assert.match(r.stderr, /Couldn't list the checkouts: git says .* isn't a checkout/);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /Couldn't list the checkouts: git says .* isn't a checkout/);
     assert.equal(fs.existsSync(savedFolder(a, plain)), false);
   });
   test("git fails (bad .git/config): bounces with git's error", () => {
     const a = id();
     const r = stop({ agent_id: a, last_assistant_message: "Done.", cwd: corrupt }, corrupt);
-    assert.equal(r.status, 2);
-    assert.match(r.stderr, /Couldn't list the checkouts: git didn't run \(exit 128: fatal: bad config line.*\); try again/);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /Couldn't list the checkouts: git didn't run \(exit 128: fatal: bad config line.*\); try again/);
     assert.equal(fs.existsSync(savedFolder(a, corrupt)), false);
   });
   test("git finds the main checkout but lists no checkouts: bounces", () => {
@@ -894,14 +916,14 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
     }));
     const a = id();
     const r = runIn(brokenGit, "implementer-stop.mjs", { agent_id: a, last_assistant_message: `Done.${NL}WORKTREE: ${d}`, cwd: d }, d);
-    assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /Couldn't list the checkouts: git listed no checkouts; try again/);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /Couldn't list the checkouts: git listed no checkouts; try again/);
     assert.equal(fs.existsSync(savedFolder(a, d)), false);
   });
   test("a BLOCKED report may still stop when git can't run", () =>
     assert.equal(
-      runIn(noGit, "implementer-stop.mjs", { agent_id: id(), last_assistant_message: "BLOCKED: which colour?", cwd: main }).status,
-      0,
+      gate(runIn(noGit, "implementer-stop.mjs", { agent_id: id(), last_assistant_message: "BLOCKED: which colour?", cwd: main })),
+      "stop",
     ));
   // An unexpected error in the gate (here: its counter file is a folder, so
   // reading it throws) must send the implementer back, not let it stop.
@@ -910,12 +932,12 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
     fs.mkdirSync(counterOf(a));
     const msg = `Done.${NL}WORKTREE: ${wt}`;
     const r = stop({ agent_id: a, last_assistant_message: msg });
-    assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /The stop check failed \(.*EISDIR.*\); try again/);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /The stop check failed \(.*EISDIR.*\); try again/);
     // The counter can't be used, so Claude Code's loop guard ends it.
-    assert.equal(stop({ agent_id: a, last_assistant_message: msg, stop_hook_active: true }).status, 0);
+    assert.equal(gate(stop({ agent_id: a, last_assistant_message: msg, stop_hook_active: true })), "stop");
     // A BLOCKED report may still stop.
-    assert.equal(stop({ agent_id: a, last_assistant_message: "BLOCKED: which colour?" }).status, 0);
+    assert.equal(gate(stop({ agent_id: a, last_assistant_message: "BLOCKED: which colour?" })), "stop");
   });
   // A counter that reads fine but can't be written never rises, so it can't
   // end the bouncing: Claude Code's loop guard must.
@@ -929,9 +951,9 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
       fs.chmodSync(f, 0o444);
       try {
         const r = stop({ agent_id: a, last_assistant_message: "Done.", stop_hook_active: false });
-        assert.equal(r.status, 2, r.stderr);
-        assert.match(r.stderr, /The stop check failed .*; try again/);
-        assert.equal(stop({ agent_id: a, last_assistant_message: "Done.", stop_hook_active: true }).status, 0);
+        assert.equal(gate(r), "block");
+        assert.match(gateReason(r), /The stop check failed .*; try again/);
+        assert.equal(gate(stop({ agent_id: a, last_assistant_message: "Done.", stop_hook_active: true })), "stop");
       } finally {
         fs.chmodSync(f, 0o666);
       }
@@ -951,14 +973,14 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
     const counter = counterOf(a, d);
     const r = stop({ agent_id: a, last_assistant_message: "Done.", cwd: d }, d, { COUNTER: counter });
     assert.equal(fs.existsSync(path.join(counter, "x")), true, "verify didn't run");
-    assert.equal(r.status, 0, r.stderr);
+    assert.equal(gate(r), "stop");
   });
   test("a verify failure shows the end of its stderr", () => {
     fs.writeFileSync(path.join(wt, "FAIL"), `first line${NL}boom from verify's stderr${NL}`);
     try {
       const r = stop({ agent_id: id(), last_assistant_message: `WORKTREE: ${wt}` });
-      assert.equal(r.status, 2);
-      assert.match(r.stderr, /failed in [\s\S]*boom from verify's stderr/);
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /failed in [\s\S]*boom from verify's stderr/);
     } finally {
       fs.rmSync(path.join(wt, "FAIL"));
     }
@@ -968,8 +990,8 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
     const p = path.join(d, ".claude", "hooks", "guard-config.json");
     fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(fs.readFileSync(p, "utf8")), maxVerifyBounces: 5 }));
     fs.writeFileSync(path.join(d, "FAIL"), "");
-    assert.equal(stop({ last_assistant_message: "Done.", cwd: d }, d).status, 2);
-    assert.equal(stop({ last_assistant_message: "Done.", cwd: d, stop_hook_active: true }, d).status, 0);
+    assert.equal(gate(stop({ last_assistant_message: "Done.", cwd: d }, d)), "block");
+    assert.equal(gate(stop({ last_assistant_message: "Done.", cwd: d, stop_hook_active: true }, d)), "stop");
   });
 });
 

@@ -1,7 +1,7 @@
 // SubagentStop hook (matcher: implementer). Before an implementer may hand
 // work back, the project's verify command (guard-config.json, default
 // `npm run verify`) must pass in the folder it worked in. On failure it is
-// sent back to fix (exit 2, failures on stderr), at most maxVerifyBounces
+// sent back to fix (a "block" decision on stdout; see sendBack), at most maxVerifyBounces
 // times per agent; after that it may stop and the orchestrator sees the
 // failure when it re-runs verify itself.
 //
@@ -83,10 +83,30 @@ function failed(e) {
     }
   } catch {}
   if (!saved && input.stop_hook_active) process.exit(0);
-  process.stderr.write(
-    `The stop check failed (${e?.message ?? e}); try again (attempt ${bounces + 1} of ${maxBounces}). Keep the \`WORKTREE:\` line at the end of your report.\n`,
+  sendBack(
+    `The stop check failed (${e?.message ?? e}); try again (attempt ${bounces + 1} of ${maxBounces}). Keep the \`WORKTREE:\` line at the end of your report.`,
   );
-  process.exit(2);
+}
+
+// Keeps the implementer working and hands it `reason` as its next
+// instruction: {"decision":"block","reason"} on stdout, exit 0, nothing on
+// stderr. Not exit 2 with the reason on stderr: Claude Code reads an exit 2
+// with empty stdout whose stderr says a file is missing ("No such file or
+// directory", which verify output can easily contain) as a non-blocking
+// error, and would let the implementer stop unverified.
+function sendBack(reason) {
+  // fs.writeSync, not process.stdout.write: a long verify report must be
+  // written in full before exit, and stdout to a pipe isn't always synchronous.
+  const buf = Buffer.from(JSON.stringify({ decision: "block", reason }));
+  for (let off = 0; off < buf.length; ) {
+    try {
+      off += fs.writeSync(1, buf, off);
+    } catch (e) {
+      if (e.code !== "EAGAIN") throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); // a full pipe: wait for the reader
+    }
+  }
+  process.exit(0);
 }
 
 function gate() {
@@ -108,8 +128,7 @@ function gate() {
     // SendMessage) gets a fresh budget instead of an open gate.
     if (bounces >= maxBounces) pass();
     if (counterFile) fs.writeFileSync(counterFile, String(bounces + 1));
-    process.stderr.write(`${message.replace("{n}", `attempt ${bounces + 1} of ${maxBounces}`)}\n`);
-    process.exit(2);
+    sendBack(message.replace("{n}", `attempt ${bounces + 1} of ${maxBounces}`));
   };
 
   const message = lastMessage(input);
