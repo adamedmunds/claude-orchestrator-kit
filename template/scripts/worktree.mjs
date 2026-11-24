@@ -56,7 +56,12 @@ try {
   fail(`Couldn't load ${hooks}/config.mjs and worktrees.mjs (${e.message}). Install the orchestrator kit first.`);
 }
 const { branchOf, inside, samePath, worktrees } = helpers;
-const config = loadConfig(main);
+let config;
+try {
+  config = loadConfig(main);
+} catch (e) {
+  fail(e.message);
+}
 let TICKET;
 try {
   TICKET = new RegExp(config.ticketPattern);
