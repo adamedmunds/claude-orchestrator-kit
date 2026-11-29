@@ -3,6 +3,11 @@
 // checkout):
 //
 //   orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]
+//   orchestrator-kit-init --guide-only [--dry-run]
+//
+// --guide-only copies the verification guide template's missing files into
+// .claude/skills/verify-app/ and writes nothing else (the /kit-verify-guide
+// skill uses it when the guide is missing).
 //
 // Both modes write:
 //   .claude/orchestrator-kit.json        the kit config (its presence switches the hooks on),
@@ -69,6 +74,26 @@ export function guideFiles() {
   };
   walk(dir);
   return out.sort();
+}
+
+// What kit-init writes for the guide's template file `f`, or null to leave it
+// out: the template, except that a partial guide's re-added index doesn't
+// get the example link (it would point at a file that isn't there).
+export function guideTemplateFile(f, partial) {
+  const text = fs.readFileSync(path.join(templates, "verify-app", ...f.split("/")), "utf8");
+  return partial && f === "features/README.md" ? text.replace(/^- \[Example feature\].*\r?\n/m, "") : text;
+}
+
+// Copies the guide template's files that `root` lacks with `put(rel, text)`;
+// reports through `did`. An existing file is never replaced.
+function copyGuide(root, put, did) {
+  const files = guideFiles();
+  const missing = files.filter((f) => !fs.existsSync(path.join(root, ...`${GUIDE_REL}/${f}`.split("/"))));
+  const partial = missing.length < files.length;
+  for (const f of missing) put(`${GUIDE_REL}/${f}`, guideTemplateFile(f, partial));
+  if (!missing.length) did("skipped", `${GUIDE_REL}/`, "exists; kept");
+  else if (!partial) did("wrote", `${GUIDE_REL}/`, "the verification guide template; /kit-verify-guide fills it in");
+  else did("updated", `${GUIDE_REL}/`, `added the missing ${missing.join(", ")}; existing files kept`);
 }
 
 // The kit never writes the files that shape every Claude session in a repo.
@@ -289,24 +314,27 @@ export function oldKitFiles(root) {
 // --- main ------------------------------------------------------------------------
 
 function main() {
-  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]";
+  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]\n       orchestrator-kit-init --guide-only [--dry-run]";
   const argv = process.argv.slice(2);
   let mode = "just-me";
   let dryRun = false;
   let force = false;
+  let guideOnly = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--dry-run") dryRun = true;
+    else if (a === "--guide-only") guideOnly = true;
     else if (a === "--force") force = true;
     else if (a === "--mode") mode = argv[++i];
     else if (a.startsWith("--mode=")) mode = a.slice(7);
     else if (a === "--help" || a === "-h") {
       console.log(
-        `${USAGE}\n  --force  replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced`,
+        `${USAGE}\n  --force       replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced\n  --guide-only  copies only the verification guide template's missing files into ${GUIDE_REL}/; writes nothing else`,
       );
       return 0;
     } else return fail(`Unknown option: ${a}\n${USAGE}`);
   }
+  if (guideOnly && (force || argv.some((a) => a.startsWith("--mode")))) return fail(`--guide-only takes only --dry-run.\n${USAGE}`);
   if (!["just-me", "whole-repo"].includes(mode)) return fail(`--mode must be just-me or whole-repo, not ${mode ?? "nothing"}.\n${USAGE}`);
 
   // --- the repo ---------------------------------------------------------------
@@ -319,6 +347,23 @@ function main() {
   if (path.resolve(gitDir) !== path.resolve(commonDir))
     return fail(`${root} is a linked worktree. Run orchestrator-kit-init in the repo's main checkout (${path.dirname(path.resolve(commonDir))}).`);
   const abs = (rel) => path.join(root, ...rel.split("/"));
+
+  // --- only the guide's template ----------------------------------------------------
+  if (guideOnly) {
+    const links = guideFiles()
+      .map((f) => findLink(abs(`${GUIDE_REL}/${f}`), root))
+      .filter(Boolean);
+    if (links.length) return fail(`Nothing was written: ${path.relative(root, links[0])} is a symlink or junction; the kit never writes through one.`);
+    const lines = [];
+    copyGuide(
+      root,
+      (rel, text) => dryRun || writeFile(abs(rel), text, { stopAt: root }),
+      (status, rel, detail) => lines.push(`  ${dryRun && status !== "skipped" ? `would ${{ wrote: "write", updated: "update" }[status]}` : status}  ${rel} (${detail})`),
+    );
+    console.log(`Orchestrator kit: verification guide template only, in ${root}${dryRun ? " -- dry run, nothing written" : ""}\n\n${lines.join("\n")}`);
+    return 0;
+  }
+
   const old = oldKitFiles(root);
   if (old.length)
     return fail(
@@ -415,14 +460,7 @@ function main() {
 
   // The verification guide: the template's files that aren't there yet. An
   // existing file is never replaced.
-  {
-    const files = guideFiles();
-    const missing = files.filter((f) => !fs.existsSync(abs(`${GUIDE_REL}/${f}`)));
-    for (const f of missing) put(`${GUIDE_REL}/${f}`, fs.readFileSync(path.join(templates, "verify-app", ...f.split("/")), "utf8"));
-    if (!missing.length) did("skipped", `${GUIDE_REL}/`, "exists; kept");
-    else if (missing.length === files.length) did("wrote", `${GUIDE_REL}/`, "the verification guide template; /kit-verify-guide fills it in");
-    else did("updated", `${GUIDE_REL}/`, `added the missing ${missing.join(", ")}; existing files kept`);
-  }
+  copyGuide(root, put, did);
 
   // npm scripts and the verify script.
   const scripts = pkg.exists && isObject(pkg.data.scripts) ? pkg.data.scripts : {};

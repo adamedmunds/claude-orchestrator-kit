@@ -216,6 +216,54 @@ describe("kit-init: the verification guide", () => {
     assert.equal(read(dir, `${GUIDE}/SKILL.md`), "filled in\n");
   });
 
+  test("a partial guide's re-added index gets no example link", () => {
+    const dir = repo();
+    ok(init(dir));
+    fs.rmSync(path.join(dir, GUIDE, "features", "README.md"));
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /added the missing features\/README\.md/);
+    const index = read(dir, `${GUIDE}/features/README.md`);
+    assert.doesNotMatch(index, /Example feature|example-feature\.md/);
+    assert.equal(index, tpl("verify-app/features/README.md").replace(/^- \[Example feature\].*\n/m, ""));
+  });
+
+  test("--guide-only copies only the guide template, in a whole-repo repo too: nothing else is written", () => {
+    const dir = repo();
+    ok(init(dir, "--mode", "whole-repo"));
+    fs.rmSync(path.join(dir, GUIDE), { recursive: true });
+    commitAll(dir, "kit setup without the guide");
+    const before = snapshot(dir);
+    const excludeBefore = exclude(dir);
+    const r = init(dir, "--guide-only");
+    ok(r);
+    assert.match(r.stdout, /verification guide template only/);
+    assert.match(r.stdout, /^ {2}wrote {2}\.claude\/skills\/verify-app\/ /m);
+    assert.deepEqual(changes(before, snapshot(dir)), { added: GUIDE_FILES, removed: [], changed: [] });
+    assert.equal(exclude(dir), excludeBefore);
+    assert.equal(fs.existsSync(path.join(dir, ".claude", "settings.local.json")), false);
+    assert.deepEqual(status(dir), GUIDE_FILES.map((f) => `?? ${f}`));
+  });
+
+  test("--guide-only in a repo without the kit writes only the guide; with --mode or --force it refuses", () => {
+    const dir = repo();
+    const before = snapshot(dir);
+    ok(init(dir, "--guide-only"));
+    assert.deepEqual(changes(before, snapshot(dir)), { added: GUIDE_FILES, removed: [], changed: [] });
+    const again = init(dir, "--guide-only");
+    ok(again);
+    assert.match(again.stdout, /skipped {2}\.claude\/skills\/verify-app\/ \(exists; kept\)/);
+    for (const extra of [["--mode", "whole-repo"], ["--force"]]) {
+      const r = init(dir, "--guide-only", ...extra);
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, /--guide-only takes only --dry-run/);
+    }
+    const dry = repo();
+    const dryBefore = snapshot(dry);
+    ok(init(dry, "--guide-only", "--dry-run"));
+    assert.deepEqual(changes(dryBefore, snapshot(dry)), { added: [], removed: [], changed: [] });
+  });
+
   test("--dry-run says it would write the guide, and writes nothing", () => {
     const dir = repo();
     const r = init(dir, "--dry-run");
