@@ -37,6 +37,11 @@ const CHECKS = [
 const machine = path.join(tmp, "claude-config");
 fs.mkdirSync(machine);
 assert.equal(runScript("machine-setup.mjs", ["--apply"], tmp, { CLAUDE_CONFIG_DIR: machine }).status, 0);
+// As a marketplace install leaves it: the plugin listed in enabledPlugins.
+{
+  const f = path.join(machine, "settings.json");
+  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, "utf8")), enabledPlugins: { "orchestrator-kit@orchestrator-kit": true } }));
+}
 // A copy of it, with `change` applied to its settings.json.
 function machineWith(change) {
   const dir = path.join(tmp, `config-${n++}`);
@@ -154,6 +159,12 @@ describe("doctor: the environment", () => {
     assert.match(r.out, /a lower settings layer switches orchestrator-kit@mine off, but a higher one switches it on/);
   });
 
+  test("the plugin in no settings layer warns that it can't confirm it's installed", () => {
+    const r = doctor(setUp(), [], { CLAUDE_CONFIG_DIR: machineWith(({ enabledPlugins, ...s }) => s) });
+    only(r, { "Plugin enabled": "WARN" });
+    assert.match(r.out, /isn't in enabledPlugins in any settings layer, so the doctor can't confirm it's installed[\s\S]*fix: check \/plugin/);
+  });
+
   test("machine settings that can't be read warn where it matters", () => {
     const config = path.join(tmp, `config-${n++}`);
     fs.mkdirSync(config);
@@ -208,7 +219,7 @@ describe("doctor: the environment", () => {
     const empty = path.join(tmp, `config-${n++}`);
     fs.mkdirSync(empty);
     const r = doctor(setUp(), [], { CLAUDE_CONFIG_DIR: empty });
-    only(r, { "Machine setup": "WARN" });
+    only(r, { "Machine setup": "WARN", "Plugin enabled": "WARN" }); // an empty config lists no plugin either
     assert.match(r.out, /fix: run \/kit-machine-setup/);
   });
 
@@ -264,6 +275,15 @@ describe("doctor: the config and project file", () => {
     const r = doctor(dir);
     only(r, { "Protected branches": "WARN" });
     assert.match(r.out, /couldn't find the default branch .*the current branch is feat\/abc-1[\s\S]*fix: check protectedBranches .* by hand/);
+  });
+
+  test("a heading that appears twice warns, and every copy must be filled in", () => {
+    const dir = setUp();
+    const f = file(dir, ".claude/orchestrator-kit/project.md");
+    fs.appendFileSync(f, "\n## Tracker\n\n<fill in>\n\n## Merge style\n\n`gh pr merge --merge`\n");
+    const r = doctor(dir);
+    only(r, { "Project file": "WARN" });
+    assert.match(r.out, /not filled in: Tracker; headings more than once: Tracker, Merge style \(keep each fact in one place\)/);
   });
 
   test("placeholders left in the project file warn, listing the headings", () => {

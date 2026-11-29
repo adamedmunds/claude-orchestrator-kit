@@ -133,14 +133,15 @@ else {
 }
 
 // --- project file ----------------------------------------------------------------
-// Sections by heading (## and ###): { heading: [lines] }.
+// Sections by heading (## and ###): { heading: [[lines], ...] }, one entry
+// per copy of a heading.
 function sections(text) {
   const out = {};
   let cur = null;
   for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
     const m = /^#{2,3}\s+(.+?)\s*$/.exec(line);
-    if (m) out[(cur = m[1])] = [];
-    else if (cur) out[cur].push(line);
+    if (m) (out[m[1]] ??= []).push((cur = []));
+    else if (cur) cur.push(line);
   }
   return out;
 }
@@ -158,19 +159,31 @@ function sections(text) {
     const PLACEHOLDER = /<fill[^>]*>|<[^<>\s][^<>\n]*\s[^<>\n]*>|\bTODO\b|\bTBD\b/;
     const missing = [];
     const unfilled = [];
-    for (const [heading, lines] of Object.entries(template)) {
+    const duplicated = [];
+    for (const [heading, [lines]] of Object.entries(template)) {
       if (!lines.some((l) => l.includes("<fill in>"))) continue;
       if (!(heading in mine)) {
         missing.push(heading);
         continue;
       }
-      const own = mine[heading].map((l) => l.trim()).filter((l) => l && !lines.some((t) => t.trim() === l));
-      if (!own.length || mine[heading].some((l) => PLACEHOLDER.test(l))) unfilled.push(heading);
+      if (mine[heading].length > 1) duplicated.push(heading);
+      // Every copy must be filled in: an agent may read any of them.
+      const filled = (copy) => {
+        const own = copy.map((l) => l.trim()).filter((l) => l && !lines.some((t) => t.trim() === l));
+        return own.length > 0 && !copy.some((l) => PLACEHOLDER.test(l));
+      };
+      if (!mine[heading].every(filled)) unfilled.push(heading);
     }
-    if (missing.length || unfilled.length)
+    if (missing.length || unfilled.length || duplicated.length)
       warn(
         label,
-        [unfilled.length && `not filled in: ${unfilled.join(", ")}`, missing.length && `headings missing: ${missing.join(", ")}`].filter(Boolean).join("; "),
+        [
+          unfilled.length && `not filled in: ${unfilled.join(", ")}`,
+          missing.length && `headings missing: ${missing.join(", ")}`,
+          duplicated.length && `headings more than once: ${duplicated.join(", ")} (keep each fact in one place)`,
+        ]
+          .filter(Boolean)
+          .join("; "),
         "fill them in (the /kit-init skill does this with you); keep the template's headings",
       );
     else pass(label, "every heading is filled in");
@@ -211,6 +224,12 @@ const unreadableText = unreadable.map((l) => `${l.file} ${l.error}`).join("; ");
   }
   if (offKeys.length) failed(label, `switched off: ${offKeys.join(", ")}`, "set it to true there, or remove the line");
   else if (unreadable.length) warn(label, `can't tell: ${unreadableText}`, "fix the settings file by hand");
+  else if (!keys.length)
+    warn(
+      label,
+      `${PLUGIN} isn't in enabledPlugins in any settings layer, so the doctor can't confirm it's installed (a --plugin-dir session doesn't list it)`,
+      "check /plugin in Claude Code, and install it from the marketplace if it's missing",
+    );
   else
     pass(
       label,
