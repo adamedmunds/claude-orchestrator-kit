@@ -1,0 +1,9 @@
+{
+  "name": "orchestrator-kit",
+  "version": "0.1.0",
+  "description": "Orchestrator, implementer, reviewer and verifier agents, the guard and stop-gate hooks, and the ticket worktree command. Does nothing in a repo without .claude/orchestrator-kit.json. Requires Node on PATH; without it, tool calls are blocked in every repo while the plugin is enabled.",
+  "author": {
+    "name": "Adam Edmunds"
+  },
+  "repository": "https://github.com/adamedmunds/claude-orchestrator-kit"
+}

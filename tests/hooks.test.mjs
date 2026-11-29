@@ -6,12 +6,16 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { check } from "../template/.claude/hooks/command-rules.mjs";
-import { DEFAULTS, loadConfig } from "../template/.claude/hooks/config.mjs";
-import { spawnRetry } from "../template/.claude/hooks/worktrees.mjs";
+import { check } from "../plugins/orchestrator-kit/hooks/command-rules.mjs";
+import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { spawnRetry } from "../plugins/orchestrator-kit/hooks/worktrees.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const hooks = path.join(kit, "template", ".claude", "hooks");
+const plugin = path.join(kit, "plugins", "orchestrator-kit");
+const hooks = path.join(plugin, "hooks");
+// The example config (today's guard-config.json) and where a repo keeps it.
+const exampleConfig = path.join(plugin, "templates", "orchestrator-kit.json");
+const cfgFile = (dir) => path.join(dir, ".claude", "orchestrator-kit.json");
 // realpath: git reports resolved paths, so compare against the same spelling.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-test-")));
 after(() => {
@@ -57,8 +61,8 @@ function repo(name, branch) {
   fs.mkdirSync(dir);
   spawn("git", ["init", "-q", "-b", "main"], { cwd: dir });
   if (branch !== "main") spawn("git", ["checkout", "-q", "-b", branch], { cwd: dir });
-  fs.mkdirSync(path.join(dir, ".claude", "hooks"), { recursive: true });
-  fs.copyFileSync(path.join(hooks, "guard-config.json"), path.join(dir, ".claude", "hooks", "guard-config.json"));
+  fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+  fs.copyFileSync(exampleConfig, cfgFile(dir));
   return dir;
 }
 const onMain = repo("on-main", "main");
@@ -204,25 +208,25 @@ describe("orchestrator guard", () => {
   const env = { CLAUDE_PROJECT_DIR: onFeat };
   const decide = (agent_type, file_path, extra = {}) =>
     decision(runHook("orchestrator-guard.mjs", { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: onFeat, ...extra }, env));
-  test("blocks the orchestrator editing code", () => assert.equal(decide("orchestrator", path.join(onFeat, "src", "a.ts")), "deny"));
-  test("allows its notes folder", () => assert.equal(decide("orchestrator", path.join(onFeat, "docs", "agents", "runs", "x", "brief.md")), "allow"));
-  test("blocks .. escapes", () => assert.equal(decide("orchestrator", "docs/agents/../../src/a.ts"), "deny"));
+  test("blocks the orchestrator editing code", () => assert.equal(decide(ORCHESTRATOR, path.join(onFeat, "src", "a.ts")), "deny"));
+  test("allows its notes folder", () => assert.equal(decide(ORCHESTRATOR, path.join(onFeat, "docs", "agents", "runs", "x", "brief.md")), "allow"));
+  test("blocks .. escapes", () => assert.equal(decide(ORCHESTRATOR, "docs/agents/../../src/a.ts"), "deny"));
   test("allows its scratchpad", () =>
-    assert.equal(decide("orchestrator", path.join(tmp, "scratch", "n.md"), { scratchpad_dir: path.join(tmp, "scratch") }), "allow"));
+    assert.equal(decide(ORCHESTRATOR, path.join(tmp, "scratch", "n.md"), { scratchpad_dir: path.join(tmp, "scratch") }), "allow"));
   test("blocks a sibling of the scratchpad", () =>
-    assert.equal(decide("orchestrator", path.join(tmp, "scratch-x", "n.md"), { scratchpad_dir: path.join(tmp, "scratch") }), "deny"));
+    assert.equal(decide(ORCHESTRATOR, path.join(tmp, "scratch-x", "n.md"), { scratchpad_dir: path.join(tmp, "scratch") }), "deny"));
   test("allows its memory folder", () => {
     const slug = path.resolve(onFeat).replace(/[^a-zA-Z0-9]/g, "-");
-    assert.equal(decide("orchestrator", path.join(os.homedir(), ".claude", "projects", slug, "memory", "m.md")), "allow");
+    assert.equal(decide(ORCHESTRATOR, path.join(os.homedir(), ".claude", "projects", slug, "memory", "m.md")), "allow");
   });
-  test("leaves implementers alone", () => assert.equal(decide("implementer", path.join(onFeat, "src", "a.ts")), "allow"));
+  test("leaves implementers alone", () => assert.equal(decide(IMPLEMENTER, path.join(onFeat, "src", "a.ts")), "allow"));
   test("leaves normal sessions alone", () => assert.equal(decide(undefined, path.join(onFeat, "src", "a.ts")), "allow"));
 });
 
 describe("implementer stop gate", () => {
   const proj = repo("stop-gate", "feat/x");
   const setVerify = (cmd) => {
-    const p = path.join(proj, ".claude", "hooks", "guard-config.json");
+    const p = cfgFile(proj);
     const c = JSON.parse(fs.readFileSync(p, "utf8"));
     fs.writeFileSync(p, JSON.stringify({ ...c, verifyCommand: cmd }));
   };
@@ -261,19 +265,18 @@ const g = (args, cwd) => {
 };
 // A committed repo on main whose verify command fails while a FAIL file
 // exists in the folder it runs in, printing the file's text on stderr.
-function mkrepo(name) {
+// Without `config` it has no .claude/orchestrator-kit.json: not a kit repo.
+function mkrepo(name, { config = true } = {}) {
   const d = path.join(tmp, name);
   fs.mkdirSync(path.join(d, "scripts"), { recursive: true });
-  fs.mkdirSync(path.join(d, ".claude", "hooks"), { recursive: true });
+  fs.mkdirSync(path.join(d, ".claude"), { recursive: true });
   fs.writeFileSync(
     path.join(d, "scripts", "verify.mjs"),
     'import fs from "node:fs";\nif (fs.existsSync("FAIL")) {\n  process.stderr.write(fs.readFileSync("FAIL", "utf8"));\n  process.exit(1);\n}\n',
   );
-  const c = JSON.parse(fs.readFileSync(path.join(hooks, "guard-config.json"), "utf8"));
-  fs.writeFileSync(
-    path.join(d, ".claude", "hooks", "guard-config.json"),
-    JSON.stringify({ ...c, verifyCommand: "node scripts/verify.mjs" }),
-  );
+  const c = JSON.parse(fs.readFileSync(exampleConfig, "utf8"));
+  if (config) fs.writeFileSync(cfgFile(d), JSON.stringify({ ...c, verifyCommand: "node scripts/verify.mjs" }));
+  else fs.writeFileSync(path.join(d, "package.json"), JSON.stringify({ scripts: { verify: "node scripts/verify.mjs" } }));
   g(["init", "-q", "-b", "main"], d);
   g(["add", "."], d);
   g(["commit", "-qm", "init"], d);
@@ -295,9 +298,11 @@ const bash = (p) => fwd(p).replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()
 const corrupt = mkrepo("corrupt");
 g(["worktree", "add", "-q", path.join(corrupt, ".claude", "worktrees", "abc-2"), "-b", "feat/abc-2-x"], corrupt);
 fs.appendFileSync(path.join(corrupt, ".git", "config"), NL + "[[[bad" + NL);
-// A real folder outside any repo: git says "not a git repository".
+// A real folder outside any repo: git says "not a git repository". It has the
+// kit config, so the hooks treat it as a kit project and ask git.
 const plain = path.join(tmp, "plain");
-fs.mkdirSync(plain);
+fs.mkdirSync(path.join(plain, ".claude"), { recursive: true });
+fs.copyFileSync(exampleConfig, cfgFile(plain));
 // The same answer must hold when the user's locale would translate git's message.
 const german = { LANG: "de_DE.UTF-8", LC_ALL: "de_DE.UTF-8", LANGUAGE: "de" };
 
@@ -332,22 +337,24 @@ if (process.platform === "win32") {
 }
 // A folder where that broken git answers from scripts: `scripts(dir)` maps a
 // git subcommand to the JS it runs there. Used for answers real git only gives
-// in a race (it finds the main checkout, then contradicts itself).
+// in a race (it finds the main checkout, then contradicts itself). Each has
+// the kit config.
 function fakeCheckout(name, scripts) {
   const d = path.join(tmp, name);
-  fs.mkdirSync(d, { recursive: true });
+  fs.mkdirSync(path.join(d, ".claude"), { recursive: true });
+  fs.copyFileSync(exampleConfig, cfgFile(d));
   for (const [sub, js] of Object.entries(scripts(d))) fs.writeFileSync(path.join(d, sub), js);
   return d;
 }
 const says = (text) => `process.stdout.write(${JSON.stringify(text)});\n`;
 const notARepo =
   'process.stderr.write("fatal: not a git repository (or any of the parent directories): .git\\n"); process.exit(128);\n';
-// A repo whose guard-config.json exists but isn't valid JSON (a trailing
+// A repo whose orchestrator-kit.json exists but isn't valid JSON (a trailing
 // comma). It protects `develop`, and it's on develop: falling back to the
 // defaults would protect only main and let a commit here through.
 const badConfig = repo("bad-config", "develop");
-fs.writeFileSync(path.join(badConfig, ".claude", "hooks", "guard-config.json"), '{ "protectedBranches": ["develop"], }\n');
-// A repo with no guard-config.json at all: the defaults apply.
+fs.writeFileSync(cfgFile(badConfig), '{ "protectedBranches": ["develop"], }\n');
+// A repo with no orchestrator-kit.json at all: not a kit repo.
 const noConfig = path.join(tmp, "no-config");
 fs.mkdirSync(noConfig);
 g(["init", "-q", "-b", "main"], noConfig);
@@ -463,23 +470,23 @@ describe("command guard: following cd, git -C and subshells to the branch", () =
 describe("implementer guard", () => {
   const v = (agent_type, file_path, cwd = main, project = main) =>
     decision(runHook("implementer-guard.mjs", { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd }, { CLAUDE_PROJECT_DIR: project }));
-  test("blocks code in the main checkout", () => assert.equal(v("implementer", path.join(main, "src", "a.ts")), "deny"));
-  test("allows code in a worktree", () => assert.equal(v("implementer", path.join(wt, "src", "a.ts")), "allow"));
-  test("relative path from the worktree", () => assert.equal(v("implementer", "src/a.ts", wt), "allow"));
+  test("blocks code in the main checkout", () => assert.equal(v(IMPLEMENTER, path.join(main, "src", "a.ts")), "deny"));
+  test("allows code in a worktree", () => assert.equal(v(IMPLEMENTER, path.join(wt, "src", "a.ts")), "allow"));
+  test("relative path from the worktree", () => assert.equal(v(IMPLEMENTER, "src/a.ts", wt), "allow"));
   test("CLAUDE_PROJECT_DIR inside a worktree still finds the main checkout", () =>
-    assert.equal(v("implementer", path.join(main, "src", "a.ts"), wt, wt), "deny"));
+    assert.equal(v(IMPLEMENTER, path.join(main, "src", "a.ts"), wt, wt), "deny"));
   test("allows the notes folder in the main checkout", () =>
-    assert.equal(v("implementer", path.join(main, "docs", "agents", "mockups", "m.html")), "allow"));
+    assert.equal(v(IMPLEMENTER, path.join(main, "docs", "agents", "mockups", "m.html")), "allow"));
   test("blocks .. out of the notes folder", () =>
-    assert.equal(v("implementer", path.join(main, "docs", "agents", "..", "..", "src", "a.ts")), "deny"));
-  test("allows files outside the repo", () => assert.equal(v("implementer", path.join(tmp, "x.md")), "allow"));
+    assert.equal(v(IMPLEMENTER, path.join(main, "docs", "agents", "..", "..", "src", "a.ts")), "deny"));
+  test("allows files outside the repo", () => assert.equal(v(IMPLEMENTER, path.join(tmp, "x.md")), "allow"));
   test("leaves other agents alone", () => assert.equal(v("claude", path.join(main, "src", "a.ts")), "allow"));
   test("no worktrees: main checkout is fine", () =>
-    assert.equal(v("implementer", path.join(solo, "src", "a.ts"), solo, solo), "allow"));
+    assert.equal(v(IMPLEMENTER, path.join(solo, "src", "a.ts"), solo, solo), "allow"));
   test("main checkout on a feature branch is fine", () => {
     g(["checkout", "-q", "-b", "feat/solo-work"], main);
     try {
-      assert.equal(v("implementer", path.join(main, "src", "a.ts")), "allow");
+      assert.equal(v(IMPLEMENTER, path.join(main, "src", "a.ts")), "allow");
     } finally {
       g(["checkout", "-q", "main"], main);
     }
@@ -661,6 +668,342 @@ describe("implementer stop gate: worktrees", () => {
   });
 });
 
+// --- the kit acts only in kit repos, and only for its own agents ------------
+
+// A hook that does nothing: exit 0, nothing on stdout or stderr.
+const silent = (r) => {
+  assert.equal(r.status, 0, `hook exited ${r.status}: ${r.stderr}`);
+  assert.equal(r.stdout, "");
+  assert.equal(r.stderr, "");
+};
+// Plugin hooks run in every repo. One without .claude/orchestrator-kit.json
+// isn't a kit repo, so every hook allows or lets the agent stop, even for the
+// kit's own (namespaced) agents, and even where it would otherwise deny: a
+// ticket worktree exists, the main checkout is on main, verify fails.
+describe("not a kit repo (no .claude/orchestrator-kit.json): every hook does nothing", () => {
+  const nokit = mkrepo("no-kit", { config: false });
+  const nokitWt = path.join(nokit, ".claude", "worktrees", "abc-3");
+  g(["worktree", "add", "-q", nokitWt, "-b", "feat/abc-3-x"], nokit);
+  fs.writeFileSync(path.join(nokit, "FAIL"), "verify fails here");
+  fs.writeFileSync(path.join(nokitWt, "FAIL"), "verify fails here");
+  const run = (file, input, bin) =>
+    bin ? runIn(bin, file, input, nokit) : runHook(file, input, { CLAUDE_PROJECT_DIR: nokit });
+  const src = path.join(nokit, "src", "a.ts");
+
+  test("the config loader says so", () => assert.equal(loadConfig(nokit), null));
+  for (const bin of [null, noGit])
+    describe(bin ? "git can't run" : "git works", () => {
+      test("orchestrator guard: the kit's orchestrator editing code", () =>
+        silent(run("orchestrator-guard.mjs", { agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: src }, cwd: nokit }, bin)));
+      test("implementer guard: the kit's implementer editing the main checkout", () =>
+        silent(run("implementer-guard.mjs", { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: src }, cwd: nokit }, bin)));
+      for (const command of ["git push origin main", "git commit -m x", "gh pr merge 1 --squash", "gh pr merge 1 --merge", "npx supabase db push"])
+        test(`command guard: ${command}`, () =>
+          silent(run("command-guard.mjs", { agent_type: ORCHESTRATOR, tool_name: "Bash", tool_input: { command }, cwd: nokit }, bin)));
+      for (const msg of ["Done.", `Done.${NL}WORKTREE: ${nokitWt}`])
+        test(`stop gate: the kit's implementer stops though verify fails (${msg.includes("WORKTREE") ? "worktree" : "no line"})`, () =>
+          silent(run("implementer-stop.mjs", { agent_type: IMPLEMENTER, agent_id: `nokit-${process.pid}`, last_assistant_message: msg, cwd: nokit }, bin)));
+    });
+  for (const file of ["orchestrator-guard.mjs", "implementer-guard.mjs", "command-guard.mjs", "implementer-stop.mjs"])
+    test(`${file}: unreadable hook input`, () => silent(runIn(noGit, file, "{", nokit)));
+  // No config anywhere above the project folder either.
+  for (const [label, project] of [
+    ["ticket worktree", nokitWt],
+    ["subfolder", path.join(nokit, "scripts")],
+  ])
+    test(`CLAUDE_PROJECT_DIR is a ${label}: every hook still does nothing`, () => {
+      const env = { CLAUDE_PROJECT_DIR: project };
+      const at = { cwd: project };
+      silent(runHook("orchestrator-guard.mjs", { ...at, agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: src } }, env));
+      silent(runHook("implementer-guard.mjs", { ...at, agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: src } }, env));
+      for (const command of [`git -C ${fwd(nokit)} commit -m x`, "gh pr merge 1 --squash", "npx supabase db push"])
+        silent(runHook("command-guard.mjs", { ...at, tool_name: "Bash", tool_input: { command } }, env));
+      silent(
+        runHook(
+          "implementer-stop.mjs",
+          { ...at, agent_type: IMPLEMENTER, agent_id: `nokit-${label.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${nokitWt}` },
+          env,
+        ),
+      );
+    });
+  test("the worktree script refuses to run", () => {
+    const r = spawn(process.execPath, [path.join(plugin, "scripts", "worktree.mjs"), "list"], { cwd: nokit, encoding: "utf8" });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /isn't set up for the orchestrator kit: there's no .*orchestrator-kit\.json/);
+  });
+});
+
+// In a kit repo, a bare "orchestrator" or "implementer" (a project's own copy
+// of an agent, say) isn't the kit's agent: plugin agents are namespaced.
+describe("bare agent names aren't the kit's agents", () => {
+  const fail = (fn) => {
+    fs.writeFileSync(path.join(wt, "FAIL"), "");
+    try {
+      return fn();
+    } finally {
+      fs.rmSync(path.join(wt, "FAIL"));
+    }
+  };
+  const editIn = (file, agent_type, file_path) =>
+    decision(runHook(file, { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: main }, { CLAUDE_PROJECT_DIR: main }));
+  const code = path.join(main, "src", "a.ts");
+  test("orchestrator guard: bare orchestrator is left alone, the kit's is blocked", () => {
+    assert.equal(editIn("orchestrator-guard.mjs", "orchestrator", code), "allow");
+    assert.equal(editIn("orchestrator-guard.mjs", ORCHESTRATOR, code), "deny");
+  });
+  test("implementer guard: bare implementer is left alone, the kit's is blocked", () => {
+    assert.equal(editIn("implementer-guard.mjs", "implementer", code), "allow");
+    assert.equal(editIn("implementer-guard.mjs", IMPLEMENTER, code), "deny");
+  });
+  test("other plugins' agents of the same name are left alone", () => {
+    assert.equal(editIn("orchestrator-guard.mjs", "other-kit:orchestrator", code), "allow");
+    assert.equal(editIn("implementer-guard.mjs", "other-kit:implementer", code), "allow");
+  });
+  test("stop gate: bare implementer may stop, the kit's is sent back", () =>
+    fail(() => {
+      const stop = (agent_type) =>
+        gate(
+          runHook(
+            "implementer-stop.mjs",
+            { agent_type, agent_id: `bare-${agent_type.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${wt}`, cwd: main },
+            { CLAUDE_PROJECT_DIR: main },
+          ),
+        );
+      assert.equal(stop("implementer"), "stop");
+      assert.equal(stop(IMPLEMENTER), "block");
+    }));
+});
+
+// A session can start in a ticket worktree (`claude -w`, or cd'ing there) or
+// a subfolder, so CLAUDE_PROJECT_DIR isn't always the main checkout. The
+// config is found by walking up from it. In the design's default "just for
+// me" mode the config is gitignored, so only the main checkout has it: a
+// session in a worktree must still be guarded by it.
+describe("config found above the project folder (worktree or subfolder sessions)", () => {
+  const gi = mkrepo("gitignored-config", { config: false });
+  fs.writeFileSync(path.join(gi, ".gitignore"), [".claude/orchestrator-kit.json", ".claude/worktrees/", ""].join(NL));
+  g(["add", ".gitignore"], gi);
+  g(["commit", "-qm", "ignore the kit config"], gi);
+  const c = JSON.parse(fs.readFileSync(exampleConfig, "utf8"));
+  fs.writeFileSync(cfgFile(gi), JSON.stringify({ ...c, verifyCommand: "node scripts/verify.mjs" }));
+  const giWt = path.join(gi, ".claude", "worktrees", "abc-5");
+  g(["worktree", "add", "-q", giWt, "-b", "feat/abc-5-x"], gi);
+  const giSub = path.join(gi, "src");
+  fs.mkdirSync(giSub);
+  test("the worktree has no config of its own", () => assert.equal(fs.existsSync(cfgFile(giWt)), false));
+
+  for (const [label, project] of [
+    ["ticket worktree", giWt],
+    ["subfolder", giSub],
+  ])
+    describe(`CLAUDE_PROJECT_DIR is a ${label}`, () => {
+      const env = { CLAUDE_PROJECT_DIR: project };
+      const cmd = (command) =>
+        runHook("command-guard.mjs", { agent_type: ORCHESTRATOR, tool_name: "Bash", tool_input: { command }, cwd: project }, env);
+      const edit = (file, agent_type, file_path) =>
+        runHook(file, { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: project }, env);
+      for (const command of ["npx supabase db push", `git -C ${fwd(gi)} commit -m x`, `cd ${fwd(gi)} && git commit -m x`, "gh pr merge 1 --squash"])
+        test(`command guard denies ${command.replace(fwd(gi), "<main>")}`, () => assert.equal(decision(cmd(command)), "deny"));
+      test("command guard still asks for a merge", () => assert.equal(decision(cmd("gh pr merge 1 --merge")), "ask"));
+      test("orchestrator guard: code is denied, the main checkout's notes folder is allowed", () => {
+        const r = edit("orchestrator-guard.mjs", ORCHESTRATOR, path.join(gi, "src", "a.ts"));
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /doesn't edit/);
+        assert.equal(decision(edit("orchestrator-guard.mjs", ORCHESTRATOR, path.join(gi, "docs", "agents", "b.md"))), "allow");
+      });
+      test("implementer guard: an edit of the main checkout is denied", () => {
+        const r = edit("implementer-guard.mjs", IMPLEMENTER, path.join(gi, "src", "a.ts"));
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /is in the main checkout/);
+        assert.equal(decision(edit("implementer-guard.mjs", IMPLEMENTER, path.join(giWt, "src", "a.ts"))), "allow");
+      });
+      test("stop gate: runs verify in the named worktree and sends back on failure", () => {
+        fs.writeFileSync(path.join(giWt, "FAIL"), "boom in the worktree");
+        try {
+          const r = runHook(
+            "implementer-stop.mjs",
+            { agent_type: IMPLEMENTER, agent_id: `gi-${label.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${giWt}`, cwd: project },
+            env,
+          );
+          assert.equal(gate(r), "block");
+          assert.match(gateReason(r), /failed in .*abc-5[\s\S]*boom in the worktree/);
+        } finally {
+          fs.rmSync(path.join(giWt, "FAIL"));
+        }
+      });
+    });
+
+  // When the main checkout and the worktree's branch both have a config, the
+  // implementer guard and stop gate use the main checkout's, as the legacy
+  // hooks did: a ticket branch can't loosen its own checks.
+  test("the main checkout's config wins over a ticket branch's own copy", () => {
+    const d = mkrepo("diverged-config");
+    const dWt = path.join(d, ".claude", "worktrees", "abc-6");
+    g(["worktree", "add", "-q", dWt, "-b", "feat/abc-6-x"], d);
+    fs.writeFileSync(cfgFile(dWt), JSON.stringify({ protectedBranches: [], verifyCommand: 'node -e "process.exit(0)"' }));
+    g(["commit", "-qam", "loosen the checks"], dWt);
+    const env = { CLAUDE_PROJECT_DIR: dWt };
+    const r = runHook("implementer-guard.mjs", { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: dWt }, env);
+    assert.equal(decision(r), "deny");
+    fs.writeFileSync(path.join(dWt, "FAIL"), "");
+    try {
+      const s = runHook("implementer-stop.mjs", { agent_type: IMPLEMENTER, agent_id: `div-${process.pid}`, last_assistant_message: `WORKTREE: ${dWt}`, cwd: dWt }, env);
+      assert.equal(gate(s), "block");
+    } finally {
+      fs.rmSync(path.join(dWt, "FAIL"));
+    }
+  });
+  // And when only the ticket branch has a config (the kit is being set up in
+  // that ticket), a session there is guarded by it.
+  test("a config only on the ticket branch still guards a session there", () => {
+    const d = mkrepo("branch-only-config", { config: false });
+    const dWt = path.join(d, ".claude", "worktrees", "abc-7");
+    g(["worktree", "add", "-q", dWt, "-b", "feat/abc-7-x"], d);
+    fs.mkdirSync(path.join(dWt, ".claude"), { recursive: true });
+    fs.copyFileSync(exampleConfig, cfgFile(dWt));
+    const env = { CLAUDE_PROJECT_DIR: dWt };
+    const r = runHook("implementer-guard.mjs", { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: dWt }, env);
+    assert.equal(decision(r), "deny");
+  });
+  // ~/.claude is Claude Code's user folder, not a project's: a config there
+  // doesn't make every folder under home a kit repo.
+  // The project is a plain folder (no .git), so only the home skip stops the
+  // walk from taking the home folder's config; the command is one that config
+  // blocks.
+  const fakeHome = path.join(tmp, "fake-home");
+  fs.mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
+  fs.copyFileSync(exampleConfig, cfgFile(fakeHome));
+  const underHome = path.join(fakeHome, "code", "some-folder");
+  fs.mkdirSync(underHome, { recursive: true });
+  const fromHome = (home) =>
+    runHook(
+      "command-guard.mjs",
+      { tool_name: "Bash", tool_input: { command: "npx supabase db push" }, cwd: underHome },
+      { CLAUDE_PROJECT_DIR: underHome, HOME: home, USERPROFILE: home },
+    );
+  test("a config in the home folder's .claude is ignored", () => silent(fromHome(fakeHome)));
+  test("the home folder is matched whatever the drive letter's case", { skip: process.platform !== "win32" && "Windows only" }, () =>
+    silent(fromHome(fakeHome.replace(/^[A-Z]:/, (d) => d.toLowerCase()))));
+});
+
+// The config is found by repo, not just by folder: a worktree outside the main
+// checkout (or reached through a junction or symlink) finds the main
+// checkout's config from its .git file, and a repo nested inside a kit repo
+// (its own .git folder, or a submodule's .git file) isn't the kit's.
+describe("config found by repo: outside worktrees, links, nested repos", () => {
+  const kitMain = mkrepo("boundary-kit", { config: false });
+  fs.writeFileSync(path.join(kitMain, ".gitignore"), [".claude/orchestrator-kit.json", ".claude/worktrees/", "vendor/", "libs/", "odd/", ""].join(NL));
+  g(["add", ".gitignore"], kitMain);
+  g(["commit", "-qm", "ignore"], kitMain);
+  const c = JSON.parse(fs.readFileSync(exampleConfig, "utf8"));
+  fs.writeFileSync(cfgFile(kitMain), JSON.stringify({ ...c, verifyCommand: "node scripts/verify.mjs" }));
+  // A sibling worktree: `git worktree add ../boundary-kit-x`.
+  const sibling = path.join(tmp, "boundary-kit-x");
+  g(["worktree", "add", "-q", sibling, "-b", "feat/abc-8-x"], kitMain);
+  // A worktree inside the checkout, and a junction / symlink to it elsewhere.
+  const inner = path.join(kitMain, ".claude", "worktrees", "abc-9");
+  g(["worktree", "add", "-q", inner, "-b", "feat/abc-9-x"], kitMain);
+  const link = path.join(tmp, "link-to-abc-9");
+  let linkError = null;
+  try {
+    fs.symlinkSync(inner, link, process.platform === "win32" ? "junction" : "dir");
+  } catch (e) {
+    linkError = `can't create a ${process.platform === "win32" ? "junction" : "symlink"} here: ${e.code ?? e.message}`;
+  }
+
+  const enforces = (project, worktree) => {
+    const env = { CLAUDE_PROJECT_DIR: project };
+    const at = { cwd: project };
+    const cmd = (command) => decision(runHook("command-guard.mjs", { ...at, tool_name: "Bash", tool_input: { command } }, env));
+    assert.equal(cmd("npx supabase db push"), "deny");
+    assert.equal(cmd(`git -C ${fwd(kitMain)} commit -m x`), "deny");
+    assert.equal(cmd("gh pr merge 1 --squash"), "deny");
+    const code = path.join(kitMain, "src", "a.ts");
+    const edit = (file, agent_type) =>
+      decision(runHook(file, { ...at, agent_type, tool_name: "Edit", tool_input: { file_path: code } }, env));
+    assert.equal(edit("orchestrator-guard.mjs", ORCHESTRATOR), "deny");
+    assert.equal(edit("implementer-guard.mjs", IMPLEMENTER), "deny");
+    fs.writeFileSync(path.join(worktree, "FAIL"), "boom");
+    try {
+      const r = runHook(
+        "implementer-stop.mjs",
+        { ...at, agent_type: IMPLEMENTER, agent_id: `bnd-${path.basename(project)}-${process.pid}`, last_assistant_message: `WORKTREE: ${worktree}` },
+        env,
+      );
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /failed in [\s\S]*boom/);
+    } finally {
+      fs.rmSync(path.join(worktree, "FAIL"));
+    }
+  };
+  test("a sibling worktree outside the main checkout: every hook enforces", () => {
+    assert.equal(fs.existsSync(cfgFile(sibling)), false);
+    enforces(sibling, sibling);
+  });
+  test("a subfolder of the sibling worktree: enforces too", () => {
+    const sub = path.join(sibling, "scripts");
+    enforces(sub, sibling);
+  });
+  test("a junction or symlink to a worktree: every hook enforces", { skip: linkError ?? false }, () => enforces(link, inner));
+  // A link to a subfolder has no .git file of its own to follow, so only
+  // resolving the link finds the repo.
+  const subLink = path.join(tmp, "link-to-kit-scripts");
+  if (!linkError) fs.symlinkSync(path.join(kitMain, "scripts"), subLink, process.platform === "win32" ? "junction" : "dir");
+  test("a junction or symlink to a subfolder of the main checkout: every hook enforces", { skip: linkError ?? false }, () =>
+    enforces(subLink, inner));
+
+  // Repos nested inside the kit repo.
+  const nested = path.join(kitMain, "vendor", "other");
+  fs.mkdirSync(nested, { recursive: true });
+  g(["init", "-q", "-b", "main"], nested);
+  const submodule = path.join(kitMain, "libs", "sub");
+  fs.mkdirSync(submodule, { recursive: true });
+  fs.writeFileSync(path.join(submodule, ".git"), "gitdir: ../../.git/modules/sub\n");
+  const noOp = (project) => {
+    const env = { CLAUDE_PROJECT_DIR: project };
+    const at = { cwd: project };
+    const code = path.join(project, "a.ts");
+    silent(runHook("orchestrator-guard.mjs", { ...at, agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: code } }, env));
+    silent(runHook("implementer-guard.mjs", { ...at, agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: code } }, env));
+    for (const command of ["npx supabase db push", "git commit -m x", "gh pr merge 1 --squash"])
+      silent(runHook("command-guard.mjs", { ...at, tool_name: "Bash", tool_input: { command } }, env));
+    silent(runHook("implementer-stop.mjs", { ...at, agent_type: IMPLEMENTER, agent_id: `nest-${process.pid}`, last_assistant_message: "Done." }, env));
+  };
+  test("a repo nested inside a kit repo: every hook does nothing", () => noOp(nested));
+  test("a subfolder of the nested repo: every hook does nothing", () => {
+    const sub = path.join(nested, "src");
+    fs.mkdirSync(sub, { recursive: true });
+    noOp(sub);
+  });
+  test("a submodule-style .git file: every hook does nothing", () => noOp(submodule));
+  test("the worktree script refuses to run in the nested repo", () => {
+    const r = spawn(process.execPath, [path.join(plugin, "scripts", "worktree.mjs"), "list"], { cwd: nested, encoding: "utf8" });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /isn't set up for the orchestrator kit/);
+  });
+  test("the worktree script works from the sibling worktree", () => {
+    const r = spawn(process.execPath, [path.join(plugin, "scripts", "worktree.mjs"), "list"], { cwd: sibling, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /boundary-kit-x {2}feat\/abc-8-x/);
+  });
+  // A .git file that can't be understood: can't tell, so deny (and the stop
+  // gate sends back), never allow.
+  test("a .git file without a gitdir line fails closed", () => {
+    const odd = path.join(kitMain, "odd");
+    fs.mkdirSync(odd, { recursive: true });
+    fs.writeFileSync(path.join(odd, ".git"), "not a gitfile\n");
+    const env = { CLAUDE_PROJECT_DIR: odd };
+    const r = runHook("command-guard.mjs", { cwd: odd, tool_name: "Bash", tool_input: { command: "echo hi" } }, env);
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /\.git can't be read \(no gitdir line\)/);
+    const e = runHook("orchestrator-guard.mjs", { cwd: odd, agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: path.join(odd, "a") } }, env);
+    assert.equal(decision(e), "deny");
+    const s = runHook("implementer-stop.mjs", { cwd: odd, agent_type: IMPLEMENTER, agent_id: `odd-${process.pid}`, last_assistant_message: "Done." }, env);
+    assert.equal(gate(s), "block");
+    assert.match(gateReason(s), /The stop check failed \(.*\.git can't be read/);
+  });
+});
+
 describe("command guard: if it can't tell, it blocks", () => {
   const guard = (bin, command, cwd, project = main) =>
     runIn(bin, "command-guard.mjs", { tool_name: "Bash", tool_input: { command }, cwd }, project);
@@ -737,19 +1080,18 @@ describe("command guard: if it can't tell, it blocks", () => {
   });
 });
 
-describe("guard-config.json: a missing file uses the defaults, a broken one fails closed", () => {
-  test("loadConfig: no file gives the defaults", () =>
-    assert.deepEqual(loadConfig(noConfig).protectedBranches, DEFAULTS.protectedBranches));
+describe("orchestrator-kit.json: a missing file means not a kit repo, a broken one fails closed", () => {
+  test("loadConfig: no file gives null (not a kit repo)", () => assert.equal(loadConfig(noConfig), null));
   test("loadConfig: invalid JSON throws instead of using the defaults", () =>
-    assert.throws(() => loadConfig(badConfig), /guard-config\.json can't be used \(invalid JSON/));
+    assert.throws(() => loadConfig(badConfig), /orchestrator-kit\.json can't be used \(invalid JSON/));
   test("loadConfig: a JSON value that isn't an object throws", () => {
     const d = repo("array-config", "feat/x");
-    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), '["main"]');
+    fs.writeFileSync(cfgFile(d), '["main"]');
     assert.throws(() => loadConfig(d), /not a JSON object/);
   });
   test("loadConfig: a byte-order mark is fine", () => {
     const d = repo("bom-config", "feat/x");
-    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), '\uFEFF{ "protectedBranches": ["trunk"] }');
+    fs.writeFileSync(cfgFile(d), '\uFEFF{ "protectedBranches": ["trunk"] }');
     assert.deepEqual(loadConfig(d).protectedBranches, ["trunk"]);
   });
   const cmd = (command, project) =>
@@ -758,30 +1100,30 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
     for (const command of ["git commit -m x", "echo hi"]) {
       const r = cmd(command, badConfig);
       assert.equal(decision(r), "deny");
-      assert.match(reason(r), /guard-config\.json can't be used/);
+      assert.match(reason(r), /orchestrator-kit\.json can't be used/);
     }
   });
-  test("command guard: no config file protects the default branch", () => {
-    assert.equal(decision(cmd("git commit -m x", noConfig)), "deny");
+  test("command guard: no config file guards nothing", () => {
+    assert.equal(decision(cmd("git commit -m x", noConfig)), "allow");
     assert.equal(decision(cmd("echo hi", noConfig)), "allow");
   });
   test("orchestrator guard: a broken config denies, even in the notes folder", () => {
     const r = runHook(
       "orchestrator-guard.mjs",
-      { agent_type: "orchestrator", tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "docs", "agents", "b.md") }, cwd: badConfig },
+      { agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "docs", "agents", "b.md") }, cwd: badConfig },
       { CLAUDE_PROJECT_DIR: badConfig },
     );
     assert.equal(decision(r), "deny");
-    assert.match(reason(r), /guard-config\.json can't be used/);
+    assert.match(reason(r), /orchestrator-kit\.json can't be used/);
   });
   test("implementer guard: a broken config denies", () => {
     const r = runHook(
       "implementer-guard.mjs",
-      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "src", "a.ts") }, cwd: badConfig },
+      { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(badConfig, "src", "a.ts") }, cwd: badConfig },
       { CLAUDE_PROJECT_DIR: badConfig },
     );
     assert.equal(decision(r), "deny");
-    assert.match(reason(r), /guard-config\.json can't be used/);
+    assert.match(reason(r), /orchestrator-kit\.json can't be used/);
   });
   test("other sessions' edits don't read the config", () =>
     assert.equal(
@@ -793,7 +1135,7 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
   // a string blockedCommands was walked letter by letter.
   const withConfig = (name, value) => {
     const d = repo(name, "main");
-    fs.writeFileSync(path.join(d, ".claude", "hooks", "guard-config.json"), JSON.stringify(value));
+    fs.writeFileSync(cfgFile(d), JSON.stringify(value));
     return d;
   };
   const wrong = [
@@ -822,6 +1164,11 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
     ["notesDir", ""],
     ["verifyCommand", ["npm", "test"]],
     ["worktreesDir", null],
+    // worktrees outside the main checkout would get no guards
+    ["worktreesDir", "../wts/"],
+    ["worktreesDir", "a/../../b"],
+    ["worktreesDir", path.join(os.tmpdir(), "wts")],
+    ...(process.platform === "win32" ? [["worktreesDir", "D:wts"]] : []),
     ["maxTickets", "3"],
     ["worktreeCopy", ".env"],
     ["worktreeSetup", "npm ci"],
@@ -834,12 +1181,12 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
     test(`loadConfig: ${key} = ${JSON.stringify(value)} throws`, () => {
       const d = withConfig(`typed-${k++}`, { [key]: value });
       assert.throws(() => loadConfig(d), (e) => {
-        assert.match(e.message, /guard-config\.json can't be used/);
+        assert.match(e.message, /orchestrator-kit\.json can't be used/);
         assert.match(e.message, new RegExp(`\`${key}\``));
         return true;
       });
     });
-  // People copy the README's example into guard-config.json, so it must be
+  // People copy the README's example into their config, so it must be
   // plain JSON (no comments) that loadConfig accepts, with every known key.
   test("the README's guard-config.json example is plain JSON that loads", () => {
     const readme = fs.readFileSync(path.join(kit, "README.md"), "utf8").replace(/\r\n/g, "\n");
@@ -851,6 +1198,11 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
     assert.deepEqual(Object.keys(example).sort(), Object.keys(DEFAULTS).sort());
     const d = withConfig("readme-example", example);
     assert.doesNotThrow(() => loadConfig(d));
+  });
+  test("loadConfig: worktreesDir outside the checkout is rejected with a clear message, inside is fine", () => {
+    assert.throws(() => loadConfig(withConfig("wtdir-out", { worktreesDir: "../wts/" })), /`worktreesDir` must be a folder inside the main checkout.*not "\.\.\/wts\/"/);
+    for (const ok of [".claude/worktrees/", "wts", "./a/../wts", "."])
+      assert.equal(loadConfig(withConfig(`wtdir-ok-${k++}`, { worktreesDir: ok })).worktreesDir, ok);
   });
   test("loadConfig: present keys of the right type load, missing ones keep their defaults", () => {
     const d = withConfig("typed-ok", {
@@ -875,30 +1227,30 @@ describe("guard-config.json: a missing file uses the defaults, a broken one fail
       for (const command of ["git commit -m x", "git push origin main"]) {
         const r = cmd(command, d);
         assert.equal(decision(r), "deny");
-        assert.match(reason(r), /guard-config\.json can't be used .*`protectedBranches`/);
+        assert.match(reason(r), /orchestrator-kit\.json can't be used .*`protectedBranches`/);
       }
     });
   test("command guard: a string blockedCommands denies, with the reason", () => {
     const d = withConfig("typed-blocked", { blockedCommands: "supabase db push" });
     const r = cmd("npx supabase db push", d);
     assert.equal(decision(r), "deny");
-    assert.match(reason(r), /guard-config\.json can't be used .*`blockedCommands`/);
+    assert.match(reason(r), /orchestrator-kit\.json can't be used .*`blockedCommands`/);
   });
   for (const value of [null, { main: true }, "main"])
     test(`implementer guard: protectedBranches = ${JSON.stringify(value)} denies, with the reason`, () => {
       const d = withConfig(`typed-impl-${k++}`, { protectedBranches: value });
       const r = runHook(
         "implementer-guard.mjs",
-        { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: d },
+        { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: d },
         { CLAUDE_PROJECT_DIR: d },
       );
       assert.equal(decision(r), "deny");
-      assert.match(reason(r), /guard-config\.json can't be used .*`protectedBranches`/);
+      assert.match(reason(r), /orchestrator-kit\.json can't be used .*`protectedBranches`/);
     });
   test("stop gate: a broken config bounces, with the reason", () => {
     const r = runHook("implementer-stop.mjs", { agent_id: `cfg-${process.pid}`, last_assistant_message: "Done.", cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig });
     assert.equal(gate(r), "block");
-    assert.match(gateReason(r), /The stop check failed \(guard-config\.json can't be used/);
+    assert.match(gateReason(r), /The stop check failed \(orchestrator-kit\.json can't be used/);
   });
 });
 
@@ -906,16 +1258,16 @@ describe("implementer guard: if it can't tell, it blocks", () => {
   const edit = (bin, agent_type, file_path) =>
     runIn(bin, "implementer-guard.mjs", { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: main });
   test("git can't run: an implementer edit is denied", () => {
-    const r = edit(noGit, "implementer", path.join(main, "src", "a.ts"));
+    const r = edit(noGit, IMPLEMENTER, path.join(main, "src", "a.ts"));
     assert.equal(decision(r), "deny");
     assert.match(reason(r), /git didn't run in .*\(.+\)\. Try the edit again\./);
   });
   test("git started but gave no answer: an implementer edit is denied", () =>
-    assert.equal(decision(edit(brokenGit, "implementer", path.join(wt, "src", "a.ts"))), "deny"));
+    assert.equal(decision(edit(brokenGit, IMPLEMENTER, path.join(wt, "src", "a.ts"))), "deny"));
   test("git fails (bad .git/config): an implementer edit of the main checkout is denied", () => {
     const r = runHook(
       "implementer-guard.mjs",
-      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(corrupt, "src", "a.ts") }, cwd: corrupt },
+      { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(corrupt, "src", "a.ts") }, cwd: corrupt },
       { CLAUDE_PROJECT_DIR: corrupt },
     );
     assert.equal(decision(r), "deny");
@@ -927,7 +1279,7 @@ describe("implementer guard: if it can't tell, it blocks", () => {
         decision(
           runHook(
             "implementer-guard.mjs",
-            { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(plain, "a.ts") }, cwd: plain },
+            { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(plain, "a.ts") }, cwd: plain },
             { ...env, CLAUDE_PROJECT_DIR: plain },
           ),
         ),
@@ -945,7 +1297,7 @@ describe("implementer guard: if it can't tell, it blocks", () => {
     return runIn(
       brokenGit,
       "implementer-guard.mjs",
-      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: d },
+      { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: d },
       d,
     );
   };
@@ -975,7 +1327,7 @@ describe("implementer guard: if it can't tell, it blocks", () => {
   test("an error in the guard -> deny", () => {
     const r = runHook(
       "implementer-guard.mjs",
-      { agent_type: "implementer", tool_name: "Edit", tool_input: { file_path: 5 }, cwd: main },
+      { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: 5 }, cwd: main },
       { CLAUDE_PROJECT_DIR: main },
     );
     assert.equal(decision(r), "deny");
@@ -992,7 +1344,7 @@ describe("orchestrator guard: if it can't tell, it blocks", () => {
       assert.match(reason(r), /couldn't read the hook input/);
     });
   test("an error in the guard -> deny", () => {
-    const r = orch({ agent_type: "orchestrator", tool_input: { file_path: 5 }, cwd: onFeat });
+    const r = orch({ agent_type: ORCHESTRATOR, tool_input: { file_path: 5 }, cwd: onFeat });
     assert.equal(decision(r), "deny");
     assert.match(reason(r), /The orchestrator guard failed/);
   });
@@ -1119,7 +1471,7 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
   // would normally read it (git can't list the checkouts).
   test("a configured budget above 2 holds when git can't run", () => {
     const d = mkrepo("budget-no-git");
-    const p = path.join(d, ".claude", "hooks", "guard-config.json");
+    const p = cfgFile(d);
     fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(fs.readFileSync(p, "utf8")), maxVerifyBounces: 4 }));
     const a = id();
     const answers = [1, 2, 3, 4, 5].map(() =>
@@ -1129,7 +1481,7 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
   });
   test("without an agent id, a larger configured budget still ends on the loop guard", () => {
     const d = mkrepo("big-budget");
-    const p = path.join(d, ".claude", "hooks", "guard-config.json");
+    const p = cfgFile(d);
     fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(fs.readFileSync(p, "utf8")), maxVerifyBounces: 5 }));
     fs.writeFileSync(path.join(d, "FAIL"), "");
     assert.equal(gate(stop({ last_assistant_message: "Done.", cwd: d }, d)), "block");
@@ -1167,7 +1519,7 @@ describe("spawnRetry", () => {
 describe("verify script", { skip: process.platform !== "win32" && "only Windows can stop the shell starting" }, () => {
   test("a step that never started says so, instead of 'exited null'", () => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "COMSPEC"));
-    const r = spawn(process.execPath, [path.join(kit, "template", "scripts", "verify.mjs")], {
+    const r = spawn(process.execPath, [path.join(plugin, "templates", "verify.mjs")], {
       cwd: tmp,
       encoding: "utf8",
       env: { ...env, ComSpec: path.join(tmp, "no-such-shell.exe") },
@@ -1178,18 +1530,17 @@ describe("verify script", { skip: process.platform !== "win32" && "only Windows 
 });
 
 describe("worktree script", () => {
-  const script = path.join(kit, "template", "scripts", "worktree.mjs");
+  const script = path.join(plugin, "scripts", "worktree.mjs");
   const origin = path.join(tmp, "origin.git");
   const proj = path.join(tmp, "wt-proj");
-  fs.mkdirSync(path.join(proj, ".claude", "hooks"), { recursive: true });
+  fs.mkdirSync(path.join(proj, ".claude"), { recursive: true });
   fs.mkdirSync(path.join(proj, "sub"), { recursive: true });
-  for (const f of ["config.mjs", "worktrees.mjs", "guard-config.json"])
-    fs.copyFileSync(path.join(hooks, f), path.join(proj, ".claude", "hooks", f));
-  const cfgPath = path.join(proj, ".claude", "hooks", "guard-config.json");
+  const cfgPath = cfgFile(proj);
+  fs.copyFileSync(exampleConfig, cfgPath);
   const baseCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
   const setCfg = (extra) => fs.writeFileSync(cfgPath, JSON.stringify({ ...baseCfg, worktreeSetup: [], ...extra }));
   setCfg({});
-  fs.writeFileSync(path.join(proj, ".gitignore"), ["**/.claude/*", "!/.claude/hooks/", "docs/agents/", "node_modules/", ".env", ""].join(NL));
+  fs.writeFileSync(path.join(proj, ".gitignore"), ["**/.claude/*", "!/.claude/orchestrator-kit.json", "docs/agents/", "node_modules/", ".env", ""].join(NL));
   fs.writeFileSync(path.join(proj, ".env"), "SECRET=1" + NL);
   fs.writeFileSync(path.join(proj, "sub", "keep.txt"), "x" + NL);
   g(["init", "-q", "--bare", "-b", "main", origin], tmp);
@@ -1240,9 +1591,6 @@ describe("worktree script", () => {
       "rev-parse": says(path.join(at, ".git")),
       ...scripts(at),
     }));
-    fs.mkdirSync(path.join(d, ".claude", "hooks"), { recursive: true });
-    for (const f of ["config.mjs", "worktrees.mjs", "guard-config.json"])
-      fs.copyFileSync(path.join(hooks, f), path.join(d, ".claude", "hooks", f));
     const ticket = path.join(d, ".claude", "worktrees", "abc-1");
     fs.mkdirSync(ticket, { recursive: true });
     const r = spawn(process.execPath, [script, "remove", "abc-1"], {
