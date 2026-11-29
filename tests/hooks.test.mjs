@@ -1164,6 +1164,11 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
     ["notesDir", ""],
     ["verifyCommand", ["npm", "test"]],
     ["worktreesDir", null],
+    // worktrees outside the main checkout would get no guards
+    ["worktreesDir", "../wts/"],
+    ["worktreesDir", "a/../../b"],
+    ["worktreesDir", path.join(os.tmpdir(), "wts")],
+    ...(process.platform === "win32" ? [["worktreesDir", "D:wts"]] : []),
     ["maxTickets", "3"],
     ["worktreeCopy", ".env"],
     ["worktreeSetup", "npm ci"],
@@ -1193,6 +1198,11 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
     assert.deepEqual(Object.keys(example).sort(), Object.keys(DEFAULTS).sort());
     const d = withConfig("readme-example", example);
     assert.doesNotThrow(() => loadConfig(d));
+  });
+  test("loadConfig: worktreesDir outside the checkout is rejected with a clear message, inside is fine", () => {
+    assert.throws(() => loadConfig(withConfig("wtdir-out", { worktreesDir: "../wts/" })), /`worktreesDir` must be a folder inside the main checkout.*not "\.\.\/wts\/"/);
+    for (const ok of [".claude/worktrees/", "wts", "./a/../wts", "."])
+      assert.equal(loadConfig(withConfig(`wtdir-ok-${k++}`, { worktreesDir: ok })).worktreesDir, ok);
   });
   test("loadConfig: present keys of the right type load, missing ones keep their defaults", () => {
     const d = withConfig("typed-ok", {

@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { samePath } from "./worktrees.mjs";
+import { inside, samePath } from "./worktrees.mjs";
 
 // The kit's agents as hooks see them: plugin agents are namespaced
 // (<plugin>:<agent>) in agent_type, for the main session and subagents alike.
@@ -138,6 +138,13 @@ const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const isText = (v) => typeof v === "string" && v.length > 0;
 const listOf = (ok) => (v) => Array.isArray(v) && v.every(ok);
 const isCount = (v) => Number.isInteger(v) && v >= 0;
+// A relative folder that stays inside the checkout it's resolved from (no
+// absolute or drive paths, no climbing out with ..).
+const insideCheckout = (v) => {
+  const base = path.resolve(os.tmpdir(), "orchestrator-kit-checkout");
+  const at = path.resolve(base, v);
+  return samePath(at, base) || inside(base, at);
+};
 const TYPES = {
   notesDir: [isText, "a non-empty string (a folder)"],
   protectedBranches: [listOf(isText), "a list of branch names (non-empty strings)"],
@@ -157,7 +164,10 @@ const TYPES = {
   ],
   verifyCommand: [isText, "a non-empty string (a command)"],
   maxVerifyBounces: [isCount, "a whole number, 0 or more"],
-  worktreesDir: [isText, "a non-empty string (a folder)"],
+  worktreesDir: [
+    (v) => isText(v) && insideCheckout(v),
+    'a folder inside the main checkout, as a relative path like ".claude/worktrees/" (worktrees outside the checkout aren\'t supported)',
+  ],
   maxTickets: [(v) => Number.isInteger(v) && v > 0, "a whole number, 1 or more"],
   worktreeCopy: [listOf(isText), "a list of file paths (non-empty strings)"],
   worktreeSetup: [
