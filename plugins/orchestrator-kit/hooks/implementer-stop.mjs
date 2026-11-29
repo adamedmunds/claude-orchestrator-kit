@@ -15,6 +15,12 @@
 // report without the line may stop: there's nothing to verify yet, and the
 // orchestrator re-runs verify itself.
 //
+// Before verify, it checks the implementer left the verifier's files alone,
+// by any tool (Bash and PowerShell included; see scope.mjs): nothing changed
+// under acceptance/ in its folder since it started, and none of its
+// ticket's evidence files (<notesDir>/runs/<ticket>-*/evidence/). If it did,
+// it's sent back to put them back, within the same budget.
+//
 // With no .claude/orchestrator-kit.json in the project folder or above it
 // (not a kit repo) it lets the implementer stop. In a kit repo, if the gate itself can't tell (git gives no
 // answer, orchestrator-kit.json exists but can't be used, a state file can't
@@ -24,10 +30,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULTS, findConfigRoot, IMPLEMENTER, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { inAcceptance, recordStart, scopeOf } from "./scope.mjs";
+import { blocked, reports, sendBack, worktreeLine } from "./stop-gate.mjs";
 import { fromBashPath, GitUnknown, mainRoot, samePath, spawnRetry, worktrees } from "./worktrees.mjs";
 
 const STDERR_LINES = 40; // tail of verify's stderr shown in the bounce message
-const BLOCKED = /^[\s>*_-]*BLOCKED:/m;
 
 let input = {};
 try {
@@ -108,27 +115,6 @@ function failed(e) {
   sendBack(
     `The stop check failed (${e?.message ?? e}); try again (attempt ${bounces + 1} of ${maxBounces}). Keep the \`WORKTREE:\` line at the end of your report.`,
   );
-}
-
-// Keeps the implementer working and hands it `reason` as its next
-// instruction: {"decision":"block","reason"} on stdout, exit 0, nothing on
-// stderr. Not exit 2 with the reason on stderr: Claude Code reads an exit 2
-// with empty stdout whose stderr says a file is missing ("No such file or
-// directory", which verify output can easily contain) as a non-blocking
-// error, and would let the implementer stop unverified.
-function sendBack(reason) {
-  // fs.writeSync, not process.stdout.write: a long verify report must be
-  // written in full before exit, and stdout to a pipe isn't always synchronous.
-  const buf = Buffer.from(JSON.stringify({ decision: "block", reason }));
-  for (let off = 0; off < buf.length; ) {
-    try {
-      off += fs.writeSync(1, buf, off);
-    } catch (e) {
-      if (e.code !== "EAGAIN") throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); // a full pipe: wait for the reader
-    }
-  }
-  process.exit(0);
 }
 
 function gate() {
@@ -212,13 +198,42 @@ function gate() {
   } else dir = main;
   if (folderFile) fs.writeFileSync(folderFile, dir);
 
+  // The verifier's files, changed by any tool since the implementer started
+  // (scope.mjs): acceptance/ in its folder, and the evidence of its ticket's
+  // runs (every run's when it worked in the main checkout).
+  const ticket = samePath(dir, main) ? null : path.basename(dir).toLowerCase();
+  const { outside, evidence, startHead } = scopeOf({
+    root,
+    agentId: id,
+    dir,
+    main,
+    notesDir: config.notesDir,
+    allowed: (p) => !inAcceptance(p),
+    evidenceRuns: (run) => !ticket || run.toLowerCase() === ticket || run.toLowerCase().startsWith(`${ticket}-`),
+  });
+  if (outside.length || evidence.length) {
+    const lines = [
+      outside.length &&
+        `in ${dir}, the acceptance library: ${outside.join(", ")}. Put ${outside.length > 1 ? "them" : "it"} back as ${startHead ? `it was when you started (\`git -C ${dir} checkout ${startHead} -- <path>\`, or revert your commit)` : `it was (\`git -C ${dir} restore <path>\`)`}, and remove files you created there; if a check there needs changing for your work, say so in your report`,
+      evidence.length &&
+        `the ticket evidence in ${path.join(main, config.notesDir, "runs")}: ${evidence.join(", ")}. Only the verifier writes evidence; say in your report what happened`,
+    ].filter(Boolean);
+    bounce(`You changed files only the verifier changes ({n}):\n- ${lines.join("\n- ")}\nKeep the \`WORKTREE:\` line at the end of your report.`);
+  }
+
   const res = spawnRetry(config.verifyCommand, [], {
     cwd: dir,
     shell: true,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
-  if (res.status === 0 && !res.error) pass();
+  if (res.status === 0 && !res.error) {
+    // A clean run: a resumed one is judged from here.
+    try {
+      if (id) recordStart(root, id);
+    } catch {}
+    pass();
+  }
   // The report from stdout, the end of stderr (a crash, say), and why the
   // command didn't run, if it didn't.
   const details = [
@@ -235,107 +250,4 @@ function gate() {
   bounce(
     `\`${config.verifyCommand}\` failed in ${dir} ({n}). Fix these before handing back, and keep the \`WORKTREE:\` line at the end of your report; if a failure is outside your brief, say so in your report instead of working around it.\n\n${details}`,
   );
-}
-
-// The implementer's report, as the texts to search for its WORKTREE (or
-// BLOCKED) line, in this order:
-//   1. its final message (last_assistant_message);
-//   2. the last report it handed over with the SubagentHandback tool in this
-//      run. From Claude Code v2.1.271 the report goes there, and
-//      last_assistant_message holds only the closing text after it. The last
-//      one, so an older report can't stand in for a newer one;
-//   3. when the hook input has no final message, the last text in its
-//      transcript in this run.
-// Never throws: an unreadable transcript just adds nothing, and the gate then
-// asks for the line as it would without one.
-function reports(input) {
-  const own = typeof input.last_assistant_message === "string";
-  const entries = currentRun(transcript(input.agent_transcript_path));
-  return [own ? input.last_assistant_message : "", lastHandback(entries), own ? "" : lastText(entries)].filter((t) =>
-    t.trim(),
-  );
-}
-
-// The transcript entries after the latest coordinator message. A SendMessage
-// resume adds to the same transcript, so a report from an earlier run (a
-// BLOCKED handback, say) is still in it and mustn't stand in for this run's.
-// Only a coordinator message starts a new run: stop-hook feedback and the
-// handback reminder are user entries too, but a report written after them is
-// this run's. A WORKTREE line from an earlier run is still remembered in the
-// per-agent folder file.
-function currentRun(entries) {
-  for (let i = entries.length - 1; i >= 0; i--)
-    if (entries[i].type === "user" && entries[i].origin?.kind === "coordinator") return entries.slice(i + 1);
-  return entries;
-}
-
-// The agent's own transcript entries (agent_transcript_path), oldest first.
-// A line that isn't JSON is skipped rather than hiding the rest.
-function transcript(file) {
-  let text;
-  try {
-    if (typeof file !== "string" || !file) return [];
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    return []; // no transcript: no entries
-  }
-  const entries = [];
-  for (const line of text.split(/\r?\n/)) {
-    try {
-      const e = JSON.parse(line);
-      if (e && typeof e === "object") entries.push(e);
-    } catch {}
-  }
-  return entries;
-}
-
-// What the agent says in its own turns ("assistant" entries; other entries,
-// such as api-request-blob, can hold copies of the same blocks). Function
-// declarations, not consts: the gate runs at the top of this module, before
-// a const further down is set.
-function blocks(e) {
-  return e.type === "assistant" && Array.isArray(e.message?.content) ? e.message.content : [];
-}
-
-// The `message` input of the agent's last SubagentHandback call.
-function lastHandback(entries) {
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const calls = blocks(entries[i]).filter(
-      (b) => b?.type === "tool_use" && b.name === "SubagentHandback" && typeof b.input?.message === "string",
-    );
-    if (calls.length) return calls[calls.length - 1].input.message;
-  }
-  return "";
-}
-
-// The agent's last non-empty text in the transcript.
-function lastText(entries) {
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i];
-    if (e.type !== "assistant") continue;
-    const c = e.message?.content;
-    const text = Array.isArray(c)
-      ? c
-          .filter((b) => b?.type === "text")
-          .map((b) => b.text)
-          .join("\n")
-      : String(c ?? "");
-    if (text.trim()) return text;
-  }
-  return "";
-}
-
-// The first WORKTREE line found, going through the reports in order: in each,
-// the last `WORKTREE: <path>` line, markdown decoration (bold, code, bullets)
-// allowed.
-function worktreeLine(texts) {
-  for (const text of texts) {
-    const m = [...String(text).matchAll(/^[\s>*_`-]*WORKTREE:[\s*_`]*(.+?)[\s*_`]*$/gim)].pop();
-    if (m) return m[1].trim();
-  }
-  return null;
-}
-
-function blocked(texts) {
-  return texts.some((t) => BLOCKED.test(t));
 }

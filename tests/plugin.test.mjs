@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, PLUGIN } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, PLUGIN, VERIFIER } from "../plugins/orchestrator-kit/hooks/config.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const plugin = path.join(kit, "plugins", "orchestrator-kit");
@@ -162,8 +162,8 @@ describe("hooks/hooks.json", () => {
 
   test("is valid JSON with a hooks object", () => assert.equal(typeof hooks, "object"));
   test("the stop gate's matcher names the namespaced implementer, not the bare name", () => {
-    const stop = hooks.SubagentStop;
-    assert.ok(stop?.length, "no SubagentStop hook");
+    const stop = (hooks.SubagentStop ?? []).filter((g) => g.hooks.some((h) => h.command.includes("implementer-stop.mjs")));
+    assert.ok(stop.length, "no SubagentStop hook");
     for (const { matcher } of stop) {
       const re = new RegExp(matcher);
       assert.match(IMPLEMENTER, re);
@@ -171,6 +171,20 @@ describe("hooks/hooks.json", () => {
       assert.doesNotMatch("other-kit:implementer", re);
       assert.doesNotMatch(`${IMPLEMENTER}-2`, re);
     }
+  });
+  test("the verifier's stop gate matches only the namespaced verifier", () => {
+    const groups = (hooks.SubagentStop ?? []).filter((g) => g.hooks.some((h) => h.command.includes("verifier-stop.mjs")));
+    assert.equal(groups.length, 1);
+    const re = new RegExp(groups[0].matcher);
+    assert.match(VERIFIER, re);
+    for (const other of ["verifier", "other-kit:verifier", `${VERIFIER}-2`, IMPLEMENTER]) assert.doesNotMatch(other, re);
+  });
+  test("SubagentStart records the start for the kit's implementer and verifier only", () => {
+    const groups = (hooks.SubagentStart ?? []).filter((g) => g.hooks.some((h) => h.command.includes("agent-start.mjs")));
+    assert.equal(groups.length, 1);
+    const re = new RegExp(groups[0].matcher);
+    for (const agent of [IMPLEMENTER, VERIFIER]) assert.match(agent, re);
+    for (const other of [ORCHESTRATOR, "implementer", "verifier", "other-kit:verifier"]) assert.doesNotMatch(other, re);
   });
   test("every guard fails closed (onFailure: block)", () => {
     const guards = handlers.filter((h) => h.event === "PreToolUse");
@@ -205,7 +219,11 @@ describe("hooks/hooks.json", () => {
     );
     // New since: the verifier guard, after the other file guards.
     moved.PreToolUse[0].hooks.push({ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/verifier-guard.mjs"', timeout: 10, onFailure: "block" });
-    assert.deepEqual(hooks, moved);
+    // New since: the start record and the verifier's stop gate.
+    const added = ["SubagentStart", "SubagentStop"].map((e) => [e, hooks[e].filter((g) => !JSON.stringify(g).includes("implementer-stop.mjs"))]);
+    for (const [event, groups] of added) assert.equal(groups.length, 1, event);
+    const { SubagentStart, ...rest } = hooks;
+    assert.deepEqual({ ...rest, SubagentStop: hooks.SubagentStop.filter((g) => JSON.stringify(g).includes("implementer-stop.mjs")) }, moved);
   });
 });
 
