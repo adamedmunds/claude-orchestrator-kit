@@ -7,7 +7,11 @@
 // each WARN and FAIL, and exits 1 if anything failed. The checks:
 //   - Node on PATH meets the hooks' minimum
 //   - the kit config is found and valid; the default branch is protected
-//   - the kit's project file has every heading, each really filled in
+//   - the kit's project file has every heading, each really filled in, and
+//     none of the verification facts (those live in the verification guide)
+//   - the verification guide (.claude/skills/verify-app/) has every heading
+//     filled in, a health check naming a command or URL, its skill name and
+//     feature files, and is committed on the base branch
 //   - nothing stops Claude Code using the plugin's hooks and agents:
 //     disableAllHooks, the plugin switched off in enabledPlugins, or a
 //     project or user agent with a kit agent's name
@@ -135,36 +139,96 @@ function sections(text) {
   }
   return out;
 }
+// The template's headings that hold a placeholder, checked in `text`. A
+// heading is filled in when it has a line that isn't the template's own
+// text, with no placeholder, TODO or TBD left. (Parameters like <worktree>
+// or <port> are fine: one word, no spaces.) { missing, unfilled, mine }
+const PLACEHOLDER = /<fill[^>]*>|<[^<>\s][^<>\n]*\s[^<>\n]*>|\bTODO\b|\bTBD\b/;
+function unfilledHeadings(templateText, text) {
+  const template = sections(templateText);
+  const mine = sections(text);
+  const missing = [];
+  const unfilled = [];
+  for (const [heading, lines] of Object.entries(template)) {
+    if (!lines.some((l) => l.includes("<fill in>"))) continue;
+    if (!(heading in mine)) {
+      missing.push(heading);
+      continue;
+    }
+    if (!ownLines(lines, mine[heading]).length || mine[heading].some((l) => PLACEHOLDER.test(l))) unfilled.push(heading);
+  }
+  return { missing, unfilled, mine };
+}
+// The lines of a section that aren't the template's own text.
+const ownLines = (templateLines, lines) => lines.map((l) => l.trim()).filter((l) => l && !templateLines.some((t) => t.trim() === l));
+const unfilledText = ({ missing, unfilled }) =>
+  [unfilled.length && `not filled in: ${unfilled.join(", ")}`, missing.length && `headings missing: ${missing.join(", ")}`].filter(Boolean);
+
+// The verification facts the project file used to hold, under these
+// headings; they live in the verification guide now.
+const MOVED_TO_GUIDE = ["Local stack start", "Dev server per port", "Default port and other ports", "Test account env var names", "Read-only DB command", "Single-test command"];
+const GUIDE_REL = ".claude/skills/verify-app";
+
 {
   const label = "Project file";
   const projectFile = path.join(root, ".claude", "orchestrator-kit", "project.md");
   if (!fs.existsSync(projectFile)) failed(label, ".claude/orchestrator-kit/project.md is missing", "run orchestrator-kit-init, then fill it in");
   else {
-    // The facts are the template's headings that hold a placeholder. A
-    // heading is filled in when it has a line that isn't the template's own
-    // text, with no placeholder, TODO or TBD left. (Parameters like
-    // <worktree> or <port> are fine: one word, no spaces.)
-    const template = sections(fs.readFileSync(path.join(here, "..", "templates", "project.md"), "utf8"));
-    const mine = sections(fs.readFileSync(projectFile, "utf8"));
-    const PLACEHOLDER = /<fill[^>]*>|<[^<>\s][^<>\n]*\s[^<>\n]*>|\bTODO\b|\bTBD\b/;
-    const missing = [];
-    const unfilled = [];
-    for (const [heading, lines] of Object.entries(template)) {
-      if (!lines.some((l) => l.includes("<fill in>"))) continue;
-      if (!(heading in mine)) {
-        missing.push(heading);
-        continue;
-      }
-      const own = mine[heading].map((l) => l.trim()).filter((l) => l && !lines.some((t) => t.trim() === l));
-      if (!own.length || mine[heading].some((l) => PLACEHOLDER.test(l))) unfilled.push(heading);
-    }
-    if (missing.length || unfilled.length)
+    const check = unfilledHeadings(fs.readFileSync(path.join(here, "..", "templates", "project.md"), "utf8"), fs.readFileSync(projectFile, "utf8"));
+    const moved = MOVED_TO_GUIDE.filter((h) => h in check.mine);
+    const problems = unfilledText(check);
+    if (moved.length) problems.push(`still holds verification facts, which live in the verification guide now: ${moved.join(", ")}`);
+    if (problems.length)
       warn(
         label,
-        [unfilled.length && `not filled in: ${unfilled.join(", ")}`, missing.length && `headings missing: ${missing.join(", ")}`].filter(Boolean).join("; "),
-        "fill them in (the /kit-init skill does this with you); keep the template's headings",
+        problems.join("; "),
+        [
+          problems.length > (moved.length ? 1 : 0) && "fill them in (the /kit-init skill does this with you); keep the template's headings",
+          moved.length && `move each to its heading in ${GUIDE_REL}/SKILL.md, then delete them from the project file, so each fact is in one place`,
+        ]
+          .filter(Boolean)
+          .join("; "),
       );
     else pass(label, "every heading is filled in");
+  }
+}
+
+// --- verification guide ------------------------------------------------------------
+{
+  const label = "Verification guide";
+  const dir = path.join(root, ...GUIDE_REL.split("/"));
+  const guideFile = path.join(dir, "SKILL.md");
+  if (!fs.existsSync(guideFile)) failed(label, `${GUIDE_REL}/SKILL.md is missing`, "run orchestrator-kit-init, then /kit-verify-guide");
+  else {
+    const templateText = fs.readFileSync(path.join(here, "..", "templates", "verify-app", "SKILL.md"), "utf8");
+    const text = fs.readFileSync(guideFile, "utf8");
+    const check = unfilledHeadings(templateText, text);
+    const problems = unfilledText(check);
+    // The health check must say what to run: a command (in backticks) or a URL.
+    const health = "Health check";
+    if (health in check.mine && !check.unfilled.includes(health)) {
+      const own = ownLines(sections(templateText)[health] ?? [], check.mine[health]);
+      if (!own.some((l) => /https?:\/\/\S|`[^`]+`/.test(l))) problems.push("the Health check section names no command (in backticks) or URL");
+    }
+    const front = /^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+    if (!front || !/^name:\s*["']?verify-app["']?\s*$/m.test(front[1]))
+      problems.push("its frontmatter doesn't say name: verify-app, so Claude Code won't load it as the verify-app skill");
+    let features = [];
+    try {
+      features = fs.readdirSync(path.join(dir, "features")).filter((f) => f.endsWith(".md") && f !== "README.md" && !f.startsWith("_"));
+    } catch {}
+    if (!features.length) problems.push("features/ has no feature files");
+    else {
+      let index = "";
+      try {
+        index = fs.readFileSync(path.join(dir, "features", "README.md"), "utf8");
+      } catch {}
+      const dead = [...index.matchAll(/\]\(\.?\/?([^)#\s]+\.md)\)/g)].map((m) => m[1]).filter((f) => !fs.existsSync(path.join(dir, "features", f)));
+      if (dead.length) problems.push(`features/README.md links to files that don't exist: ${[...new Set(dead)].join(", ")}`);
+    }
+    if (problems.length)
+      warn(label, problems.join("; "), "fill it in (the /kit-verify-guide skill writes the guide from the repo and proves it with a real run); keep the template's headings");
+    else pass(label, `every heading is filled in, the health check names what to run, and ${features.length} feature file(s)`);
   }
 }
 
@@ -405,6 +469,30 @@ else {
     if (!ref) failed(label, `the base branch ${base} has no commits here or on origin`, FIX);
     else if (lacking.length) failed(label, `${ref} doesn't have ${lacking.join(" and ")}, which \`${config.verifyCommand}\` needs`, FIX);
     else pass(label, `${ref} has what \`${config.verifyCommand}\` needs`);
+  }
+}
+
+// Ticket worktrees are made from origin/<base>, so the guide must be
+// committed there too.
+{
+  const label = "Verification guide on base branch";
+  const base = config?.protectedBranches?.[0];
+  const FIX = `commit ${GUIDE_REL}/ to ${base} and push it; ticket worktrees are made from origin/${base}, so they don't have the guide until then`;
+  if (!config) warn(label, ...NEEDS_CONFIG);
+  else if (!base) warn(label, "not checked: protectedBranches is empty, so there's no base branch", "add your main branch to protectedBranches");
+  else {
+    const ref = [`origin/${base}`, base].find((r) => git(["rev-parse", "--verify", "--quiet", `${r}^{commit}`], root) !== null);
+    if (!ref) failed(label, `the base branch ${base} has no commits here or on origin`, FIX);
+    else if (spawnSync("git", ["cat-file", "-e", `${ref}:${GUIDE_REL}/SKILL.md`], { cwd: root }).status !== 0)
+      failed(label, `${ref} doesn't have ${GUIDE_REL}/SKILL.md`, FIX);
+    else {
+      // Local changes the base doesn't have yet: edits to tracked files, and new files.
+      const changed = git(["diff", "--name-only", ref, "--", GUIDE_REL], root) ?? "";
+      const added = git(["ls-files", "--others", "--exclude-standard", "--", GUIDE_REL], root) ?? "";
+      const differ = [...new Set(`${changed}\n${added}`.split(/\r?\n/).filter(Boolean))];
+      if (differ.length) warn(label, `${ref} has the guide, but not this checkout's changes to ${differ.join(", ")}`, FIX);
+      else pass(label, `${ref} has ${GUIDE_REL}/, the same as this checkout`);
+    }
   }
 }
 

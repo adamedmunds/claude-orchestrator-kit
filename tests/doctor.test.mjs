@@ -18,6 +18,7 @@ const CHECKS = [
   "Kit config",
   "Protected branches",
   "Project file",
+  "Verification guide",
   "Hooks enabled",
   "Plugin enabled",
   "Agent names",
@@ -29,6 +30,7 @@ const CHECKS = [
   "Stop gate wiring",
   "Verify",
   "Verify on base branch",
+  "Verification guide on base branch",
   "Conflicting plugins",
   "Machine setup",
 ];
@@ -46,16 +48,32 @@ function machineWith(change) {
   return dir;
 }
 
-// A copy of the sample app set up for the kit, project file filled in, and
-// what verify needs committed to main.
-function setUp({ mode = "just-me", fill = true, commit = true } = {}) {
+// A copy of the sample app set up for the kit, project file and
+// verification guide filled in, and what verify and the guide need committed
+// to main.
+function setUp({ mode = "just-me", fill = true, guide = true, commit = true } = {}) {
   const dir = fixtureRepo(path.join(tmp, `r${n++}`));
   const r = runScript("kit-init.mjs", ["--mode", mode], dir);
   assert.equal(r.status, 0, r.stderr);
   const project = path.join(dir, ".claude", "orchestrator-kit", "project.md");
   if (fill) fs.writeFileSync(project, fs.readFileSync(project, "utf8").replaceAll("<fill in>", "none"));
+  if (guide) fillGuide(dir);
   if (commit) commitAll(dir, "kit setup");
   return dir;
+}
+// The guide template filled in: "none" for each fact, a health check URL,
+// and one feature file listed in the index.
+const GUIDE = ".claude/skills/verify-app";
+const HEALTH = "`curl -fsS http://localhost:3000/health` returns `ok`";
+function fillGuide(dir) {
+  const g = path.join(dir, ...GUIDE.split("/"));
+  const skill = path.join(g, "SKILL.md");
+  const text = fs.readFileSync(skill, "utf8").replaceAll("<fill in>", "none").replace("## Health check\n\nnone", `## Health check\n\n${HEALTH}`);
+  assert.match(text, /## Health check\n\n`curl/);
+  fs.writeFileSync(skill, text);
+  fs.copyFileSync(path.join(g, "features", "_template.md"), path.join(g, "features", "greeting.md"));
+  const index = path.join(g, "features", "README.md");
+  fs.writeFileSync(index, fs.readFileSync(index, "utf8").replace(/^- \[Example feature\].*$/m, "- [Greeting](./greeting.md): the greeting."));
 }
 const file = (dir, rel) => path.join(dir, ...rel.split("/"));
 const editJson = (f, change) => fs.writeFileSync(f, JSON.stringify(change(JSON.parse(fs.readFileSync(f, "utf8")))));
@@ -89,7 +107,7 @@ function stubHooks(replace) {
   return dir;
 }
 const ALLOW = "process.exit(0);\n"; // a guard script that allows everything
-const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Implementer guard script", "Verify", "Verify on base branch", "Conflicting plugins"];
+const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Implementer guard script", "Verify", "Verify on base branch", "Verification guide on base branch", "Conflicting plugins"];
 
 describe("doctor: a working setup", () => {
   test("a fully set-up repo passes every check", () => only(doctor(setUp()), {}));
@@ -247,7 +265,7 @@ describe("doctor: the config and project file", () => {
   test("placeholders left in the project file warn, listing the headings", () => {
     const r = doctor(setUp({ fill: false }));
     only(r, { "Project file": "WARN" });
-    assert.match(r.out, /not filled in: Tracker, Notes folder, .*, Single-test command/);
+    assert.match(r.out, /not filled in: Tracker, Notes folder, .*, Never run$/m);
   });
 
   test("an empty project file isn't 'filled in': every heading is reported missing", () => {
@@ -255,7 +273,7 @@ describe("doctor: the config and project file", () => {
     fs.writeFileSync(file(dir, ".claude/orchestrator-kit/project.md"), "");
     const r = doctor(dir);
     only(r, { "Project file": "WARN" });
-    assert.match(r.out, /headings missing: Tracker, Notes folder, .*Single-test command/);
+    assert.match(r.out, /headings missing: Tracker, Notes folder, .*Never run$/m);
   });
 
   test("a heading left with only the template's own text, a TODO, a TBD or a spaced placeholder is unfilled", () => {
@@ -265,13 +283,13 @@ describe("doctor: the config and project file", () => {
     text = text.replace("## Tracker\n\nnone\n", "## Tracker\n\n"); // only the template's explanation left
     text = text.replace("## Merge style\n\nnone", "## Merge style\n\nTODO");
     text = text.replace("## Never run\n\nnone", "## Never run\n\nTBD, ask Sam");
-    text = text.replace("### Single-test command\n\nnone", "### Single-test command\n\n`npx vitest run <path to file>`");
-    text = text.replace("### Dev server per port\n\nnone", "### Dev server per port\n\n`npm --prefix <worktree> run dev -- -p <port>`"); // parameters are fine
+    text = text.replace("## Shared local database\n\nnone", "## Shared local database\n\n`npm --prefix <worktree> run db:migrate -- <migration name>`");
+    text = text.replace("## PR release notes must cover\n\nnone", "## PR release notes must cover\n\nmigrations in `<worktree>/db`"); // parameters are fine
     text = text.replace(/## Owner-only checks\n[\s\S]*?(?=\n## )/, "");
     fs.writeFileSync(f, text);
     const r = doctor(dir);
     only(r, { "Project file": "WARN" });
-    assert.match(r.out, /not filled in: Tracker, Merge style, Never run, Single-test command; headings missing: Owner-only checks/);
+    assert.match(r.out, /not filled in: Tracker, Shared local database, Merge style, Never run; headings missing: Owner-only checks/);
   });
 
   test("a missing project file fails", () => {
@@ -289,7 +307,116 @@ describe("doctor: the config and project file", () => {
       "Command guard script (squash)": "WARN",
       "Implementer guard script": "WARN",
       "Verify on base branch": "WARN",
+      "Verification guide on base branch": "WARN",
     });
+  });
+});
+
+describe("doctor: the verification guide", () => {
+  const guideFile = (dir, rel = "SKILL.md") => file(dir, `${GUIDE}/${rel}`);
+  test("a filled-in guide on the base branch passes, saying what it checked", () => {
+    const r = doctor(setUp());
+    only(r, {});
+    assert.match(r.out, /^PASS {2}Verification guide: every heading is filled in, the health check names what to run, and 1 feature file\(s\)$/m);
+    assert.match(r.out, /^PASS {2}Verification guide on base branch: main has \.claude\/skills\/verify-app\/, the same as this checkout$/m);
+  });
+
+  test("the template as kit-init wrote it warns, listing every heading and the missing feature files", () => {
+    const r = doctor(setUp({ guide: false }));
+    only(r, { "Verification guide": "WARN" });
+    assert.match(
+      r.out,
+      /^WARN {2}Verification guide: not filled in: Local stack start, Dev server per port, Health check, Default port and other ports, Sign-in, Test data, Where data-testids exist, Read-only DB command, Where evidence goes, Video settings, Single-test command \(JSON report\), Cleanup; features\/ has no feature files$/m,
+    );
+    assert.match(r.out, /fix: fill it in \(the \/kit-verify-guide skill writes the guide from the repo and proves it with a real run\)/);
+  });
+
+  test("the same placeholder rule as the project file: template text only, TODO, TBD or a spaced placeholder is unfilled", () => {
+    const dir = setUp({ commit: false });
+    let text = fs.readFileSync(guideFile(dir), "utf8");
+    text = text.replace("### Local stack start\n\nnone\n", "### Local stack start\n\n"); // only the template's explanation left
+    text = text.replace("### Test data\n\nnone", "### Test data\n\nTODO");
+    text = text.replace("### Video settings\n\nnone", "### Video settings\n\nTBD");
+    text = text.replace("### Sign-in\n\nnone", "### Sign-in\n\n`<the env var names>`");
+    text = text.replace("### Dev server per port\n\nnone", "### Dev server per port\n\n`npm --prefix <worktree> run dev -- --port <port>`"); // parameters are fine
+    text = text.replace(/### Read-only DB command\n[\s\S]*?(?=\n## )/, "");
+    fs.writeFileSync(guideFile(dir), text);
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /not filled in: Local stack start, Sign-in, Test data, Video settings; headings missing: Read-only DB command$/m);
+  });
+
+  test("a health check that names no command or URL warns", () => {
+    const dir = setUp({ commit: false });
+    fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace(HEALTH, "open the home page and look"));
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /the Health check section names no command \(in backticks\) or URL/);
+  });
+
+  test("a bare URL counts as naming one", () => {
+    const dir = setUp({ commit: false });
+    fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace(HEALTH, "GET http://localhost:3000/health answers ok"));
+    commitAll(dir);
+    only(doctor(dir), {});
+  });
+
+  test("a guide whose frontmatter isn't named verify-app warns: Claude Code wouldn't load it", () => {
+    const dir = setUp({ commit: false });
+    fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace("name: verify-app", "name: verify"));
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /frontmatter doesn't say name: verify-app/);
+  });
+
+  test("a feature index linking to a file that doesn't exist warns", () => {
+    const dir = setUp({ commit: false });
+    fs.appendFileSync(guideFile(dir, "features/README.md"), "- [Sign up](./sign-up.md): new accounts.\n");
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /features\/README\.md links to files that don't exist: sign-up\.md/);
+  });
+
+  test("a missing guide fails", () => {
+    const dir = setUp();
+    fs.rmSync(file(dir, GUIDE), { recursive: true });
+    const r = doctor(dir);
+    only(r, { "Verification guide": "FAIL", "Verification guide on base branch": "WARN" });
+    assert.match(r.out, /\.claude\/skills\/verify-app\/SKILL\.md is missing[\s\S]*fix: run orchestrator-kit-init, then \/kit-verify-guide/);
+  });
+
+  test("a guide not committed to the base branch fails, saying to commit it", () => {
+    const dir = setUp({ commit: false });
+    git(dir, "add", "-A", "--", ".", ":!.claude/skills");
+    git(dir, "commit", "-q", "-m", "kit setup without the guide");
+    const r = doctor(dir);
+    only(r, { "Verification guide on base branch": "FAIL" });
+    assert.match(r.out, /main doesn't have \.claude\/skills\/verify-app\/SKILL\.md/);
+    assert.match(r.out, /fix: commit \.claude\/skills\/verify-app\/ to main and push it; ticket worktrees are made from origin\/main/);
+  });
+
+  test("guide changes the base branch doesn't have yet warn, naming the files", () => {
+    const dir = setUp();
+    fs.appendFileSync(guideFile(dir), "\nA new note.\n");
+    fs.copyFileSync(guideFile(dir, "features/greeting.md"), guideFile(dir, "features/farewell.md"));
+    const r = doctor(dir);
+    only(r, { "Verification guide on base branch": "WARN" });
+    assert.match(r.out, /main has the guide, but not this checkout's changes to \.claude\/skills\/verify-app\/SKILL\.md, \.claude\/skills\/verify-app\/features\/farewell\.md/);
+  });
+
+  test("a project file that still holds the verification facts warns, saying to move them to the guide", () => {
+    const dir = setUp({ commit: false });
+    const f = file(dir, ".claude/orchestrator-kit/project.md");
+    fs.appendFileSync(f, "\n## Verification facts (moving to the verification guide)\n\n### Default port and other ports\n\n3000\n\n### Single-test command\n\n`npm test`\n");
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Project file": "WARN" });
+    assert.match(r.out, /^WARN {2}Project file: still holds verification facts, which live in the verification guide now: Default port and other ports, Single-test command$/m);
+    assert.match(r.out, /fix: move each to its heading in \.claude\/skills\/verify-app\/SKILL\.md, then delete them from the project file/);
   });
 });
 
@@ -324,7 +451,7 @@ describe("doctor: verify", () => {
 
   test("verify not committed to the base branch fails, saying to commit it", () => {
     const r = doctor(setUp({ commit: false }));
-    only(r, { "Verify on base branch": "FAIL" });
+    only(r, { "Verify on base branch": "FAIL", "Verification guide on base branch": "FAIL" });
     assert.match(r.out, /main doesn't have the "verify" script in package\.json and scripts\/verify\.mjs/);
     assert.match(r.out, /fix: commit scripts\/verify\.mjs and the package\.json change to main and push it; ticket worktrees are made from origin\/main/);
   });
