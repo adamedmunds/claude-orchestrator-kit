@@ -10,9 +10,10 @@
 // steps (production build, e2e) with `full: true`.
 //
 // The limits are generous on purpose: with parallel tickets, several worktrees
-// (up to `maxTickets` in guard-config.json) may run verify at the same time on
-// one machine, and everything gets slower. The implementer stop hook's own
-// timeout (1200s in .claude/settings.json) must stay above the fast steps' total.
+// (up to `maxTickets` in .claude/orchestrator-kit.json) may run verify at the
+// same time on one machine, and everything gets slower. The implementer stop
+// hook's own timeout (1200s in the orchestrator-kit plugin's hooks/hooks.json)
+// must stay above the fast steps' total.
 import { spawnSync } from "node:child_process";
 
 const steps = [
