@@ -325,7 +325,7 @@ describe("doctor: verify", () => {
   test("verify not committed to the base branch fails, saying to commit it", () => {
     const r = doctor(setUp({ commit: false }));
     only(r, { "Verify on base branch": "FAIL" });
-    assert.match(r.out, /main doesn't have the "verify" script in package\.json or scripts\/verify\.mjs/);
+    assert.match(r.out, /main doesn't have the "verify" script in package\.json and scripts\/verify\.mjs/);
     assert.match(r.out, /fix: commit scripts\/verify\.mjs and the package\.json change to main and push it; ticket worktrees are made from origin\/main/);
   });
 

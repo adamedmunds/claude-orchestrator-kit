@@ -314,7 +314,7 @@ function main() {
       config = loadConfig(root);
     } catch (e) {
       if (!(e instanceof ConfigError)) throw e;
-      if (force) replaceConfig = e.message;
+      if (force) replaceConfig = e.reason;
       else
         problems.push(
           `${e.message} Fix it by hand, then run this again. As a last resort, --force replaces it with the template (your file is kept as a .bak, and your settings in it are lost from the config).`,
@@ -378,7 +378,7 @@ function main() {
   // The config.
   if (replaceConfig) {
     const note = put(CONFIG_REL, configText);
-    did("replaced", CONFIG_REL, `it couldn't be used: ${replaceConfig.split(" (")[0]}${note}`);
+    did("replaced", CONFIG_REL, `it couldn't be used: ${replaceConfig}${note}`);
   } else if (fs.existsSync(abs(CONFIG_REL))) did("skipped", CONFIG_REL, "exists and works; kept");
   else {
     put(CONFIG_REL, configText);

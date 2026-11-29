@@ -403,7 +403,7 @@ else {
     }
     const FIX = `commit scripts/verify.mjs and the package.json change to ${base} and push it; ticket worktrees are made from origin/${base}, so they have no verify until then`;
     if (!ref) failed(label, `the base branch ${base} has no commits here or on origin`, FIX);
-    else if (lacking.length) failed(label, `${ref} doesn't have ${lacking.join(" or ")}, which \`${config.verifyCommand}\` needs`, FIX);
+    else if (lacking.length) failed(label, `${ref} doesn't have ${lacking.join(" and ")}, which \`${config.verifyCommand}\` needs`, FIX);
     else pass(label, `${ref} has what \`${config.verifyCommand}\` needs`);
   }
 }
