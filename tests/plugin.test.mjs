@@ -43,7 +43,10 @@ describe("manifests", () => {
     const files = ["agents", "hooks", "scripts", "templates", "bin"].flatMap((d) =>
       fs.readdirSync(path.join(plugin, d)).map((f) => path.join(plugin, d, f)),
     );
-    for (const f of files) assert.doesNotMatch(fs.readFileSync(f, "utf8"), /guard-config|npm run wt/, f);
+    // kit-init names guard-config.json only to spot the old per-repo kit.
+    for (const f of files)
+      assert.doesNotMatch(fs.readFileSync(f, "utf8"), path.basename(f) === "kit-init.mjs" ? /npm run wt/ : /guard-config|npm run wt/, f);
+    assert.match(fs.readFileSync(path.join(plugin, "scripts", "kit-init.mjs"), "utf8"), /old per-repo kit/);
   });
   // Workflow facts live in the kit's project file, read by absolute path
   // (it may be gitignored, so worktrees may not have it); CLAUDE.md is only

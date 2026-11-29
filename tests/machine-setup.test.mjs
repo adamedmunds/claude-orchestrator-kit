@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ENV_DENY_RULES, FABLE_MODEL, lineDiff } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
+import { BOM, ENV_DENY_RULES, FABLE_MODEL, lineDiff } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const script = path.join(kit, "plugins", "orchestrator-kit", "scripts", "machine-setup.mjs");
@@ -38,12 +38,71 @@ function run(dir, ...args) {
 const ok = (r) => assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
 
 describe("machine setup", () => {
-  test("the deny rules are the legacy template's .env rules, re-rooted with **/", () => {
+  test("the deny rules are the legacy template's .env rules re-rooted with **/, plus the other real ones, never .env.example", () => {
     const legacy = JSON.parse(fs.readFileSync(path.join(kit, "template", ".claude", "settings.json"), "utf8"));
-    assert.deepEqual(
-      ENV_DENY_RULES,
-      legacy.permissions.deny.filter((r) => /^Read\(\/\.env/.test(r)).map((r) => r.replace("Read(/", "Read(**/")),
-    );
+    const rerooted = legacy.permissions.deny.filter((r) => /^Read\(\/\.env/.test(r)).map((r) => r.replace("Read(/", "Read(**/"));
+    assert.deepEqual(ENV_DENY_RULES.slice(0, rerooted.length), rerooted);
+    for (const r of ["Read(**/.env.development)", "Read(**/.env.test)", "Read(**/.env.staging)", "Read(**/.env.*.local)"]) assert.ok(ENV_DENY_RULES.includes(r), r);
+    assert.ok(!ENV_DENY_RULES.some((r) => /\.env\*\)|example/.test(r)));
+  });
+
+  test("a CRLF file with a BOM and no final newline keeps all three", () => {
+    const text = `${BOM}{\r\n    "theme": "dark"\r\n}`;
+    const dir = configDir(text);
+    ok(run(dir, "--apply"));
+    const out = fs.readFileSync(settings(dir), "utf8");
+    assert.ok(out.startsWith(`${BOM}{\r\n    "theme": "dark",\r\n    "modelSettings": {\r\n`));
+    assert.doesNotMatch(out.replace(/\r\n/g, ""), /\n/);
+    assert.ok(out.endsWith("\r\n}") && !out.endsWith("\n"));
+  });
+
+  test("the old file is kept as a timestamped .bak", () => {
+    const dir = configDir('{ "theme": "dark" }');
+    const r = run(dir, "--apply");
+    ok(r);
+    const bak = fs.readdirSync(dir).find((f) => /^settings\.json\.bak-\d{8}-\d{6}$/.test(f));
+    assert.ok(bak, fs.readdirSync(dir).join(", "));
+    assert.equal(fs.readFileSync(path.join(dir, bak), "utf8"), '{ "theme": "dark" }');
+    assert.match(r.stdout, /The old file is kept as .*settings\.json\.bak-/);
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes(".tmp-")), []);
+  });
+
+  test("--expect applies only to the file the dry run showed", () => {
+    const dir = configDir('{ "theme": "dark" }');
+    const dry = run(dir);
+    const hash = /^File hash: ([0-9a-f]{16})$/m.exec(dry.stdout)?.[1];
+    assert.ok(hash, dry.stdout);
+    assert.match(dry.stdout, new RegExp(`--apply --expect ${hash}`));
+    fs.writeFileSync(settings(dir), '{ "theme": "light" }'); // changed since the dry run
+    const stale = run(dir, "--apply", "--expect", hash);
+    assert.equal(stale.status, 1);
+    assert.match(stale.stderr, /it changed since the dry run/);
+    assert.equal(fs.readFileSync(settings(dir), "utf8"), '{ "theme": "light" }');
+    const fresh = /^File hash: ([0-9a-f]{16})$/m.exec(run(dir).stdout)[1];
+    ok(run(dir, "--apply", "--expect", fresh));
+    assert.equal(json(dir).modelSettings[FABLE_MODEL].effortLevel, "high");
+  });
+
+  test("a missing file's hash is 'none', and --expect none creates it", () => {
+    const dir = configDir(null);
+    assert.match(run(dir).stdout, /^File hash: none$/m);
+    ok(run(dir, "--apply", "--expect", "none"));
+    assert.ok(fs.existsSync(settings(dir)));
+  });
+
+  test("a settings.json that's a link is refused", (t) => {
+    const dir = configDir(null);
+    const real = path.join(tmp, `real-${n++}.json`);
+    fs.writeFileSync(real, "{}");
+    try {
+      fs.symlinkSync(real, settings(dir), "file");
+    } catch {
+      return t.skip("can't make file symlinks here");
+    }
+    const r = run(dir, "--apply");
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /symlink or junction/);
+    assert.equal(fs.readFileSync(real, "utf8"), "{}");
   });
 
   test("a missing file: the dry run writes nothing, --apply creates it", () => {

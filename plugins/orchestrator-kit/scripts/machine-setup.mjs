@@ -9,45 +9,60 @@
 // It also checks that `node` on PATH is new enough for the hooks.
 //
 //   orchestrator-kit-machine-setup             show what would change (dry run)
-//   orchestrator-kit-machine-setup --apply     make the change
-//   orchestrator-kit-machine-setup --apply --force
-//                                              also replace an effortLevel you set yourself
+//   orchestrator-kit-machine-setup --apply [--expect <hash>]
+//                                              make the change; with --expect, only if
+//                                              the file is still the one the dry run showed
+//   ... --force                                also replace an effortLevel you set yourself
 //
 // Other keys are left alone, the deny list keeps its order (rules already
-// there aren't added twice), and running it again changes nothing. A missing
-// settings file is created; one that isn't valid JSON is refused, untouched.
-import fs from "node:fs";
-import path from "node:path";
+// there aren't added twice), and running it again changes nothing. The file
+// keeps its indent, line endings, BOM and final newline; the old one is kept
+// as settings.json.bak-<timestamp>. A missing settings file is created; one
+// that isn't valid JSON, or is a link, is refused, untouched.
 import {
   ENV_DENY_RULES,
   FABLE_EFFORT,
   FABLE_MODEL,
+  fileHash,
+  formatJson,
   isObject,
   lineDiff,
+  LinkError,
   MIN_NODE_TEXT,
   nodeOnPath,
   readJsonFile,
-  toJson,
+  safeWrite,
   userSettingsFile,
 } from "./kit-lib.mjs";
 
-const USAGE = "Usage: orchestrator-kit-machine-setup [--dry-run | --apply] [--force]";
-const args = process.argv.slice(2);
-if (args.includes("--help") || args.includes("-h")) {
-  console.log(USAGE);
-  process.exit(0);
-}
-for (const a of args)
-  if (!["--dry-run", "--apply", "--force"].includes(a)) {
+const USAGE = "Usage: orchestrator-kit-machine-setup [--dry-run | --apply [--expect <hash>]] [--force]";
+const argv = process.argv.slice(2);
+let apply = false;
+let dryRun = false;
+let force = false;
+let expect = null;
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === "--help" || a === "-h") {
+    console.log(USAGE);
+    process.exit(0);
+  } else if (a === "--apply") apply = true;
+  else if (a === "--dry-run") dryRun = true;
+  else if (a === "--force") force = true;
+  else if (a === "--expect" && argv[i + 1]) expect = argv[++i];
+  else {
     console.error(`Unknown option: ${a}\n${USAGE}`);
     process.exit(1);
   }
-if (args.includes("--dry-run") && args.includes("--apply")) {
+}
+if (dryRun && apply) {
   console.error(`Pick one of --dry-run and --apply.\n${USAGE}`);
   process.exit(1);
 }
-const apply = args.includes("--apply");
-const force = args.includes("--force");
+if (expect && !apply) {
+  console.error(`--expect goes with --apply.\n${USAGE}`);
+  process.exit(1);
+}
 
 let failed = false;
 
@@ -65,7 +80,14 @@ else {
 
 // --- settings ----------------------------------------------------------------
 const file = userSettingsFile();
-console.log(`\nSettings file: ${file}`);
+const hash = fileHash(file);
+console.log(`\nSettings file: ${file}\nFile hash: ${hash}`);
+if (expect && expect !== hash) {
+  console.error(
+    `Refusing to change ${file}: it changed since the dry run (hash ${hash}, expected ${expect}). Run the dry run again and check the new diff; nothing was written.`,
+  );
+  process.exit(1);
+}
 const read = readJsonFile(file);
 if (read.error) {
   console.error(
@@ -117,21 +139,28 @@ if (!changes.length) {
   console.log("\nNothing to change.");
   process.exit(failed ? 1 : 0);
 }
-const indent = read.exists ? read.indent : 2;
-const afterText = toJson(next, indent);
-// The file as it is now, so the diff shows exactly what writing changes
-// (including any reformatting: the file is written back as plain JSON).
-const beforeText = read.exists && !read.empty ? read.text.replace(/^﻿/, "") : "";
+const afterText = formatJson(next, read);
+// The file as it is now, so the diff shows exactly what writing changes.
+const beforeText = read.exists && !read.empty ? read.body : "";
 console.log(read.exists ? "\nChanges:" : "\nChanges (the file doesn't exist yet; it will be created):");
 for (const c of changes) console.log(`  - ${c}`);
-console.log(`\n${lineDiff(beforeText, afterText)}`);
+// (formatJson keeps a BOM, which isn't a line change.)
+console.log(`\n${lineDiff(beforeText, read.bom ? afterText.slice(1) : afterText)}`);
 if (!apply) {
-  console.log("\nDry run: nothing was written. Run with --apply to make these changes.");
+  console.log(
+    `\nDry run: nothing was written. To make exactly these changes: orchestrator-kit-machine-setup --apply --expect ${hash}${force ? " --force" : ""}`,
+  );
   process.exit(failed ? 1 : 0);
 }
-fs.mkdirSync(path.dirname(file), { recursive: true });
-fs.writeFileSync(file, afterText);
-console.log(`\nWrote ${file}.`);
+let saved;
+try {
+  saved = safeWrite(file, afterText, { backup: true });
+} catch (e) {
+  if (!(e instanceof LinkError)) throw e;
+  console.error(`${e.message} Edit the file it points to by hand; nothing was written.`);
+  process.exit(1);
+}
+console.log(`\nWrote ${file}.${saved ? ` The old file is kept as ${saved}.` : ""}`);
 process.exit(failed ? 1 : 0);
 
 function refuse(why) {

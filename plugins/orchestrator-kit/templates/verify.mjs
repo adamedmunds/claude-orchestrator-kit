@@ -26,6 +26,11 @@ const steps = [
 const full = process.argv.includes("--full");
 const TAIL_LINES = 60;
 const run = steps.filter((s) => full || !s.full);
+// A gate that checks nothing must not pass.
+if (!steps.some((s) => !s.full)) {
+  console.log("verify: no fast steps configured; edit scripts/verify.mjs");
+  process.exit(1);
+}
 let failed = 0;
 
 for (const step of run) {

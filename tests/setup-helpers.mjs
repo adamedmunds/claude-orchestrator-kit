@@ -17,12 +17,29 @@ export function tempDir(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-// A copy of the fixture at `dir`, in a new git repo on main (no commits:
-// none of the scripts need one).
-export function fixtureRepo(dir) {
+// git in a test repo, with no hooks, signing or line-ending conversion from
+// this machine's git config.
+export function git(dir, ...args) {
+  const r = spawnSync(
+    "git",
+    ["-c", "core.hooksPath=", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "user.name=test", "-c", "user.email=test@localhost", ...args],
+    { cwd: dir, encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+export const commitAll = (dir, message = "commit") => {
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "--allow-empty", "-m", message);
+};
+
+// A copy of the fixture at `dir`, in a new git repo on `branch` with the
+// fixture committed (commit: false leaves it uncommitted, with no commits).
+export function fixtureRepo(dir, { branch = "main", commit = true } = {}) {
   fs.cpSync(fixture, dir, { recursive: true });
-  const r = spawnSync("git", ["init", "-q", "-b", "main"], { cwd: dir, encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
+  git(dir, "init", "-q", "-b", branch);
+  git(dir, "config", "core.autocrlf", "false");
+  if (commit) commitAll(dir, "sample app");
   return dir;
 }
 
