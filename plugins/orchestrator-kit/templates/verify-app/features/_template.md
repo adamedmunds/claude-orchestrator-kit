@@ -14,8 +14,7 @@ One paragraph: what the feature lets a user do, in the words the app uses on scr
 
 Preconditions:
 
-- The app is healthy on its port (the guide's health check passed).
-- The data this needs, and how it got there.
+- What must be true before the first step: the app healthy on its port, the data this needs and how it got there.
 
 - **Step name.** What the user does. The locator or request (`getByRole("button", { name: "Save" })`, `POST /api/items`). What to check afterwards, on screen and where it was stored.
 - **Proof.** What to capture, and where (the guide's evidence folder).

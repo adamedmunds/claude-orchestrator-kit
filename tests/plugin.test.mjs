@@ -147,6 +147,18 @@ describe("templates/verify-app (the verification guide)", () => {
     for (const [h, body] of Object.entries(sectionsOf(guideText)))
       for (const line of body.split("\n").filter((l) => l.trim() !== "<fill in>")) assert.doesNotMatch(line, PLACEHOLDER, `${h}: ${line}`);
   });
+  test("Cleanup closes the browser for every run, which the verifier inherits; screenshots go to the evidence folder", () => {
+    const cleanup = sectionsOf(guideText).Cleanup;
+    assert.match(cleanup.split("<fill in>")[0], /Every run ends with these, whatever happened: close the browser \(the Playwright browser tools' `browser_close`\), and check no browser this run opened is left/);
+    assert.match(guideText, /give the Playwright browser tools' screenshot the full path as its filename, not their default `\.playwright-mcp\/` folder/);
+  });
+  test("Launch guards the shared database and points at the project file for migrations", () => {
+    const launch = sectionsOf(guideText).Launch;
+    assert.match(launch, /never-run list/);
+    assert.match(launch, /"Shared local database" section, which says how migrations are applied and holds the migration-slot rule \(that is their one home/);
+    assert.match(launch, /Never reset, drop or re-seed the shared local database\. Never apply migrations unless this guide says it is safe and no ticket holds the migration slot\. If launching would need any of that, stop and say why/);
+    assert.doesNotMatch(launch, /migrations applied/);
+  });
   test("features/: an index, and a feature template with the four headings", () => {
     assert.deepEqual(fs.readdirSync(path.join(dir, "features")).sort(), ["README.md", "_template.md"]);
     const feature = fs.readFileSync(path.join(dir, "features", "_template.md"), "utf8");
@@ -193,7 +205,7 @@ describe("skills", () => {
     const create = read("kit-verify-guide");
     assert.match(create, /Interview the repo, not the user/);
     assert.match(create, /Prove it with a real run/);
-    assert.match(create, /Confirm the evidence survived cleanup/);
+    assert.match(create, /Confirm cleanup, and that the evidence survived it/);
     assert.match(create, /stand-in did that the real target won't/);
     assert.match(create, /A guide that was never run is a draft, not a deliverable\./);
     const maintain = read("kit-maintain-guide");
@@ -205,6 +217,36 @@ describe("skills", () => {
     assert.match(maintain, /Nothing a drive started outlives it/);
     assert.match(maintain, /\*\*Report it; don't change the guide to route around it\.\*\*/);
     assert.match(read("kit-init"), /kit-verify-guide/);
+  });
+  test("both guide skills close the browser, guard the shared database, and retry a failed fix only once", () => {
+    const read = (s) => fs.readFileSync(path.join(plugin, "skills", s, "SKILL.md"), "utf8");
+    for (const s of ["kit-verify-guide", "kit-maintain-guide"]) {
+      const text = read(s);
+      assert.match(text, /close the browser \(the Playwright browser tools' `browser_close`\)/i, s);
+      assert.match(text, /no browser this run opened is left/, s);
+      assert.match(text, /never-run list/, s);
+      assert.match(text, /migration-slot rule/, s);
+      assert.match(text, /Never reset, drop or re-seed the shared local database\. Never apply migrations unless the guide says it is safe and no ticket holds the migration slot/, s);
+      assert.match(text, /\*\*once( more)?\*\*/, s);
+      assert.match(text, /full path/, s);
+    }
+  });
+  test("kit-verify-guide ends every path with one PROOF RUN line, and never runs the full init", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-verify-guide", "SKILL.md"), "utf8");
+    assert.match(text, /^ {2}- `PROOF RUN: PASSED`: every proof step in step 4 ran and passed, the browser drive included/m);
+    assert.match(text, /^ {2}- `PROOF RUN: FAILED \(<step>: <reason>\)`: .*couldn't be proven/m);
+    assert.match(text, /^ {2}- `PROOF RUN: NOT RUN \(<reason>\)`: the proof run never started/m);
+    assert.match(text, /on every path, including when you stop early/);
+    for (const path_ of ["already filled in", "the app doesn't start", "write was refused", "touch the shared database"]) assert.match(text, new RegExp(`NOT RUN[^\\n]*${path_}|${path_}[^\\n]*NOT RUN`), path_);
+    assert.match(text, /`orchestrator-kit-init --guide-only`/);
+    assert.match(text, /Never run the full `orchestrator-kit-init` from this skill/);
+    assert.doesNotMatch(text.replace(/`orchestrator-kit-init --guide-only`|full `orchestrator-kit-init`/g, ""), /orchestrator-kit-init/);
+  });
+  test("kit-maintain-guide: one OUTCOME line, and unreachable features are listed, never a failure", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-maintain-guide", "SKILL.md"), "utf8");
+    assert.match(text, /first line exactly `OUTCOME: clean`, `OUTCOME: changed` or `OUTCOME: blocked` \(nothing else on that line\)/);
+    assert.match(text, /\*\*Unreachable features:\*\*.*never a failure and never a reason for `blocked`, and it is never silently dropped: the outcome is still `clean` or `changed`, and the report lists it under \*\*Unreachable:\*\*/);
+    assert.match(text, /^ {3}- \*\*Unreachable:\*\* each unreachable feature with the missing prerequisite and what you tried, or "none"\.$/m);
   });
   for (const d of dirs)
     test(`${d.name}/SKILL.md has name and description frontmatter, named after its folder`, () => {

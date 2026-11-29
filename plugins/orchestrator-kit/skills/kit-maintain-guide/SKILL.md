@@ -5,17 +5,21 @@ description: Re-checks the repo's verification guide, .claude/skills/verify-app/
 
 # Orchestrator kit: maintain the verification guide
 
-A verification guide goes stale the moment the app changes. This pass checks every part of `.claude/skills/verify-app/` (in the main checkout) against the source and then against the running app, fixes what has drifted, and proves every fix live. The unit of rigor is the feature: every feature file gets a source check and a live drive.
+A verification guide goes stale the moment the app changes. This pass checks every part of `.claude/skills/verify-app/` (in the main checkout) against the source and then against the running app, fixes what has drifted, and proves every fix live. The unit of rigor is the feature: every feature file gets a source check and a live drive, unless it can't be reached from here.
 
 ## Outcome: exactly one of
 
-- **clean**: every feature got a source check and a live drive, and nothing in the guide needed changing.
+- **clean**: every feature got a source check, and every reachable one a live drive, and nothing in the guide needed changing.
 - **changed**: the guide had drifted; the only edits are inside `.claude/skills/verify-app/`, and each was proven live after it was made.
 - **blocked**: the pass couldn't finish, or a fix couldn't be proven. Say exactly what blocked it: the step, the command, what it printed.
 
+**Unreachable features:** a feature this machine can't drive at all (a phone app, hardware, a third-party UI, an account this run doesn't have) is unreachable. That is never a failure and never a reason for `blocked`, and it is never silently dropped: the outcome is still `clean` or `changed`, and the report lists it under **Unreachable:** with the exact prerequisite that's missing and what you tried. If the guide doesn't mention that prerequisite, that's drift: add it.
+
 ## Edit scope
 
-Edit only `.claude/skills/verify-app/`: its `SKILL.md`, `features/` and any helper scripts it owns. **Never edit product code**, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`, the kit's project file or config, or `acceptance/`. Evidence goes in the guide's evidence folder (gitignored), nowhere else. Claude Code asks the user before any write under `.claude/`; if a guide edit is refused, the outcome is `blocked`, and the edit is never made another way, such as through Bash.
+Edit only `.claude/skills/verify-app/`: its `SKILL.md`, `features/` and any helper scripts it owns. **Never edit product code**, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`, the kit's project file or config, or `acceptance/`. Evidence goes in the guide's evidence folder (gitignored), nowhere else; screenshots are saved there by full path, not in the browser tools' default `.playwright-mcp/`. Claude Code asks the user before any write under `.claude/`; if a guide edit is refused, the outcome is `blocked`, and the edit is never made another way, such as through Bash.
+
+**The shared local database:** read and obey the project file's never-run list and its "Shared local database" section (the migration-slot rule). Never reset, drop or re-seed the shared local database. Never apply migrations unless the guide says it is safe and no ticket holds the migration slot (the board, `<notesDir>/runs/board.md`, says who holds it). If launching would need any of that, don't launch: the outcome is `blocked`, and say why.
 
 When the guide and the app disagree, decide which is wrong:
 - **Guide drift:** the app changed on purpose and the guide didn't follow. The source shows the new way (a renamed route, a new port, a changed label, a new start script). Fix the guide.
@@ -33,22 +37,23 @@ When the guide and the app disagree, decide which is wrong:
 3. **Live pass, required even when the source looks clean.** You do all the driving, one instance, in the guide's order. Hold these three rules the whole way, whatever fails:
    1. **Health check before the first drive**, and again after any failed drive. Never drive an instance you didn't start or health-check since it last did something surprising.
    2. **Evidence survives cleanup.** After every cleanup, list the evidence folder and confirm what you captured is still there. Don't assume it.
-   3. **Nothing a drive started outlives it.** After each failed attempt and at the end, stop what you started (by process id or the port you own, never by process name) and check the port is free.
+   3. **Nothing a drive started outlives it.** After each failed attempt and at the end: close the browser (the Playwright browser tools' `browser_close`) and check no browser this run opened is left, stop what you started (by process id or the port you own, never by process name), and check the port is free.
 
-   Launch as the guide says; health check; drive every feature in the map at least once, capturing evidence in a new dated folder in the guide's evidence location. A feature that can't be reached counts as unreachable only with the exact prerequisite that's missing (sign-in, data, a device) and what you tried; if the guide doesn't mention that prerequisite, that's drift.
+   Launch as the guide says; health check; drive every feature in the map at least once, capturing evidence in a new dated folder in the guide's evidence location. A feature that can't be reached goes on the Unreachable list (above), with the exact prerequisite.
 
-   When something fails: if it's guide drift or a harness gap (step 4), fix the guide, then stop what the fix invalidated and retry once from the health check. If it fails again, or it's a product regression, the outcome is `blocked`.
+   When something fails: if it's guide drift or a harness gap (step 4), fix the guide, then stop what the fix invalidated and retry **once** from the health check. If it fails again, or it's a product regression, the outcome is `blocked`.
 
 4. **Sort what you found** into guide drift, harness gap (both fixed in the guide) and product regression (reported only), as in Edit scope.
 
-5. **Prove every edit live.** Each change to the guide is driven again, after it was made, before it counts. Unproven edits don't ship: undo them (by hand, keeping anything that was already uncommitted before you started) and list them in the report as suggested fixes. Final cleanup comes after the last drive, then the evidence check once more.
+5. **Prove every edit live.** Each change to the guide is driven again, after it was made, before it counts. Unproven edits don't ship: undo them (by hand, keeping anything that was already uncommitted before you started) and list them in the report as suggested fixes. Final cleanup (browser closed, processes stopped, ports free) comes after the last drive, then the evidence check once more.
 
-6. **Report**, first line exactly `OUTCOME: clean`, `OUTCOME: changed` or `OUTCOME: blocked`, then:
+6. **Report**, first line exactly `OUTCOME: clean`, `OUTCOME: changed` or `OUTCOME: blocked` (nothing else on that line), then:
    - **Blocked by** (blocked only): the step, the command and what it printed, and what would unblock it.
-   - **Coverage:** each feature with its source check (agrees / drift found) and its live result (PASS / FAIL / unreachable, with the prerequisite).
+   - **Coverage:** each feature with its source check (agrees / drift found) and its live result (PASS / FAIL / unreachable).
+   - **Unreachable:** each unreachable feature with the missing prerequisite and what you tried, or "none".
    - **Guide changes:** each edit and why, and `git status --porcelain` and `git diff --stat` showing only `.claude/skills/verify-app/` changed by this pass (anything else listed was already there before it started).
    - **Product regressions:** what is broken in the app, with the evidence. These are for the owner; nothing in the guide hides them.
-   - **Evidence:** the folder, with its files listed after the final cleanup.
+   - **Evidence:** the folder, with its files listed after the final cleanup, and that the browser is closed and no process or port is left.
 
    Don't commit unless the user asks. A changed guide must be committed to the base branch and pushed for ticket worktrees to get it (the doctor's "Verification guide on base branch" check warns until then).
 

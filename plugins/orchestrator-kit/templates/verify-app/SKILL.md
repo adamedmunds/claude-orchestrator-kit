@@ -11,7 +11,9 @@ How to prove a change works by using the real app. It is written for an agent re
 
 ## Launch
 
-From nothing running to a usable app: shared services first, then one dev server. Usable means a person could use it, not only that a process answers: migrations applied, seed data in, sign-in working.
+From nothing running to a usable app: shared services first, then one dev server. Usable means a person could use it, not only that a process answers: sign-in working, the data a drive needs there.
+
+**The local database is shared by every ticket in flight.** Read and obey the kit's project file (`.claude/orchestrator-kit/project.md` in the main checkout): its never-run list, and its "Shared local database" section, which says how migrations are applied and holds the migration-slot rule (that is their one home; this guide doesn't restate them). Never reset, drop or re-seed the shared local database. Never apply migrations unless this guide says it is safe and no ticket holds the migration slot. If launching would need any of that, stop and say why instead of launching.
 
 ### Local stack start
 
@@ -67,7 +69,7 @@ How to run a read-only query against the local database. Example: `docker exec m
 
 ## Evidence
 
-Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it.
+Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it. Save screenshots straight into the evidence folder: give the Playwright browser tools' screenshot the full path as its filename, not their default `.playwright-mcp/` folder.
 
 ### Where evidence goes
 
@@ -88,6 +90,8 @@ How recordings are made. Example: Playwright `video: "on"` at 1280x720 (webm) in
 How to run one test file, plain and with a JSON report (the kit's tests-fail-before check reads the report). Example: `npx vitest run <file>`; with a report: `npx vitest run <file> --reporter=json --outputFile=<report.json>`.
 
 ## Cleanup
+
+Every run ends with these, whatever happened: close the browser (the Playwright browser tools' `browser_close`), and check no browser this run opened is left; stop each process this run started; check its port is free; then list the evidence folder to confirm the evidence is still there.
 
 <fill in>
 
