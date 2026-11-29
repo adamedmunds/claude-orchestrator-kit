@@ -111,6 +111,10 @@ export const DEFAULTS = {
   worktreeSetup: ["npm ci"], // run in a new worktree; an entry may be { dir, command }
   ticketPattern: "^[a-z][a-z0-9]*-\\d+$", // ticket keys, matched lowercased (e.g. abc-123)
   branchPrefix: "feat/", // ticket branches are <branchPrefix><ticket>-<slug>
+  // Plugins with their own workflow (plans, worktrees, implementer agents,
+  // review loops) that pull the orchestrator off the kit's flow; repo setup
+  // switches them off for the repo (enabledPlugins: false).
+  conflictingPlugins: ["superpowers@claude-plugins-official"],
 };
 
 export function projectRoot(input) {
@@ -176,6 +180,7 @@ const TYPES = {
   ],
   ticketPattern: [isText, "a non-empty string (a regular expression)"],
   branchPrefix: [(v) => typeof v === "string", "a string"],
+  conflictingPlugins: [listOf(isText), "a list of plugin names (non-empty strings, like \"name@marketplace\")"],
 };
 
 // A short spelling of a bad value for the error message.

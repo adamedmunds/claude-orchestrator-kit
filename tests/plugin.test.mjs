@@ -43,8 +43,114 @@ describe("manifests", () => {
     const files = ["agents", "hooks", "scripts", "templates", "bin"].flatMap((d) =>
       fs.readdirSync(path.join(plugin, d)).map((f) => path.join(plugin, d, f)),
     );
-    for (const f of files) assert.doesNotMatch(fs.readFileSync(f, "utf8"), /guard-config|npm run wt/, f);
+    // kit-init names guard-config.json only to spot the old per-repo kit.
+    for (const f of files)
+      assert.doesNotMatch(fs.readFileSync(f, "utf8"), path.basename(f) === "kit-init.mjs" ? /npm run wt/ : /guard-config|npm run wt/, f);
+    assert.match(fs.readFileSync(path.join(plugin, "scripts", "kit-init.mjs"), "utf8"), /old per-repo kit/);
   });
+  // Workflow facts live in the kit's project file, read by absolute path
+  // (it may be gitignored, so worktrees may not have it); CLAUDE.md is only
+  // for architecture and conventions.
+  test("every agent reads the kit's project file, not CLAUDE.md's workflow facts", () => {
+    for (const f of fs.readdirSync(path.join(plugin, "agents"))) {
+      const text = fs.readFileSync(path.join(plugin, "agents", f), "utf8");
+      assert.match(text, /`\.claude\/orchestrator-kit\/project\.md`/, f);
+      assert.match(text, /absolute path/, f);
+      assert.doesNotMatch(text, /Agent workflow facts|CLAUDE\.md (marks|asks|describes|lists)|(named|in) CLAUDE\.md\)?[.,;]/, f);
+    }
+  });
+});
+
+describe("templates/project.md", () => {
+  const text = fs.readFileSync(path.join(plugin, "templates", "project.md"), "utf8");
+  const headings = [...text.matchAll(/^#{2,3} (.+)$/gm)].map((m) => m[1]);
+  test("has a heading, a placeholder and an example for each fact, each fact once", () => {
+    const facts = [
+      "Tracker",
+      "Notes folder",
+      "Shared local database",
+      "Owner-only checks",
+      "PR release notes must cover",
+      "Merge style",
+      "Never run",
+      "Local stack start",
+      "Dev server per port",
+      "Default port and other ports",
+      "Test account env var names",
+      "Read-only DB command",
+      "Single-test command",
+    ];
+    assert.deepEqual(headings.filter((h) => !h.startsWith("Verification facts")), facts);
+    assert.equal(new Set(headings).size, headings.length);
+    const sections = text.split(/^#{2,3} .+$/m).slice(1);
+    const factSections = sections.filter((s) => s.trim()).filter((s) => !/^\s*These move/.test(s));
+    assert.equal(factSections.length, facts.length);
+    for (const s of factSections) {
+      assert.equal(s.split("<fill in>").length - 1, 1, s);
+      assert.match(s, /Example: |Or: none/, s);
+    }
+  });
+  test("the verification facts sit under their own heading, last", () =>
+    assert.match(text, /^## Verification facts \(moving to the verification guide\)$[\s\S]*^### Local stack start$/m));
+  test("only the placeholders say <fill in> (the doctor counts them)", () =>
+    assert.equal(text.split("<fill in>").length - 1, 13));
+});
+
+describe("skills", () => {
+  const dirs = fs.readdirSync(path.join(plugin, "skills"), { withFileTypes: true }).filter((d) => d.isDirectory());
+  test("there are skills", () => assert.ok(dirs.length >= 2));
+  for (const d of dirs)
+    test(`${d.name}/SKILL.md has name and description frontmatter, named after its folder`, () => {
+      const file = path.join(plugin, "skills", d.name, "SKILL.md");
+      assert.ok(fs.existsSync(file), `missing ${file}`);
+      const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(fs.readFileSync(file, "utf8"));
+      assert.ok(m, "no frontmatter");
+      assert.equal(/^name:\s*(.+)$/m.exec(m[1])?.[1].trim(), d.name);
+      assert.ok(/^description:\s*\S.{20,}$/m.test(m[1]), "description missing or too short");
+    });
+});
+
+// Claude Code puts the plugin's bin/ on the Bash and PowerShell tools' PATH:
+// the sh form for Bash (and macOS/Linux), the .cmd form for Windows.
+describe("bin/", () => {
+  const bin = path.join(plugin, "bin");
+  const files = fs.readdirSync(bin);
+  const commands = files.filter((f) => !f.endsWith(".cmd"));
+  const tracked = spawnSync("git", ["ls-files", "-s", "plugins/orchestrator-kit/bin"], { cwd: kit, encoding: "utf8" }).stdout;
+  test("every command has both an sh and a .cmd form", () => {
+    assert.ok(commands.length >= 4);
+    assert.deepEqual(files.filter((f) => f.endsWith(".cmd")).sort(), commands.map((c) => `${c}.cmd`).sort());
+  });
+  for (const c of commands) {
+    test(`${c}: the sh form is mode 100755 in git, LF, and runs a script that exists`, () => {
+      assert.match(tracked, new RegExp(`^100755 \\S+ 0\\tplugins/orchestrator-kit/bin/${c}$`, "m"));
+      const text = fs.readFileSync(path.join(bin, c), "utf8");
+      assert.ok(text.startsWith("#!/bin/sh\n"));
+      assert.doesNotMatch(text, /\r/);
+      const m = /^exec node "\$\(dirname "\$0"\)\/\.\.\/(scripts\/[\w-]+\.mjs)" "\$@"$/m.exec(text);
+      assert.ok(m, "no exec node line");
+      assert.ok(fs.existsSync(path.join(plugin, m[1])), m[1]);
+    });
+    test(`${c}.cmd: CRLF, and runs the same script`, () => {
+      const text = fs.readFileSync(path.join(bin, `${c}.cmd`), "utf8");
+      assert.ok(text.endsWith("\r\n"));
+      assert.doesNotMatch(text.replaceAll("\r\n", ""), /[\r\n]/, "a line without CRLF");
+      const sh = /\.\.\/scripts\/([\w-]+\.mjs)/.exec(fs.readFileSync(path.join(bin, c), "utf8"))[1];
+      assert.match(text, new RegExp(`^node "%~dp0\\.\\.\\\\scripts\\\\${sh.replace(".", "\\.")}" %\\*\\r$`, "m"));
+    });
+  }
+  const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  const sh = spawnSync("sh", ["-c", "exit 0"]).status === 0;
+  for (const c of commands.filter((x) => x !== "orchestrator-kit-wt"))
+    test(`${c} --help runs from PATH`, { skip: process.platform !== "win32" && !sh && "no shell" }, () => {
+      const forms = [];
+      if (sh) forms.push(spawnSync("sh", ["-c", `${c} --help`], { cwd: tmp, encoding: "utf8", env }));
+      if (process.platform === "win32") forms.push(spawnSync(`${c} --help`, { cwd: tmp, encoding: "utf8", env, shell: true }));
+      for (const r of forms) {
+        assert.equal(r.status, 0, r.stderr);
+        assert.match(r.stdout, new RegExp(`^Usage: ${c}`));
+      }
+    });
 });
 
 describe("hooks/hooks.json", () => {

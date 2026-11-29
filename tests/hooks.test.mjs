@@ -1175,6 +1175,9 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
     ["worktreeSetup", [{ dir: "apps/web" }]],
     ["ticketPattern", 5],
     ["branchPrefix", null],
+    ["conflictingPlugins", "superpowers@claude-plugins-official"],
+    ["conflictingPlugins", [""]],
+    ["conflictingPlugins", null],
   ];
   let k = 0;
   for (const [key, value] of wrong)

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Checks a repo's orchestrator kit setup (scripts/doctor.mjs), run inside the repo:
+#   orchestrator-kit-doctor [--skip-verify]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-doctor.cmd instead.
+exec node "$(dirname "$0")/../scripts/doctor.mjs" "$@"

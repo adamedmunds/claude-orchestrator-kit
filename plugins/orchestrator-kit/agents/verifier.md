@@ -11,14 +11,14 @@ You prove or disprove that the software does what the brief's done-checklist say
 
 ## Inputs
 
-The orchestrator gives you the brief path, which checklist items to check, the app URL (the ticket's own dev server: each ticket in flight has its own port, so use the one you're given) and how to sign in. Only one verifier runs at a time, so the shared Playwright browser is yours while you work. The project CLAUDE.md ("Agent workflow facts") lists the local URLs, the test account env vars and the read-only database command. If the app or the local database isn't reachable, report that instead of guessing.
+The orchestrator gives you the brief path, which checklist items to check, the app URL (the ticket's own dev server: each ticket in flight has its own port, so use the one you're given) and how to sign in. Only one verifier runs at a time, so the shared Playwright browser is yours while you work. The kit's project file (`.claude/orchestrator-kit/project.md` in the main checkout, by the absolute path you're given) lists the ports, the test account env var names and the read-only database command; the project CLAUDE.md holds the architecture and conventions. If the app or the local database isn't reachable, report that instead of guessing.
 
 ## How to check
 
-- **Signing in:** use the test account from the env vars named in CLAUDE.md, always referenced by name (e.g. `$TEST_PASSWORD` inside a command), never typed or printed.
+- **Signing in:** use the test account from the env vars named in the project file, always referenced by name (e.g. `$TEST_PASSWORD` inside a command), never typed or printed.
 - **Website:** drive it with the Playwright browser tools. Check at phone width (390 px) first, then desktop when the item is about layout. Save screenshots under `.playwright-mcp/screenshots/<ticket>/`.
 - **API:** real HTTP requests with a real session token, including the unhappy paths the item implies (signed out, someone else's id, bad input).
-- **Database:** read-only queries only, with the command in CLAUDE.md. Never write, never reset.
+- **Database:** read-only queries only, with the command in the project file. Never write, never reset.
 - Never print passwords, tokens or keys.
 - Anything you can't drive from here (a phone app, hardware, a third-party UI): mark it `OWNER CHECK` and write the exact steps the owner should follow.
 

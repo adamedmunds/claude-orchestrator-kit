@@ -3,6 +3,8 @@
 A drop-in workflow for Claude Code: one **orchestrator** session (Fable) takes tickets, makes the decisions and delegates all the code to **Opus** agents, with automatic checks between every step. It can run several tickets at once, each in its own git worktree. You only come in for product calls, the checks only you can do, and merging.
 
 > **In progress: the kit as a Claude Code plugin.** This repo is becoming a plugin marketplace, with the plugin in [`plugins/orchestrator-kit/`](plugins/orchestrator-kit/) (config in `.claude/orchestrator-kit.json`; its hooks do nothing in a repo without that file). **The plugin requires Node on PATH** (the hooks need Node 16.9 or later; `npm test` needs Node 21 or later): its guards fail closed, so without Node every Bash, PowerShell, Edit and Write call is blocked in every repo while the plugin is enabled, not only in kit repos. It isn't ready for use yet. Until it is, `template/` and `install.mjs`, described below, are the stable install.
+>
+> Setting up with the plugin: `/kit-machine-setup` once per device (the Fable effort level and `.env` deny rules in `~/.claude/settings.json`, shown before it writes), then `/kit-init` in each repo (just for you, the default, or the whole repo; it never edits CLAUDE.md, and puts the agents' workflow facts in `.claude/orchestrator-kit/project.md`). `orchestrator-kit-doctor` checks a repo's setup. The skills also answer to `/orchestrator-kit:kit-init` and `/orchestrator-kit:kit-machine-setup`.
 
 ```
 you ──tickets──▶ orchestrator (Fable, never writes code; main checkout, stays on main)
@@ -83,7 +85,8 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
   "worktreeCopy": [".env", ".env.local"],
   "worktreeSetup": ["npm ci"],
   "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
-  "branchPrefix": "feat/"
+  "branchPrefix": "feat/",
+  "conflictingPlugins": ["superpowers@claude-plugins-official"]
 }
 ```
 
@@ -101,6 +104,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 | `worktreeSetup` | list of strings or `{ "dir": string, "command": string }` | Run in a new worktree, e.g. `{ "dir": "apps/web", "command": "npm ci" }`. |
 | `ticketPattern` | non-empty string (a regular expression) | Ticket keys, matched lowercased; also the worktree folder name. |
 | `branchPrefix` | string | Ticket branches are `<branchPrefix><ticket>-<slug>`. |
+| `conflictingPlugins` | list of non-empty strings | Plugins with their own workflow that repo setup (the plugin's `/kit-init`) switches off for the repo. Default: `["superpowers@claude-plugins-official"]`. The legacy install ignores it. |
 
 ## Parallel tickets
 
