@@ -20,7 +20,7 @@ The script merges: other keys stay as they are, deny rules already there aren't 
    - If it says "Nothing to change", say so and go to step 4.
    - If the Node check failed, say so plainly: the kit's hooks block every tool call without a new enough Node on PATH.
    - If the user already set a different Fable `effortLevel`, the script keeps it; mention that `--force` would set it to `high`.
-3. **Ask once:** "Apply these changes to <settings file>?" Apply only on a clear yes: run the command the dry run printed, `orchestrator-kit-machine-setup --apply --expect <hash>` (add `--force` only if the user asked to replace their own effort level, and then run the dry run with `--force` first so they see that change). If it refuses because the file changed since the dry run, show the new dry run and ask again. On anything but a yes, stop without writing.
+3. **Ask once:** "Apply these changes to <settings file>?" Apply only on a clear yes: run the command the dry run printed, `orchestrator-kit-machine-setup --apply --expect <hash>` (add `--force` only if the user asked to replace their own effort level, and then run the dry run with `--force` first so they see that change). If it refuses because the file changed since the dry run, or the options differ from the dry run's, show a new dry run with the same options and ask again. On anything but a yes, stop without writing.
 4. **Report** in a few lines: what was written (or that nothing needed writing), the Node result, and that a new Claude Code session picks up the settings.
 
 Never edit the settings file by hand or with other tools, and never run `--apply` without the user's yes.

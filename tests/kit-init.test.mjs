@@ -9,13 +9,14 @@ import { after, describe, test } from "node:test";
 import { DEFAULTS, loadConfig } from "../plugins/orchestrator-kit/hooks/config.mjs";
 import {
   addScripts,
+  skipReason,
   ForbiddenWrite,
   renderVerify,
   verifySteps,
   watchMode,
   writeFile,
 } from "../plugins/orchestrator-kit/scripts/kit-init.mjs";
-import { BOM, LinkError, readJsonFile } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
+import { BOM, io, LinkError, readJsonFile, WriteError } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
 import { changes, commitAll, fixtureRepo, git, plugin, runScript, snapshot, tempDir } from "./setup-helpers.mjs";
 
 const tmp = tempDir("orch-kit-init-");
@@ -171,18 +172,29 @@ describe("kit-init: whole-repo", () => {
 });
 
 describe("kit-init: protectedBranches from the default branch", () => {
-  test("the main checkout's branch, when there's no origin/HEAD", () => {
-    const dir = repo({ branch: "develop" });
-    ok(init(dir));
-    assert.deepEqual(loadConfig(dir).protectedBranches, ["develop"]);
-  });
-  test("main is kept too when it exists", () => {
+  test("on a feature branch with main there, main is the default, not the branch you're on", () => {
     const dir = repo();
-    git(dir, "checkout", "-q", "-b", "develop");
-    ok(init(dir));
-    assert.deepEqual(loadConfig(dir).protectedBranches, ["develop", "main"]);
+    git(dir, "checkout", "-q", "-b", "feat/abc-1");
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /protectedBranches: main \(default branch from an existing main branch\)/);
+    assert.deepEqual(loadConfig(dir).protectedBranches, ["main"]);
+    assert.doesNotMatch(r.stdout, /WARNING: (Couldn't find|The default branch)/);
   });
-  test("origin/HEAD wins over the current branch", () => {
+  test("master when there's no main", () => {
+    const dir = repo({ branch: "master" });
+    git(dir, "checkout", "-q", "-b", "feat/abc-1");
+    ok(init(dir));
+    assert.deepEqual(loadConfig(dir).protectedBranches, ["master"]);
+  });
+  test("with no origin/HEAD, main or master, the current branch is a guess, with a warning that names it", () => {
+    const dir = repo({ branch: "feat/abc-1" });
+    const r = init(dir);
+    ok(r);
+    assert.deepEqual(loadConfig(dir).protectedBranches, ["feat/abc-1"]);
+    assert.match(r.stdout, /^WARNING: Couldn't find the default branch .*guessed the current branch, feat\/abc-1\. .*set protectedBranches in \.claude\/orchestrator-kit\.json by hand\.$/m);
+  });
+  test("origin/HEAD wins, with main kept too when it exists", () => {
     const dir = repo();
     git(dir, "update-ref", "refs/remotes/origin/trunk", "HEAD");
     git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk");
@@ -190,6 +202,27 @@ describe("kit-init: protectedBranches from the default branch", () => {
     ok(r);
     assert.match(r.stdout, /protectedBranches: trunk, main \(default branch from origin\/HEAD\)/);
     assert.deepEqual(loadConfig(dir).protectedBranches, ["trunk", "main"]);
+    assert.doesNotMatch(r.stdout, /WARNING: The default branch/);
+  });
+  test("without origin/HEAD, origin's HEAD is asked over git ls-remote", () => {
+    const remote = path.join(tmp, `remote-${n++}.git`);
+    fs.mkdirSync(remote);
+    git(remote, "init", "-q", "--bare", "-b", "develop");
+    const dir = repo();
+    git(dir, "push", "-q", remote, "main:develop");
+    git(dir, "remote", "add", "origin", remote);
+    git(dir, "checkout", "-q", "-b", "feat/abc-1");
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /protectedBranches: develop, main \(default branch from origin's HEAD \(git ls-remote\)\)/);
+  });
+  test("an unusual default branch name gets a warning", () => {
+    const dir = repo();
+    git(dir, "update-ref", "refs/remotes/origin/production", "HEAD");
+    git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/production");
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /^WARNING: The default branch is production \(from origin\/HEAD\), which isn't one of main, master, develop, trunk\. Check protectedBranches/m);
   });
   test("an existing config's protectedBranches aren't changed", () => {
     const dir = repo({ branch: "develop" });
@@ -236,24 +269,45 @@ describe("kit-init: --force and backups", () => {
     assert.match(r.stderr, /`notesDir` must be[\s\S]*Fix it by hand, then run this again\. As a last resort, --force replaces it/);
     const forced = init(dir, "--force");
     ok(forced);
-    assert.match(forced.stdout, /^ {2}replaced +\.claude\/orchestrator-kit\.json \(it couldn't be used.*old file kept as \.claude\/orchestrator-kit\.json\.bak-\d{8}-\d{6}\)$/m);
+    const m = /^ {2}replaced +\.claude\/orchestrator-kit\.json \(it couldn't be used.*old file kept as (\.git\/orchestrator-kit-backups\/\d{8}-\d{6}\/\.claude\/orchestrator-kit\.json)\)$/m.exec(forced.stdout);
+    assert.ok(m, forced.stdout);
     assert.doesNotThrow(() => loadConfig(dir));
-    const bak = fs.readdirSync(path.join(dir, ".claude")).find((f) => f.startsWith("orchestrator-kit.json.bak-"));
-    assert.equal(read(dir, `.claude/${bak}`), bad);
+    assert.equal(read(dir, m[1]), bad);
   });
 
-  test("an existing settings.local.json is merged, keeping its keys, and backed up", () => {
+  test("an existing settings.local.json is merged, keeping its keys, and backed up inside .git, out of git's sight", () => {
     const dir = repo();
     fs.mkdirSync(path.join(dir, ".claude"));
-    const mine = { permissions: { allow: ["Bash(ls)"] }, enabledPlugins: { "other@market": true, [SUPERPOWERS]: true } };
-    fs.writeFileSync(path.join(dir, ".claude", "settings.local.json"), JSON.stringify(mine, null, 2));
+    const mine = { env: { API_TOKEN: "secret" }, permissions: { allow: ["Bash(ls)"] }, enabledPlugins: { "other@market": true, [SUPERPOWERS]: true } };
+    const text = JSON.stringify(mine, null, 2);
+    fs.writeFileSync(path.join(dir, ".claude", "settings.local.json"), text);
     const r = init(dir);
     ok(r);
-    assert.match(r.stdout, /switched off superpowers@claude-plugins-official \(superpowers@claude-plugins-official was true\); old file kept as \.claude\/settings\.local\.json\.bak-/);
+    const m = /switched off superpowers@claude-plugins-official \(superpowers@claude-plugins-official was true\); old file kept as (\.git\/orchestrator-kit-backups\/\d{8}-\d{6}\/\.claude\/settings\.local\.json)\)/.exec(r.stdout);
+    assert.ok(m, r.stdout);
+    assert.equal(read(dir, m[1]), text);
     assert.deepEqual(json(dir, ".claude/settings.local.json"), {
+      env: { API_TOKEN: "secret" },
       permissions: { allow: ["Bash(ls)"] },
       enabledPlugins: { "other@market": true, [SUPERPOWERS]: false },
     });
+    assert.deepEqual(status(dir), [" M package.json", "?? scripts/verify.mjs"]);
+    assert.deepEqual(fs.readdirSync(path.join(dir, ".claude")).filter((f) => f.includes(".bak")), []);
+  });
+
+  test("a package.json with uncommitted changes is backed up inside .git; git status shows no backup", () => {
+    const dir = repo();
+    const before = `${read(dir, "package.json").trimEnd().slice(0, -1)},\n  "description": "edited"\n}\n`;
+    fs.writeFileSync(path.join(dir, "package.json"), before);
+    const r = init(dir);
+    ok(r);
+    const m = /^ {2}updated +package\.json \(added npm scripts: verify, verify:full; old file kept as (\.git\/orchestrator-kit-backups\/[\d-]+\/package\.json)\)$/m.exec(r.stdout);
+    assert.ok(m, r.stdout);
+    assert.equal(read(dir, m[1]), before);
+    assert.deepEqual(status(dir), [" M package.json", "?? scripts/verify.mjs"]);
+    // .git/info/exclude's backup is in the same run's folder, not .git/info.
+    assert.deepEqual(fs.readdirSync(path.join(dir, ".git", "info")), ["exclude"]);
+    assert.ok(fs.existsSync(path.join(dir, path.dirname(m[1]), ".git", "info", "exclude")));
   });
 
   test("a CRLF settings.local.json with a BOM keeps both and its final-newline state", () => {
@@ -338,7 +392,7 @@ describe("kit-init: safety", () => {
     const r = init(dir, "--mode", "whole-repo");
     ok(r);
     // (.gitignore has uncommitted changes, so git can't restore it: backed up.)
-    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/; old file kept as \.gitignore\.bak-/m);
+    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/; old file kept as \.git\/orchestrator-kit-backups\/[\d-]+\/\.gitignore\)$/m);
     assert.doesNotMatch(read(dir, ".gitignore"), /worktrees/);
     assert.match(init(dir, "--mode", "whole-repo").stdout, /^ {2}skipped +\.gitignore \(already ignores/m);
   });
@@ -406,6 +460,57 @@ describe("kit-init: safety", () => {
     assert.deepEqual(fs.readdirSync(dir), ["x.txt"]);
     assert.equal(fs.readFileSync(path.join(dir, "x.txt"), "utf8"), "two");
   });
+
+  // The rename that puts the new content in place, failing (as when another
+  // program has the file open): io.rename is replaced for these two tests.
+  const failingRename = (times, code = "EBUSY") => {
+    let calls = 0;
+    const real = io.rename;
+    const pause = io.pause;
+    io.pause = () => {};
+    io.rename = (from, to) => {
+      if (calls++ < times) {
+        assert.ok(fs.existsSync(from), "the temp file is written before the rename");
+        throw Object.assign(new Error(code), { code });
+      }
+      real(from, to);
+    };
+    return () => {
+      io.rename = real;
+      io.pause = pause;
+      return calls;
+    };
+  };
+  test("writeFile: a rename that keeps failing leaves the target as it was, no temp file and no backup", () => {
+    const dir = path.join(tmp, `a${n++}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "x.txt"), "original");
+    const restore = failingRename(Infinity);
+    try {
+      assert.throws(
+        () => writeFile(path.join(dir, "x.txt"), "new", { backupTo: path.join(dir, "backups", "x.txt") }),
+        (e) => e instanceof WriteError && /Couldn't replace .*x\.txt \(it's open in another program\?\): EBUSY\. It was left as it was\./.test(e.message),
+      );
+    } finally {
+      assert.equal(restore(), 5);
+    }
+    assert.equal(fs.readFileSync(path.join(dir, "x.txt"), "utf8"), "original");
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["backups", "x.txt"]);
+    assert.deepEqual(fs.readdirSync(path.join(dir, "backups")), []);
+  });
+  test("writeFile: a rename that fails a couple of times is tried again and succeeds", () => {
+    const dir = path.join(tmp, `a${n++}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "x.txt"), "original");
+    const restore = failingRename(2, "EPERM");
+    try {
+      writeFile(path.join(dir, "x.txt"), "new");
+    } finally {
+      assert.equal(restore(), 3);
+    }
+    assert.equal(fs.readFileSync(path.join(dir, "x.txt"), "utf8"), "new");
+    assert.deepEqual(fs.readdirSync(dir), ["x.txt"]);
+  });
 });
 
 describe("kit-init: verify steps", () => {
@@ -434,6 +539,43 @@ describe("kit-init: verify steps", () => {
     const r = verifySteps(tmp, { scripts: { test: "vitest", "test:unit": "react-scripts test" } });
     assert.deepEqual(r.steps, []);
     assert.deepEqual(r.skipped.map((s) => s.name).sort(), ["test", "test:unit"]);
+  });
+  test("scripts that update snapshots, open a UI or collect coverage are never picked, and are listed with the reason", () => {
+    for (const cmd of ["vitest run -u", "jest --updateSnapshot", "vitest run --update", "vitest --ui", "jest --coverage", "jest -u --ci"])
+      assert.ok(skipReason(cmd), cmd);
+    for (const cmd of ["vitest run", "jest --ci", "jest --runInBand", "node --test --test-reporter=spec", "jest --watchAll=false"])
+      assert.equal(skipReason(cmd), null, cmd);
+    const r = verifySteps(tmp, {
+      scripts: { "test:update": "vitest run -u", "test:snap": "jest --updateSnapshot", "test:cov": "jest --coverage", "test:api": "jest api" },
+    });
+    assert.deepEqual(r.steps.map((s) => s.cmd), ["npm run test:api"]);
+    assert.deepEqual(
+      Object.fromEntries(r.skipped.map((s) => [s.name, s.why])),
+      {
+        "test:cov": "it collects coverage (--coverage), which is slow and can fail on thresholds",
+        "test:snap": "it updates snapshots (--updateSnapshot), so a failing test would rewrite its expectation and pass",
+        "test:update": "it updates snapshots (-u), so a failing test would rewrite its expectation and pass",
+      },
+    );
+    // `test` itself is held to the same rule.
+    assert.deepEqual(verifySteps(tmp, { scripts: { test: "jest -u", "test:unit": "jest unit" } }).steps.map((s) => s.cmd), ["npm run test:unit"]);
+  });
+  test("test:ci is preferred, then test:unit, then the other test:* scripts", () => {
+    const scripts = { "test:api": "jest api", "test:unit": "jest unit", "test:ci": "jest --ci" };
+    assert.deepEqual(cmds(tmp, { scripts }), ["npm run test:ci"]);
+    assert.deepEqual(verifySteps(tmp, { scripts }).unused.sort(), ["test:api", "test:unit"]);
+    assert.deepEqual(cmds(tmp, { scripts: { ...scripts, "test:ci": "jest --ci --coverage" } }), ["npm run test:unit"]);
+  });
+  test("init warns about test-like scripts it didn't use, and about each it skipped", () => {
+    const dir = repo();
+    const pkg = JSON.parse(read(dir, "package.json"));
+    pkg.scripts = { ...pkg.scripts, "test:e2e": "playwright test", "test:update": "node --test -u" };
+    setPkg(dir, `${JSON.stringify(pkg, null, 2)}\n`);
+    commitAll(dir);
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /^WARNING: Test-like npm scripts not used for verify: test:e2e\. Add them to scripts\/verify\.mjs if they should run\.$/m);
+    assert.match(r.stdout, /^WARNING: npm script "test:update" not used for verify: it updates snapshots \(-u\)/m);
   });
   test("npm's placeholder test script counts as no test", () =>
     assert.deepEqual(cmds(tmp, { scripts: { test: 'echo "Error: no test specified" && exit 1' } }), []));
@@ -533,6 +675,12 @@ describe("kit-init: package.json edited in place", () => {
     const out = splice('{\n  "scripts": {\n    "x": "echo \\"}{\\" \\\\"\n  },\n  "z": "}"\n}\n');
     assert.deepEqual(JSON.parse(out).scripts, { x: 'echo "}{" \\', verify: "node scripts/verify.mjs", "verify:full": "node scripts/verify.mjs --full" });
     assert.equal(JSON.parse(out).z, "}");
+  });
+  test("two scripts keys: the splice would land in the one JSON ignores, so the safety check rewrites the file instead", () => {
+    // JSON.parse keeps the last "scripts"; the scanner finds the first.
+    const r = addScripts(fake('{\n  "scripts": { "a": "1" },\n  "name": "x",\n  "scripts": { "b": "2" }\n}\n'), ADD);
+    assert.equal(r.reformatted, true);
+    assert.deepEqual(JSON.parse(r.text), { scripts: { b: "2", ...Object.fromEntries(ADD) }, name: "x" });
   });
   test("a file it can't splice safely is rewritten as JSON, and says so", () => {
     const r = addScripts(fake('{"name":"x"}'), ADD);

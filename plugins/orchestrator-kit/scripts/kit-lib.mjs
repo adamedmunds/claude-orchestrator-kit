@@ -109,15 +109,19 @@ export function formatJson(data, like = {}) {
   return `${like.bom ? BOM : ""}${json}${fresh || like.finalNewline ? eol : ""}`;
 }
 
-// A short fingerprint of a file's bytes ("none" when there's no file), so a
-// write can check the file is still the one a dry run showed.
-export function fileHash(file) {
+// A short fingerprint of a file's bytes ("none" when there's no file) and of
+// `extra` (the options a change was shown with), so a write can check it's
+// making the change a dry run showed: same file, same options.
+export function fileHash(file, extra = "") {
+  let bytes;
   try {
-    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex").slice(0, 16);
+    bytes = fs.readFileSync(file);
   } catch (e) {
-    if (e.code === "ENOENT") return "none";
-    throw e;
+    if (e.code !== "ENOENT") throw e;
   }
+  if (!bytes && !extra) return "none";
+  const h = crypto.createHash("sha256").update(bytes ?? "none");
+  return h.update("\0").update(extra).digest("hex").slice(0, 16);
 }
 
 export class LinkError extends Error {}
@@ -140,34 +144,73 @@ export function findLink(file, stopAt = null) {
   return null;
 }
 
+export class WriteError extends Error {}
+
+// File system calls safeWrite makes that can fail on a busy machine; tests
+// replace them to simulate a failure.
+export const io = {
+  rename: (from, to) => fs.renameSync(from, to),
+  pause: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+};
+
 // The one way the kit writes a file:
 //   - it refuses to write through a symlink or junction: the file itself, or
 //     any folder between it and `stopAt` (when given);
-//   - with `backup`, an existing file is first copied to
-//     <file>.bak-<timestamp>, whose path is returned;
+//   - an existing file is first copied to `backupTo` (a path) when given,
+//     else, with `backup`, to <file>.bak-<timestamp> next to it; the copy's
+//     path is returned;
 //   - the new content goes to a temp file next to it, renamed into place, so
-//     a crash never leaves a half-written file.
-export function safeWrite(file, content, { backup = false, stopAt = null } = {}) {
+//     a crash never leaves a half-written file. A rename that fails (the
+//     file is open in another program, say) is tried again a few times; if
+//     it still fails, the temp file and the backup are removed, the file is
+//     left as it was, and a WriteError says so.
+export function safeWrite(file, content, { backup = false, backupTo = null, stopAt = null } = {}) {
   file = path.resolve(file);
   const link = findLink(file, stopAt);
   if (link) throw new LinkError(`Refusing to write ${file}: ${link} is a symlink or junction, and the kit never writes through one.`);
   let saved = null;
-  if (backup && fs.existsSync(file)) {
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-    saved = `${file}.bak-${stamp}`;
-    for (let i = 2; fs.existsSync(saved); i++) saved = `${file}.bak-${stamp}-${i}`;
+  if ((backupTo || backup) && fs.existsSync(file)) {
+    if (backupTo) {
+      saved = path.resolve(backupTo);
+      fs.mkdirSync(path.dirname(saved), { recursive: true });
+    } else {
+      saved = `${file}.bak-${timestamp()}`;
+      for (let i = 2; fs.existsSync(saved); i++) saved = `${file}.bak-${timestamp()}-${i}`;
+    }
     fs.copyFileSync(file, saved);
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const undo = () => {
+    fs.rmSync(tmp, { force: true });
+    if (saved) fs.rmSync(saved, { force: true });
+  };
   try {
     fs.writeFileSync(tmp, content);
-    fs.renameSync(tmp, file);
   } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
+    undo();
+    throw new WriteError(`Couldn't write ${file} (${e.code ?? e.message}); it was left as it was.`);
   }
-  return saved;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      io.rename(tmp, file);
+      return saved;
+    } catch (e) {
+      if (attempt < 5 && ["EPERM", "EBUSY", "EACCES"].includes(e.code)) {
+        io.pause(100 * attempt);
+        continue;
+      }
+      undo();
+      throw new WriteError(`Couldn't replace ${file} (it's open in another program?): ${e.code ?? e.message}. It was left as it was.`);
+    }
+  }
+}
+
+// A local timestamp for backup names: 20261129-213015.
+export function timestamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
 // A line diff of two texts, for showing a change before making it: changed
@@ -208,20 +251,43 @@ export function lineDiff(before, after, context = 2) {
   return lines.join("\n");
 }
 
-// The repo's default branch, as worktrees will see it: origin/HEAD when it's
-// set, else the branch the main checkout is on (even before its first
-// commit). { branch, source }, or { branch: null } when neither is known
-// (a detached HEAD and no origin/HEAD).
+// The repo's default branch, as worktrees will see it. In this order:
+//   1. origin/HEAD;
+//   2. origin's HEAD asked over the network (git ls-remote --symref, a few
+//      seconds at most; skipped when offline or there's no origin);
+//   3. an existing main, then master (here or on origin);
+//   4. the branch the main checkout is on, which is only a guess: it could
+//      be a feature branch.
+// { branch, source, guessed, warning }; branch is null when nothing is known.
+// warning is set for a guess, and for a name that isn't a usual default.
+const USUAL_DEFAULTS = ["main", "master", "develop", "trunk"];
 export function defaultBranch(root) {
-  const git = (...args) => {
-    const r = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  const git = (args, opts = {}) => {
+    const r = spawnSync("git", args, { cwd: root, encoding: "utf8", ...opts });
     return r.status === 0 ? r.stdout.trim() : null;
   };
-  const originHead = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD");
-  if (originHead) return { branch: originHead.replace(/^origin\//, ""), source: "origin/HEAD" };
-  const current = git("symbolic-ref", "--quiet", "--short", "HEAD");
-  if (current) return { branch: current, source: "the main checkout's branch" };
-  return { branch: null, source: null };
+  const found = (branch, source, guessed = false) => {
+    let warning = null;
+    if (guessed)
+      warning = `Couldn't find the default branch (no origin/HEAD, no main or master), so it guessed the current branch, ${branch}. If that's not the branch tickets build on, set protectedBranches in .claude/orchestrator-kit.json by hand.`;
+    else if (!USUAL_DEFAULTS.includes(branch))
+      warning = `The default branch is ${branch} (from ${source}), which isn't one of ${USUAL_DEFAULTS.join(", ")}. Check protectedBranches in .claude/orchestrator-kit.json.`;
+    return { branch, source, guessed, warning };
+  };
+  const originHead = git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+  if (originHead) return found(originHead.replace(/^origin\//, ""), "origin/HEAD");
+  if (git(["remote", "get-url", "origin"]) !== null) {
+    const remote = git(["-c", "credential.helper=", "ls-remote", "--symref", "origin", "HEAD"], {
+      timeout: 5000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" },
+    });
+    const m = remote && /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(remote);
+    if (m) return found(m[1], "origin's HEAD (git ls-remote)");
+  }
+  for (const b of ["main", "master"]) if (branchExists(root, b)) return found(b, `an existing ${b} branch`);
+  const current = git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (current) return found(current, "the current branch", true);
+  return { branch: null, source: null, guessed: true, warning: "Couldn't tell the default branch (detached HEAD, no origin/HEAD, no main or master). Set protectedBranches in .claude/orchestrator-kit.json by hand." };
 }
 
 // Whether a branch exists here or on origin.

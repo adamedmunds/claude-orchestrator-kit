@@ -112,8 +112,17 @@ try {
 
 if (!config) warn("Protected branches", ...NEEDS_CONFIG);
 else {
+  // The same choice kit-init makes. The current branch is only a guess (it
+  // could be a feature branch), so it's never a pass.
   const def = defaultBranch(root);
-  if (!def.branch) warn("Protected branches", "couldn't tell the default branch (detached HEAD, no origin/HEAD)", "check protectedBranches in .claude/orchestrator-kit.json by hand");
+  if (!def.branch || def.guessed)
+    warn(
+      "Protected branches",
+      def.branch
+        ? `couldn't find the default branch (no origin/HEAD, no main or master); the current branch is ${def.branch}, and protectedBranches is ${JSON.stringify(config.protectedBranches)}`
+        : "couldn't tell the default branch (detached HEAD, no origin/HEAD, no main or master)",
+      "check protectedBranches in .claude/orchestrator-kit.json by hand: the first one is the branch tickets build on",
+    );
   else if (!config.protectedBranches.includes(def.branch))
     warn(
       "Protected branches",
