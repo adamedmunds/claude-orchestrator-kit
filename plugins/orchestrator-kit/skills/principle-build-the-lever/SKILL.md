@@ -9,5 +9,7 @@ When the work isn't trivial, build the tool that does it (a codemod, script, gen
 
 - Do the first unit by hand, then build the tool and prove it by rerunning it on that unit. Make it safe to rerun.
 - A deterministic tool beats fan-out. When you do fan out, write the recipe, the verification contract, and the fences as one skill the delegates read and cannot edit.
-- Applying this produces a file. No script, codemod, generator, or delegate skill in the diff means you didn't apply it. Commit it when the work outlives the session.
-- Build the smallest script that does or proves the job, never a framework.
+- Applying this produces a file: a script, codemod, generator, or delegate skill you can point at. No such file means you didn't apply it.
+- Where it lives follows who reuses it. A tool for this piece of work alone stays in a scratch folder or the notes folder. Commit it to the repo only when it will be reused beyond this work, such as a check other tickets will run.
+- Stay in scope. An implementer builds a tool only inside its brief's slice, and a new tool in the repo is a change the brief must allow.
+- Build the smallest script that does or proves the job, never a framework. The laziness protocol still holds.

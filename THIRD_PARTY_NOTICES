@@ -26,7 +26,8 @@ Files adapted from pstack's skills/ folder:
       (from the Principles section of poteto-mode/SKILL.md, regrouped)
   plugins/orchestrator-kit/skills/principle-*/SKILL.md (24 skills)
       (exhaust-the-design-space, migrate-callers-then-delete-legacy-apis,
-      guard-the-context-window and encode-lessons-in-structure filled out)
+      guard-the-context-window and encode-lessons-in-structure filled out;
+      build-the-lever says where a tool lives and keeps an implementer in scope)
 
 Files adapted from pstack's show-me-your-work skill:
 
