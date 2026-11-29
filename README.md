@@ -2,6 +2,8 @@
 
 A drop-in workflow for Claude Code: one **orchestrator** session (Fable) takes tickets, makes the decisions and delegates all the code to **Opus** agents, with automatic checks between every step. It can run several tickets at once, each in its own git worktree. You only come in for product calls, the checks only you can do, and merging.
 
+> **In progress: the kit as a Claude Code plugin.** This repo is becoming a plugin marketplace, with the plugin in [`plugins/orchestrator-kit/`](plugins/orchestrator-kit/) (config in `.claude/orchestrator-kit.json`; its hooks do nothing in a repo without that file). It isn't ready for use yet. Until it is, `template/` and `install.mjs`, described below, are the stable install.
+
 ```
 you ──tickets──▶ orchestrator (Fable, never writes code; main checkout, stays on main)
                    │ board + one brief and done-checklist per ticket
