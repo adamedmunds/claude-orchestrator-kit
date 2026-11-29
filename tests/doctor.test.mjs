@@ -31,6 +31,7 @@ const CHECKS = [
   "Verify on base branch",
   "Acceptance library",
   "Playwright",
+  "Acceptance library on base branch",
   "Conflicting plugins",
   "Machine setup",
 ];
@@ -48,18 +49,27 @@ function machineWith(change) {
   return dir;
 }
 
-// A stand-in for `npm i -D @playwright/test` in `dir`: a local package whose
-// `playwright` bin prints a version, with the shims npm would make, so
-// `npx --no -- playwright --version` resolves without the real thing.
-function fakePlaywright(dir) {
-  const pkg = path.join(dir, "node_modules", "@playwright", "test");
-  const bin = path.join(dir, "node_modules", ".bin");
-  fs.mkdirSync(pkg, { recursive: true });
-  fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "@playwright/test", version: "1.99.0", bin: { playwright: "cli.js" } }));
-  fs.writeFileSync(path.join(pkg, "cli.js"), '#!/usr/bin/env node\nconsole.log("Version 1.99.0");\n');
-  fs.writeFileSync(path.join(bin, "playwright"), '#!/bin/sh\nexec node "$(dirname "$0")/../@playwright/test/cli.js" "$@"\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "playwright.cmd"), '@node "%~dp0\\..\\@playwright\\test\\cli.js" %*\r\n');
+// A stand-in for `npm i -D @playwright/test` and `npx playwright install
+// chromium` in `dir`: @playwright/test, playwright and playwright-core laid
+// out as npm would, playwright-core saying where its Chromium is, and (with
+// `browser`) a file there.
+function fakePlaywright(dir, { browser = true } = {}) {
+  const nm = path.join(dir, "node_modules");
+  const pkg = (name, files) => {
+    fs.mkdirSync(path.join(nm, name), { recursive: true });
+    for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(nm, name, f), text);
+  };
+  const exe = path.join(nm, "playwright-core", "fake-browsers", "chrome.exe");
+  pkg("@playwright/test", { "package.json": JSON.stringify({ name: "@playwright/test", version: "1.99.0", main: "index.js" }), "index.js": 'module.exports = require("playwright");\n' });
+  pkg("playwright", { "package.json": JSON.stringify({ name: "playwright", version: "1.99.0", main: "index.js" }), "index.js": "module.exports = {};\n" });
+  pkg("playwright-core", {
+    "package.json": JSON.stringify({ name: "playwright-core", version: "1.99.0", main: "index.js" }),
+    "index.js": `module.exports = { chromium: { executablePath: () => ${JSON.stringify(exe)} } };\n`,
+  });
+  if (browser) {
+    fs.mkdirSync(path.dirname(exe), { recursive: true });
+    fs.writeFileSync(exe, "");
+  }
 }
 
 // A copy of the sample app set up for the kit, project file filled in, and
@@ -70,7 +80,7 @@ function setUp({ mode = "just-me", fill = true, commit = true, playwright = true
   assert.equal(r.status, 0, r.stderr);
   const project = path.join(dir, ".claude", "orchestrator-kit", "project.md");
   if (fill) fs.writeFileSync(project, fs.readFileSync(project, "utf8").replaceAll("<fill in>", "none"));
-  if (playwright) fakePlaywright(dir);
+  if (playwright) fakePlaywright(dir, playwright === "no browser" ? { browser: false } : {});
   if (commit) commitAll(dir, "kit setup");
   return dir;
 }
@@ -106,7 +116,7 @@ function stubHooks(replace) {
   return dir;
 }
 const ALLOW = "process.exit(0);\n"; // a guard script that allows everything
-const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Implementer guard script", "Verify", "Verify on base branch", "Acceptance library", "Playwright", "Conflicting plugins"];
+const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Implementer guard script", "Verify", "Verify on base branch", "Acceptance library", "Playwright", "Acceptance library on base branch", "Conflicting plugins"];
 
 describe("doctor: a working setup", () => {
   test("a fully set-up repo passes every check", () => only(doctor(setUp()), {}));
@@ -133,8 +143,7 @@ describe("doctor: the environment", () => {
     });
     const checks = {};
     for (const m of r.stdout.matchAll(/^(PASS|WARN|FAIL) {2}(.+?): /gm)) checks[m[2]] = m[1];
-    // (npx needs node too, so Playwright doesn't resolve either.)
-    only({ status: r.status, checks, out: `${r.stdout}\n${r.stderr}` }, { Node: "FAIL", Verify: "WARN", Playwright: "FAIL" });
+    only({ status: r.status, checks, out: `${r.stdout}\n${r.stderr}` }, { Node: "FAIL", Verify: "WARN" });
     assert.match(r.stdout, /^FAIL {2}Node: no node on PATH$/m);
   });
 
@@ -307,6 +316,7 @@ describe("doctor: the config and project file", () => {
       "Command guard script (squash)": "WARN",
       "Implementer guard script": "WARN",
       "Verify on base branch": "WARN",
+      "Acceptance library on base branch": "WARN",
     });
   });
 });
@@ -342,7 +352,7 @@ describe("doctor: verify", () => {
 
   test("verify not committed to the base branch fails, saying to commit it", () => {
     const r = doctor(setUp({ commit: false }));
-    only(r, { "Verify on base branch": "FAIL" });
+    only(r, { "Verify on base branch": "FAIL", "Acceptance library on base branch": "FAIL" });
     assert.match(r.out, /main doesn't have the "verify" script in package\.json and scripts\/verify\.mjs/);
     assert.match(r.out, /fix: commit scripts\/verify\.mjs and the package\.json change to main and push it; ticket worktrees are made from origin\/main/);
   });
@@ -360,7 +370,8 @@ describe("doctor: the acceptance library", () => {
   test("set up, with Playwright resolving: both pass, naming the version", () => {
     const { out } = doctor(setUp(), ["--skip-verify"]);
     assert.match(out, /^PASS {2}Acceptance library: acceptance\/playwright\.config\.ts, the helper and the "acceptance" npm script are there$/m);
-    assert.match(out, /^PASS {2}Playwright: npx playwright --version answers 1\.99\.0$/m);
+    assert.match(out, /^PASS {2}Playwright: @playwright\/test 1\.99\.0, with Chromium at .*chrome\.exe$/m);
+    assert.match(out, /^PASS {2}Acceptance library on base branch: main has the acceptance library$/m);
   });
 
   test('"acceptance": true with the helper gone fails', () => {
@@ -382,7 +393,7 @@ describe("doctor: the acceptance library", () => {
   test('"acceptance": true without Playwright installed fails, with the install step', () => {
     const r = doctor(setUp({ playwright: false }), ["--skip-verify"]);
     only(r, { Playwright: "FAIL", Verify: "WARN" });
-    assert.match(r.out, /npx playwright --version doesn't resolve[\s\S]*fix: npm i -D @playwright\/test, then npx playwright install chromium/);
+    assert.match(r.out, /@playwright\/test doesn't resolve from [\s\S]*fix: npm i -D @playwright\/test, then npx playwright install chromium/);
   });
 
   test("a config from before the library, with none set up: both warn", () => {
@@ -391,8 +402,25 @@ describe("doctor: the acceptance library", () => {
     fs.rmSync(file(dir, "acceptance"), { recursive: true });
     editJson(file(dir, "package.json"), (p) => ({ ...p, scripts: { ...p.scripts, acceptance: undefined } }));
     const r = doctor(dir, ["--skip-verify"]);
-    only(r, { "Acceptance library": "WARN", Playwright: "WARN", Verify: "WARN" });
+    only(r, { "Acceptance library": "WARN", Playwright: "WARN", "Acceptance library on base branch": "WARN", Verify: "WARN" });
     assert.match(r.out, /^WARN {2}Acceptance library: not set up yet/m);
+  });
+
+  test('"acceptance": true with Playwright but no Chromium fails, saying to install it', () => {
+    const r = doctor(setUp({ playwright: "no browser" }), ["--skip-verify"]);
+    only(r, { Playwright: "FAIL", Verify: "WARN" });
+    assert.match(r.out, /@playwright\/test 1\.99\.0 is there, but its Chromium isn't: .*chrome\.exe is missing[\s\S]*fix: npx playwright install chromium/);
+  });
+
+  test('"acceptance": true with the library only in the main checkout fails the base-branch check', () => {
+    const dir = setUp();
+    git(dir, "rm", "-rq", "acceptance");
+    git(dir, "commit", "-qm", "drop acceptance");
+    git(dir, "checkout", "HEAD~1", "--", "acceptance");
+    git(dir, "reset", "-q");
+    const r = doctor(dir, ["--skip-verify"]);
+    only(r, { "Acceptance library on base branch": "FAIL", Verify: "WARN" });
+    assert.match(r.out, /main doesn't have acceptance\/playwright\.config\.ts, acceptance\/_kit\/ac\.ts[\s\S]*fix: commit acceptance\/ and the package\.json change to main/);
   });
 
   test("a config from before the library, with it set up but no Playwright: Playwright warns", () => {
