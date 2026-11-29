@@ -53,7 +53,7 @@ Inspiration: Cursor's pstack plugin (`cursor/plugins/pstack`, MIT): "prove it wo
 
 **Plugin.** The repo becomes a marketplace (`.claude-plugin/marketplace.json`) with the plugin under `plugins/<name>/`: agents, skills, hooks (`hooks/hooks.json`, commands using `${CLAUDE_PLUGIN_ROOT}`), the machine-wide scripts (worktree script, prove-tests, evidence/PR-body/page tools) and the proof-page template. Each device: `claude plugin marketplace add <repo>`, `claude plugin install`, then turn on auto-update in `/plugin`. Releases bump `version`.
 
-**Agent names are namespaced** in a plugin (`<plugin>:implementer`). `claude --agent orchestrator` still works with the bare name when unique. Hooks and SubagentStop matchers must accept the namespaced form.
+**Agent names are namespaced** in a plugin (`<plugin>:implementer`). `claude --agent orchestrator` still works with the bare name. Hooks see the namespaced name in `agent_type`, for the main session and for subagents alike, and a SubagentStop matcher of plain `implementer` does **not** match it: matchers use `<plugin>:implementer` (confirmed in the first build step, below).
 
 **Machine setup** (a skill, run once per device, e.g. `/kit-machine-setup`): writes what a plugin can't set into `~/.claude/settings.json`: the Fable `modelSettings` effort level and a `.env` read deny rule (`**/.env*` style). Shows the diff and asks before writing.
 
@@ -249,9 +249,23 @@ Today the kit is copied into each repo by `install.mjs`: `.claude/agents/` (4 ag
 - Plugins can't set `modelSettings` or permissions (docs don't list a plugin settings file), hence machine setup.
 - Hooks: fail closed in kit repos, tested in `tests/hooks.test.mjs`.
 
-## First step of the build: confirm the plugin behaviour the docs don't settle
+## First step of the build: plugin behaviour (done 2026-11-29)
 
-A throwaway check on this machine before anything else: (a) the `agent_type` hooks see for `claude --agent orchestrator` when the agent comes from a plugin (namespaced or bare); (b) that a project's own agent of the same name overrides the plugin's; (c) whether `agent_id` is absent in the main session; (d) whether `claude --agent` finds the plugin agent by bare name. The hook matching and the migration steps depend on the answers.
+Checked with a throwaway plugin loaded through `--plugin-dir` (Claude Code 2.1.332), whose hooks logged their raw input: one repo without project agents, one with its own `.claude/agents/orchestrator.md`.
+
+| Question | Answer | Evidence |
+|---|---|---|
+| (a) `agent_type` for a plugin agent | **Namespaced**: `kitprobe:orchestrator` for the `--agent` main session, `kitprobe:implementer` for the subagent | PreToolUse logs |
+| (b) Does a project agent override the plugin's? | **Yes.** In the repo with its own `orchestrator.md`, `--agent orchestrator` ran the project copy (`agent_type: "orchestrator"`, bare). `--agent kitprobe:orchestrator` still reached the plugin's | replies `PROJECT-ORCH` vs `PLUGIN-ORCH` |
+| (c) `agent_id` in the main session | **Absent**; present for subagents | PreToolUse logs |
+| (d) `--agent orchestrator` finds the plugin agent by bare name | **Yes**, when no project agent has that name | reply `PLUGIN-ORCH` |
+| (e) SubagentStop matcher `implementer` | **Doesn't match** `kitprobe:implementer`. `kitprobe:implementer` and `^(kitprobe:)?implementer$` both do | only the `stop-ns`, `stop-regex` and catch-all hooks fired |
+
+What this means for the build:
+- Agent checks in the hooks compare against `<plugin>:<agent>`; matchers in `hooks.json` use the namespaced name.
+- **Plugin hooks also fired in the repo running the project's own orchestrator.** So the rule that every plugin hook does nothing without `.claude/orchestrator-kit.json` (section 1) is what makes old and new safe side by side (section 17); it is required, not a nicety.
+- Project copies win over the plugin by bare name, so `/kit-migrate` must remove them (as planned), and `kit doctor` can tell which is in use from the namespaced `agent_type`.
+- Not checked: a marketplace install (vs `--plugin-dir`). Naming is expected to be the same; `kit doctor` confirms it on real installs.
 
 ## Left to the builder
 
