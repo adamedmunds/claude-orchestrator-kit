@@ -1727,7 +1727,7 @@ describe("verifier guard", () => {
   test("the deny says what the verifier may write", () =>
     assert.match(
       reason(write(VERIFIER, path.join(wt, "src", "a.ts"))),
-      /writes only acceptance scripts \(acceptance\/ in the ticket's worktree\) and evidence \(docs\/agents\/runs\/<ticket>-<slug>\/evidence\//,
+      /writes only acceptance scripts \(acceptance\/ in a ticket worktree\) and evidence \(docs\/agents\/runs\/<ticket>-<slug>\/evidence\//,
     ));
 
   test("a junction inside acceptance/ can't lead a write out of it", (t) => {
@@ -1830,4 +1830,130 @@ describe("implementer guard: the acceptance library", () => {
       ),
       "allow",
     ));
+});
+
+// --- the verifier's files: real paths, evidence, odd spellings ----------------
+
+describe("guards: the verifier's files, however the path is spelled", () => {
+  const run = (file, agent_type, tool_input, { cwd = main, project = main, tool = "Write" } = {}) =>
+    runHook(file, { agent_type, tool_name: tool, tool_input, cwd }, { CLAUDE_PROJECT_DIR: project });
+  const impl = (file_path, opts) => run("implementer-guard.mjs", IMPLEMENTER, { file_path }, opts);
+  const ver = (file_path, opts) => run("verifier-guard.mjs", VERIFIER, { file_path }, opts);
+  const runs = path.join(main, "docs", "agents", "runs", "abc-1-refund");
+  const win = process.platform !== "win32" && "Windows only";
+
+  test("verifier: runs/<run>/<not evidence>/ is denied; the folder must be named evidence", () => {
+    assert.equal(decision(ver(path.join(runs, "notes", "x.md"))), "deny");
+    assert.equal(decision(ver(path.join(runs, "evidence-old", "x.md"))), "deny");
+    assert.equal(decision(ver(path.join(runs, "evidence", "x.md"))), "allow");
+  });
+
+  test("implementer: evidence is denied, in any run, with or without worktrees", () => {
+    for (const [p, project] of [
+      [path.join(runs, "evidence", "evidence.json"), main],
+      [path.join(main, "docs", "agents", "runs", "other-2-x", "evidence", "shot.png"), main],
+      [path.join(solo, "docs", "agents", "runs", "abc-1-x", "evidence", "evidence.json"), solo],
+    ]) {
+      const r = impl(p, { cwd: project, project });
+      assert.equal(decision(r), "deny", p);
+      assert.match(reason(r), /is ticket evidence, which only the verifier writes/);
+    }
+    assert.equal(decision(impl(path.join(runs, "brief-notes.md"))), "allow"); // the rest of the notes folder is fine
+  });
+
+  test("implementer: NotebookEdit into acceptance/ is denied", () => {
+    const r = run("implementer-guard.mjs", IMPLEMENTER, { notebook_path: path.join(wt, "acceptance", "x.ipynb") }, { tool: "NotebookEdit" });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /acceptance library/);
+  });
+
+  test("implementer: a relative path is placed from the call's cwd", () => {
+    const r = impl("x.spec.ts", { cwd: path.join(wt, "acceptance") });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /^acceptance\/x\.spec\.ts is in the acceptance library/);
+  });
+
+  test("implementer: file_path and notebook_path naming different files is denied; the same file is judged as usual", () => {
+    const r = run("implementer-guard.mjs", IMPLEMENTER, { file_path: path.join(wt, "src", "a.ts"), notebook_path: path.join(wt, "acceptance", "a.ipynb") });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /names two different files/);
+    const same = path.join(wt, "src", "a.ipynb");
+    assert.equal(decision(run("implementer-guard.mjs", IMPLEMENTER, { file_path: same, notebook_path: same })), "allow");
+  });
+
+  test("implementer: a junction into acceptance/ doesn't get a write through", (t) => {
+    const lib = path.join(wt, "acceptance");
+    const link = path.join(wt, "src-lib");
+    fs.mkdirSync(lib, { recursive: true });
+    try {
+      fs.symlinkSync(lib, link, "junction");
+    } catch {
+      fs.rmSync(lib, { recursive: true, force: true });
+      return t.skip("can't make links here");
+    }
+    try {
+      const r = impl(path.join(link, "refund.spec.ts"));
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /acceptance library/);
+    } finally {
+      fs.rmdirSync(link);
+      fs.rmSync(lib, { recursive: true, force: true });
+    }
+  });
+
+  test("a \\\\?\\ path is the same file: implementer denied, verifier allowed", { skip: win }, () => {
+    const p = `\\\\?\\${path.join(wt, "acceptance", "refund.spec.ts")}`;
+    assert.equal(decision(impl(p)), "deny");
+    assert.equal(decision(ver(p)), "allow");
+    const e = `\\\\?\\${path.join(runs, "evidence", "x.png")}`;
+    assert.equal(decision(impl(e)), "deny");
+    assert.equal(decision(ver(e)), "allow");
+  });
+
+  test("a device or volume path can't be placed, so both deny it", { skip: win }, () => {
+    for (const p of ["\\\\.\\pipe\\x", "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\acceptance\\x.ts"]) {
+      assert.match(reason(impl(p)), /can't place/);
+      assert.match(reason(ver(p)), /can't place/);
+    }
+  });
+
+  test("matching ignores case on Windows", { skip: win }, () => {
+    const shout = (p) => p.toUpperCase();
+    assert.equal(decision(ver(shout(path.join(wt, "acceptance", "a.spec.ts")))), "allow");
+    assert.equal(decision(ver(path.join(wt, "Acceptance", "a.spec.ts"))), "allow");
+    assert.equal(decision(ver(path.join(main, "docs", "agents", "RUNS", "abc-1-x", "Evidence", "x.png"))), "allow");
+    assert.equal(decision(impl(path.join(wt, "ACCEPTANCE", "a.spec.ts"))), "deny");
+    assert.equal(decision(impl(shout(path.join(runs, "evidence", "x.png")))), "deny");
+  });
+
+  test("verifier: git listing no checkouts denies, even for an evidence path", () => {
+    const d = fakeCheckout("fake-no-list-verifier", (dir) => ({
+      "rev-parse": says(path.join(dir, ".git")),
+      worktree: says(""),
+    }));
+    const r = runIn(
+      brokenGit,
+      "verifier-guard.mjs",
+      { agent_type: VERIFIER, tool_name: "Write", tool_input: { file_path: path.join(d, "docs", "agents", "runs", "a-1-x", "evidence", "e.json") }, cwd: d },
+      d,
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /git listed no checkouts/);
+  });
+
+  describe("a custom notesDir", () => {
+    const repoDir = mkrepo("custom-notes");
+    const c = JSON.parse(fs.readFileSync(cfgFile(repoDir), "utf8"));
+    fs.writeFileSync(cfgFile(repoDir), JSON.stringify({ ...c, notesDir: "notes/" }));
+    g(["worktree", "add", "-q", path.join(repoDir, ".claude", "worktrees", "abc-9"), "-b", "feat/abc-9-x"], repoDir);
+    const at = { cwd: repoDir, project: repoDir };
+    test("the verifier writes evidence under it, not under the default", () => {
+      assert.equal(decision(ver(path.join(repoDir, "notes", "runs", "abc-9-x", "evidence", "e.json"), at)), "allow");
+      assert.equal(decision(ver(path.join(repoDir, "docs", "agents", "runs", "abc-9-x", "evidence", "e.json"), at)), "deny");
+    });
+    test("the implementer can't write evidence under it, but may write the rest of it", () => {
+      assert.match(reason(impl(path.join(repoDir, "notes", "runs", "abc-9-x", "evidence", "e.json"), at)), /ticket evidence/);
+      assert.equal(decision(impl(path.join(repoDir, "notes", "runs", "abc-9-x", "mockup.html"), at)), "allow");
+    });
+  });
 });

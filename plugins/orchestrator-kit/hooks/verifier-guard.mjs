@@ -7,17 +7,19 @@
 // acceptance/ folder, files outside the repo. Only the kit's own verifier
 // (agent_type "orchestrator-kit:verifier") is checked. Paths are compared
 // with links resolved, so a junction inside acceptance/ can't lead a write
-// elsewhere.
+// elsewhere, and Windows \\?\ prefixes dropped; a device or volume path,
+// which can't be placed, is denied. These guards only see the file tools: the
+// verifier's stop gate (verifier-stop.mjs) checks what it changed any other
+// way.
 //
 // With no .claude/orchestrator-kit.json in the project folder or above it
 // (not a kit repo) it does nothing. In a kit repo, if it can't tell, it
 // blocks: unreadable hook input, no file path, an orchestrator-kit.json that
 // exists but can't be used, git not giving an answer, or an error in the
 // guard itself is a deny, never an allow.
-import fs from "node:fs";
 import path from "node:path";
 import { ACCEPTANCE_DIR, ConfigError, emitDecision, findConfigRoot, loadConfig, projectRoot, readStdin, VERIFIER } from "./config.mjs";
-import { GitUnknown, inside, mainRoot, worktrees } from "./worktrees.mjs";
+import { GitUnknown, inside, isEvidence, mainRoot, plainPath, realPath, worktrees } from "./worktrees.mjs";
 
 let reason;
 try {
@@ -32,28 +34,6 @@ try {
 }
 if (reason) emitDecision("deny", reason);
 process.exit(0);
-
-// `p` with links resolved: the real path of its deepest folder that exists,
-// plus the rest as given.
-function real(p) {
-  let head = path.resolve(p);
-  const rest = [];
-  for (;;) {
-    try {
-      return path.join(fs.realpathSync.native(head), ...rest);
-    } catch {
-      const up = path.dirname(head);
-      if (up === head) return path.resolve(p);
-      rest.unshift(path.basename(head));
-      head = up;
-    }
-  }
-}
-
-// (A function declaration: decide() runs at the top, before any const here.)
-function same(a, b) {
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
 
 // Why the write is denied, or null to allow it.
 function decide(raw) {
@@ -70,6 +50,8 @@ function decide(raw) {
 
   const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
   if (typeof target !== "string" || !target) return "The verifier guard couldn't tell which file this writes, so it's blocked.";
+  const plain = plainPath(target);
+  if (plain === null) return `The verifier guard can't place ${target} in a folder (a device or volume path), so the write is blocked. Use the file's ordinary absolute path.`;
   const main = mainRoot(root);
   if (!main) return `${root} isn't in a git repo, so the verifier guard can't find the ticket worktrees. The write is blocked.`;
   // The main checkout's config, which is usually the one found above; the one
@@ -79,17 +61,13 @@ function decide(raw) {
   const all = worktrees(main);
   if (!all.length) throw new GitUnknown(main, "git listed no checkouts");
 
-  const abs = real(path.resolve(input.cwd || main, target));
+  const abs = realPath(path.resolve(input.cwd || main, plain));
   // Acceptance scripts, in a ticket worktree.
-  if (all.slice(1).some((wt) => inside(real(path.join(wt, ACCEPTANCE_DIR)), abs))) return null;
+  if (all.slice(1).some((wt) => inside(realPath(path.join(wt, ACCEPTANCE_DIR)), abs))) return null;
   // Evidence: runs/<run>/evidence/<file...> in the main checkout's notes folder.
-  const runs = real(path.join(main, config.notesDir, "runs"));
-  if (inside(runs, abs)) {
-    const parts = path.relative(runs, abs).split(path.sep);
-    if (parts.length >= 3 && same(parts[1], "evidence")) return null;
-  }
+  if (isEvidence(main, config.notesDir, abs)) return null;
 
   const shown = inside(main, abs) ? path.relative(main, abs).split(path.sep).join("/") : abs;
   const notes = config.notesDir.replace(/\\/g, "/").replace(/\/*$/, "/");
-  return `The verifier doesn't write ${shown}. It writes only acceptance scripts (${ACCEPTANCE_DIR}/ in the ticket's worktree) and evidence (${notes}runs/<ticket>-<slug>/evidence/ in the main checkout, by absolute path). If something else needs changing, say so in your report.`;
+  return `The verifier doesn't write ${shown}. It writes only acceptance scripts (${ACCEPTANCE_DIR}/ in a ticket worktree) and evidence (${notes}runs/<ticket>-<slug>/evidence/ in the main checkout, by absolute path). If something else needs changing, say so in your report.`;
 }
