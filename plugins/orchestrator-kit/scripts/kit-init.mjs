@@ -87,6 +87,37 @@ export function guideTemplateFile(f, partial) {
   return partial && f === "features/README.md" ? text.replace(/^- \[Example feature\].*\r?\n/m, "") : text;
 }
 
+// Why the guide's files can't be written where they go, checked before
+// anything is written: a symlink or junction on the way, a file where a
+// folder must be (`features` as a file), or a folder where a file must be.
+export function guideTargetProblems(root) {
+  const problems = new Set();
+  for (const f of guideFiles()) {
+    const rel = `${GUIDE_REL}/${f}`;
+    const target = path.join(root, ...rel.split("/"));
+    const link = findLink(target, root);
+    if (link) {
+      problems.add(`${path.relative(root, link).split(path.sep).join("/")} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
+      continue;
+    }
+    const parts = rel.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      let st = null;
+      try {
+        st = fs.statSync(path.join(root, ...parts.slice(0, i)));
+      } catch {}
+      if (st && !st.isDirectory()) problems.add(`${dir} is a file, but the guide needs a folder there. Move it, then run this again.`);
+    }
+    let st = null;
+    try {
+      st = fs.statSync(target);
+    } catch {}
+    if (st && !st.isFile()) problems.add(`${rel} is a folder, but the guide needs a file there. Move it, then run this again.`);
+  }
+  return [...problems];
+}
+
 // Copies the guide template's files that `root` lacks with `put(rel, text)`;
 // reports through `did`. An existing file is never replaced.
 function copyGuide(root, put, did) {
@@ -353,10 +384,8 @@ function main() {
 
   // --- only the guide's template ----------------------------------------------------
   if (guideOnly) {
-    const links = guideFiles()
-      .map((f) => findLink(abs(`${GUIDE_REL}/${f}`), root))
-      .filter(Boolean);
-    if (links.length) return fail(`Nothing was written: ${path.relative(root, links[0])} is a symlink or junction; the kit never writes through one.`);
+    const targetProblems = guideTargetProblems(root);
+    if (targetProblems.length) return fail(`Nothing was written:\n${targetProblems.map((p) => `  - ${p}`).join("\n")}`);
     const lines = [];
     copyGuide(
       root,
@@ -412,10 +441,11 @@ function main() {
     mode === "just-me"
       ? path.relative(root, path.resolve(root, git(["rev-parse", "--git-path", "info/exclude"], root) ?? ".git/info/exclude")).split(path.sep).join("/")
       : ".gitignore";
-  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel, ...guideFiles().map((f) => `${GUIDE_REL}/${f}`)]) {
+  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel]) {
     const link = findLink(abs(rel), root);
     if (link) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
   }
+  problems.push(...guideTargetProblems(root));
   if (problems.length) {
     console.error(`Nothing was written:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
     return 1;
