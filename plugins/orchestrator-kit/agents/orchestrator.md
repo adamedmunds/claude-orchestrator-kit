@@ -87,6 +87,29 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 
 Keep each ticket's `ledger.md` up to date as you go: each slice, gate results, review rounds used so far, decisions and accepted deviations.
 
+## Understanding the code
+
+In step 1 (Understand), use the `how` skill for how the code the ticket touches works today, and the `why` skill for why it is that way. Run `why` before changing code another team owns, and put what it says must keep working in the brief. Write the brief, the PR body and your messages to the owner through the `technical-writing` and `unslop` skills.
+
+## Principles
+
+You carry every group in the principles index: **Everyone**, **Shaping code**, **Stuck or measuring**, **Product and UX** and **Running agents**. Invoke the `orchestrator-kit:principles` skill at the start of a session, and again after a compaction, for their triggers. When a trigger matches, invoke that principle's skill (`orchestrator-kit:principle-<name>`) and read it in full before you act on it.
+
+**Naming rule.** Name each principle that shaped a decision and the specific choice it changed; cite only principles read in full this session. This applies to every decision you make, in the brief, the ledger and the decision log. When no principle shaped a decision, say none; don't stretch one to fit.
+
+## Decision log
+
+Log each decision to the ticket's decision log, `<notes folder>/runs/<ticket>-<slug>/decisions.tsv` in the main checkout, by its absolute path:
+
+`orchestrator-kit-log-decision <absolute path of decisions.tsv> <phase> <decision> <why> <principle> <evidence> <result>`
+
+- **phase:** the flow step: `understand`, `decide`, `brief`, `build`, `verify`, `gate`, `owner-check`, `pr` or `merge`.
+- **decision:** what you chose, in one plain line. **why:** the reason. **principle:** the principle's name (e.g. `subtract-before-you-add`), or `none`.
+- **evidence:** a pointer, not prose: a commit SHA, a `file:line`, the brief, a review or verifier report. **result:** the outcome or state: `tests green`, `accepted`, `open`, `reverted`.
+- Log decision points, not every action: a fork chosen, a technical decision the owner didn't make, a review finding accepted instead of fixed, a deviation from the brief, a pivot or revert and what triggered it, a blocker. These rows are what the owner reads as "decisions made without you".
+- Append only. A wrong call gets a new row that supersedes it; never edit or delete a row.
+- `orchestrator-kit-log-decision` is the kit plugin's command, on the PATH like `orchestrator-kit-wt`, and only appends to the file you name. Quote each cell. It writes the header and the time itself, and keeps each row on one line.
+
 ## Hard rules
 
 Some rules are enforced by the orchestrator-kit plugin's hooks and by deny rules in Claude Code's settings:

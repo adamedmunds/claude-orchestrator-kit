@@ -111,7 +111,7 @@ describe("skills", () => {
 });
 
 // The principles (design §14): the index skill lists all 24 in the design's
-// groups, each a skill of its own.
+// groups, each a skill of its own; each agent's prompt names its groups.
 const PRINCIPLE_GROUPS = {
   Everyone: [
     "prove-it-works",
@@ -136,6 +136,12 @@ const PRINCIPLE_GROUPS = {
   "Stuck or measuring": ["attack-the-premise", "explain-the-number", "build-the-lever", "outcome-oriented-execution"],
   "Product and UX": ["experience-first", "exhaust-the-design-space"],
   "Running agents": ["guard-the-context-window", "never-block-on-the-human"],
+};
+const AGENT_GROUPS = {
+  orchestrator: Object.keys(PRINCIPLE_GROUPS),
+  implementer: ["Everyone", "Shaping code", "Stuck or measuring"],
+  reviewer: ["Everyone", "Shaping code"],
+  verifier: ["Everyone"],
 };
 
 describe("principles", () => {
@@ -183,6 +189,24 @@ describe("principles", () => {
       assert.match(body, /^The test: .+\?/m);
       assert.ok(body.split(/\n\s*\n/).length >= 5, "still thin");
     });
+  for (const [agent, groups] of Object.entries(AGENT_GROUPS))
+    test(`the ${agent} prompt names its principles groups and the index skill`, () => {
+      const text = fs.readFileSync(path.join(plugin, "agents", `${agent}.md`), "utf8");
+      const section = /^## Principles\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text)?.[1];
+      assert.ok(section, "no ## Principles section");
+      assert.match(section, /`orchestrator-kit:principles`/);
+      for (const g of Object.keys(PRINCIPLE_GROUPS))
+        if (groups.includes(g)) assert.match(section, new RegExp(`\\*\\*${g}\\*\\*`), g);
+        else assert.doesNotMatch(section, new RegExp(`\\*\\*${g}\\*\\*`), `${g} isn't the ${agent}'s`);
+    });
+  test("the orchestrator and the reviewer carry the naming rule; the orchestrator logs with the kit's command", () => {
+    const read = (a) => fs.readFileSync(path.join(plugin, "agents", `${a}.md`), "utf8");
+    for (const a of ["orchestrator", "reviewer"])
+      assert.match(read(a), /Name each principle that shaped a decision and the specific choice it changed; cite only principles read in full this session\./, a);
+    const m = /`(orchestrator-kit-log-decision) <[^`]*decisions\.tsv> <phase> <decision> <why> <principle> <evidence> <result>`/.exec(read("orchestrator"));
+    assert.ok(m, "no decision log command line");
+    assert.ok(fs.existsSync(path.join(plugin, "bin", m[1])));
+  });
 });
 
 // Claude Code puts the plugin's bin/ on the Bash and PowerShell tools' PATH:
