@@ -8,7 +8,7 @@ import { branchOf, fromBashPath, GitUnknown } from "./worktrees.mjs";
  * @param {string} command  the Bash or PowerShell command line
  * @param {string} cwd      where it starts running
  * @param {boolean} ps      true for the PowerShell tool
- * @param {object} config   loaded guard-config.json
+ * @param {object} config   loaded .claude/orchestrator-kit.json
  * @param {number} depth    nesting of `bash -c` / `pwsh -Command` (internal)
  * @param {string} home     the session's folder: a git command whose folder
  *                          can't be known (a variable, or not a checkout) is

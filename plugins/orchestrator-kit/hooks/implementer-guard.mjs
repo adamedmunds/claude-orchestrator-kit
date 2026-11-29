@@ -4,13 +4,15 @@
 // it would land on the protected branch instead of the ticket branch.
 // Allowed in the main checkout: the notes folder (mockups, briefs). With no
 // worktrees, or when the main checkout is on a branch that isn't protected
-// (single-folder work), implementers may work there.
+// (single-folder work), implementers may work there. Only the kit's own
+// implementer (agent_type "orchestrator-kit:implementer") is checked.
 //
-// If it can't tell, it blocks: unreadable hook input, a guard-config.json that
-// exists but can't be used, git not giving an answer, or an error in the
-// guard itself is a deny, never an allow.
+// In a repo without .claude/orchestrator-kit.json (not a kit repo) it does
+// nothing. In a kit repo, if it can't tell, it blocks: unreadable hook input,
+// an orchestrator-kit.json that exists but can't be used, git not giving an
+// answer, or an error in the guard itself is a deny, never an allow.
 import path from "node:path";
-import { ConfigError, emitDecision, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { ConfigError, emitDecision, IMPLEMENTER, isKitRepo, loadConfig, projectRoot, readStdin } from "./config.mjs";
 import { branchOf, GitUnknown, inside, mainRoot, worktrees } from "./worktrees.mjs";
 
 let reason;
@@ -33,13 +35,19 @@ function decide(raw) {
   try {
     input = JSON.parse(raw);
   } catch {}
+  const root = projectRoot(input);
+  if (!isKitRepo(root)) return null; // not a kit repo: nothing to guard
   if (!input || typeof input !== "object" || Array.isArray(input))
     return "The implementer guard couldn't read the hook input, so the edit is blocked. Try it again.";
-  if (input.agent_type !== "implementer") return null;
+  if (input.agent_type !== IMPLEMENTER) return null;
 
-  const main = mainRoot(projectRoot(input));
+  const main = mainRoot(root);
   if (!main) return null; // not in a git repo
-  const { notesDir, protectedBranches } = loadConfig(main);
+  // The main checkout's config, which is usually the project's own file; the
+  // project's if the main checkout has none.
+  const config = loadConfig(main) ?? loadConfig(root);
+  if (!config) return null; // removed since the check above
+  const { notesDir, protectedBranches } = config;
   // Once git has found the main checkout, "not a checkout" or an empty list
   // from the next calls is git contradicting itself: unknown, so block.
   const all = worktrees(main);

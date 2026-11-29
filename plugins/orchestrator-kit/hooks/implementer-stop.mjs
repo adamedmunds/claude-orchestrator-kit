@@ -1,6 +1,7 @@
-// SubagentStop hook (matcher: implementer). Before an implementer may hand
-// work back, the project's verify command (guard-config.json, default
-// `npm run verify`) must pass in the folder it worked in. On failure it is
+// SubagentStop hook (matcher: the kit's implementer, orchestrator-kit:implementer).
+// Before an implementer may hand work back, the project's verify command
+// (.claude/orchestrator-kit.json, default `npm run verify`) must pass in the
+// folder it worked in. On failure it is
 // sent back to fix (a "block" decision on stdout; see sendBack), at most maxVerifyBounces
 // times per agent; after that it may stop and the orchestrator sees the
 // failure when it re-runs verify itself.
@@ -14,13 +15,15 @@
 // report without the line may stop: there's nothing to verify yet, and the
 // orchestrator re-runs verify itself.
 //
-// If the gate itself can't tell (git gives no answer, guard-config.json exists
-// but can't be used, a state file can't be read or written), it sends the
-// implementer back instead of letting it stop, within the same budget.
+// In a repo without .claude/orchestrator-kit.json (not a kit repo) it lets the
+// implementer stop. In a kit repo, if the gate itself can't tell (git gives no
+// answer, orchestrator-kit.json exists but can't be used, a state file can't
+// be read or written), it sends the implementer back instead of letting it
+// stop, within the same budget.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULTS, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { DEFAULTS, IMPLEMENTER, isKitRepo, loadConfig, projectRoot, readStdin } from "./config.mjs";
 import { fromBashPath, GitUnknown, mainRoot, samePath, spawnRetry, worktrees } from "./worktrees.mjs";
 
 const STDERR_LINES = 40; // tail of verify's stderr shown in the bounce message
@@ -41,6 +44,11 @@ try {
 // continuing. CLAUDE_PROJECT_DIR is the main checkout, even for agents working
 // in a worktree.
 const root = projectRoot(input);
+if (!isKitRepo(root)) process.exit(0); // not a kit repo: let it stop
+// The matcher only sends the kit's implementer here; a hook input naming some
+// other agent (a bare "implementer" from a project's own copy, say) isn't
+// the kit's to gate.
+if (typeof input.agent_type === "string" && input.agent_type !== IMPLEMENTER) process.exit(0);
 const id = input.agent_id ? String(input.agent_id).replace(/[^\w-]/g, "") : null;
 const slug = path.resolve(root).replace(/[^a-zA-Z0-9]/g, "-").slice(-40);
 const counterFile = id ? path.join(os.tmpdir(), `orch-kit-bounces-${slug}-${id}`) : null;
@@ -57,7 +65,7 @@ try {
 }
 
 // Any unexpected error in the gate (reading or writing its state files, an
-// unreadable guard-config.json) sends the implementer back rather than letting
+// unreadable orchestrator-kit.json) sends the implementer back rather than letting
 // it stop unverified. Still bounded: it counts against the same budget, and if
 // the counter itself can't be used, Claude Code's own loop guard
 // (stop_hook_active) stops it bouncing forever. A BLOCKED report without a
@@ -117,7 +125,7 @@ function gate() {
   // even when git fails below. If the config can't be used, keep the default
   // for now: loadConfig(main) below throws again and that bounces.
   try {
-    maxBounces = loadConfig(root).maxVerifyBounces;
+    maxBounces = loadConfig(root)?.maxVerifyBounces ?? maxBounces;
   } catch {}
   const counted = counterFile
     ? Number(fs.existsSync(counterFile) ? fs.readFileSync(counterFile, "utf8") : 0) || 0
@@ -170,10 +178,11 @@ function gate() {
     );
   }
 
-  // The main checkout's config (usually the same file as above). Throws
-  // ConfigError on a file that can't be used; loadConfig has checked that
-  // maxVerifyBounces is a whole number.
-  const config = loadConfig(main);
+  // The main checkout's config (usually the same file as above; the project's
+  // if the main checkout has none). Throws ConfigError on a file that can't be
+  // used; loadConfig has checked that maxVerifyBounces is a whole number.
+  const config = loadConfig(main) ?? loadConfig(root);
+  if (!config) pass(); // removed since the check at the start: not a kit repo
   maxBounces = config.maxVerifyBounces;
 
   let dir;

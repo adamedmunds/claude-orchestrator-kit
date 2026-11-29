@@ -1,10 +1,36 @@
 // Shared config loader for the orchestrator-kit hooks.
-// Reads .claude/hooks/guard-config.json from the project; missing keys fall
-// back to the defaults below, so a partial file (or no file) is fine. A file
-// that exists but isn't valid JSON, or a known key with a value of the wrong
-// type, is an error, never "use the defaults".
+// Reads .claude/orchestrator-kit.json from the project. Its presence is what
+// switches the kit on for a repo: without it the repo isn't a kit repo, and
+// every hook allows or does nothing (the plugin's hooks run in every repo).
+// In a file that exists, missing keys fall back to the defaults below, so a
+// partial file is fine. A file that exists but isn't valid JSON, or a known
+// key with a value of the wrong type, is an error, never "use the defaults".
 import fs from "node:fs";
 import path from "node:path";
+
+// The kit's agents as hooks see them: plugin agents are namespaced
+// (<plugin>:<agent>) in agent_type, for the main session and subagents alike.
+// A bare "orchestrator" or "implementer" is some other agent (a project's own
+// copy, say), not the kit's.
+export const PLUGIN = "orchestrator-kit";
+export const ORCHESTRATOR = `${PLUGIN}:orchestrator`;
+export const IMPLEMENTER = `${PLUGIN}:implementer`;
+
+// The config file, relative to the project root.
+export const CONFIG_FILE = path.join(".claude", "orchestrator-kit.json");
+export const configPath = (root) => path.join(root, CONFIG_FILE);
+
+// Whether the repo has opted into the kit: its config file exists. Anything
+// but "not there" (a permissions error, say) counts as there, so loadConfig
+// then fails closed on it instead of the hooks going quiet.
+export function isKitRepo(root) {
+  try {
+    fs.statSync(configPath(root));
+    return true;
+  } catch (e) {
+    return !(e.code === "ENOENT" || e.code === "ENOTDIR");
+  }
+}
 
 export const DEFAULTS = {
   notesDir: "docs/agents/",
@@ -26,14 +52,14 @@ export function projectRoot(input) {
   return process.env.CLAUDE_PROJECT_DIR || input?.cwd || process.cwd();
 }
 
-// Thrown when guard-config.json exists but can't be used (unreadable, invalid
+// Thrown when orchestrator-kit.json exists but can't be used (unreadable, invalid
 // JSON, not an object, a known key with a value of the wrong type). The guards
 // deny on it: falling back to the defaults, or reading `null` as "no protected
 // branches", would quietly drop the project's own rules.
 export class ConfigError extends Error {
   constructor(file, reason) {
     super(
-      `guard-config.json can't be used (${reason}), so the hooks can't tell what's allowed. Fix ${file} (it must be a plain JSON object, no comments); a missing file uses the defaults, and so does a missing key.`,
+      `orchestrator-kit.json can't be used (${reason}), so the hooks can't tell what's allowed. Fix ${file} (it must be a plain JSON object, no comments); a missing key uses its default.`,
     );
     this.file = file;
     this.reason = reason;
@@ -82,15 +108,16 @@ function shown(v) {
   return s.length > 60 ? `${s.slice(0, 57)}...` : s;
 }
 
-// The project's config over the defaults. No file: defaults only. A file that
-// exists but can't be used: throws ConfigError.
+// The project's config over the defaults. No file: null (not a kit repo; the
+// hooks allow or do nothing). A file that exists but can't be used: throws
+// ConfigError.
 export function loadConfig(root) {
-  const file = path.join(root, ".claude", "hooks", "guard-config.json");
+  const file = configPath(root);
   let text;
   try {
     text = fs.readFileSync(file, "utf8");
   } catch (e) {
-    if (e.code === "ENOENT" || e.code === "ENOTDIR") return loadFrom({});
+    if (e.code === "ENOENT" || e.code === "ENOTDIR") return null;
     throw new ConfigError(file, e.code ?? e.message);
   }
   let user;

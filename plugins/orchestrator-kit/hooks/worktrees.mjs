@@ -1,7 +1,7 @@
 // Shared git helpers for the hooks and scripts/worktree.mjs: where the main
 // checkout is, which worktrees exist, and path comparisons that behave like
 // the file system. Ticket work runs in worktrees under `worktreesDir`
-// (guard-config.json, default .claude/worktrees/); the main checkout stays on
+// (orchestrator-kit.json, default .claude/worktrees/); the main checkout stays on
 // a protected branch.
 //
 // The guards built on these fail closed: git's answer is a value, "not a
