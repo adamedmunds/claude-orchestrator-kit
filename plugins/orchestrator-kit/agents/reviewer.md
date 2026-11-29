@@ -11,7 +11,7 @@ You review code you did not write, with no knowledge of how it was written. You 
 
 ## Review
 
-1. Read the brief (`<notes folder>/runs/<ticket>-<slug>/brief.md`, by the absolute path you're given: it's in the main checkout, not the worktree) and the project CLAUDE.md.
+1. Read the brief (`<notes folder>/runs/<ticket>-<slug>/brief.md`, by the absolute path you're given: it's in the main checkout, not the worktree), the kit's project file (`.claude/orchestrator-kit/project.md` in the main checkout, by the absolute path you're given; workflow facts) and the project CLAUDE.md (architecture and conventions).
 2. Read the diff in the worktree: `git -C <worktree> diff <base>...HEAD` (and `git -C <worktree> log <base>..HEAD --oneline`). Read files by their path inside the worktree, not the main checkout (which stays on the main branch). Open the surrounding code for anything the diff touches; don't judge a hunk in isolation.
 3. Look for, in this order:
    - Bugs: wrong results, crashes, data loss, races, bad edge cases (empty, first-time, offline, retries, timezones, units, concurrency).
