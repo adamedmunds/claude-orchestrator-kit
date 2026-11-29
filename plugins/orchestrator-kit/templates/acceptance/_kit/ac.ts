@@ -15,15 +15,18 @@
 //   - shows `label` in a banner along the bottom of the page, so the
 //     recording says which item is being checked. The banner ignores the
 //     mouse (pointer-events: none), sits outside the page's layout (position:
-//     fixed), and lives in a closed shadow root, so the page's own locators
-//     and text never see it. It comes back after a navigation, goes when the
+//     fixed), and lives in a closed shadow root on its own element
+//     (<orchestrator-kit-ac-banner>), so the page's own locators and text
+//     never see it. It comes back after a navigation, goes when the
 //     step passes, and turns red (and stays) when it fails;
 //   - records the step's start and end, in ms from the start of the page's
-//     video, and whether it passed.
+//     video, and whether it passed. A step fails when fn throws or when an
+//     expect.soft inside it fails (the test goes on, the step is marked
+//     failed with that error).
 // After each test, `acceptance-results.json` is written next to its video in
 // the test's output folder (acceptance/.results/test-output/<test>/):
 //   { title, titlePath, file, tags, status, error?, retry, startedAt,
-//     videoStartedAt, video,          // video: relative to this file
+//     videoStartedAt, video,          // video: relative to this file; null if there's no video file
 //     steps: [{ label, startMs, endMs, status: "passed" | "failed" | "interrupted", error? }] }
 // Times are from when the page was opened, which is when its video starts
 // (to within a few tens of ms).
@@ -41,7 +44,9 @@ type Record = { steps: Step[]; firstPage: Page | null; startedAt: number };
 type PageState = { videoStart: number; label: string | null };
 
 const HOLD_MS = Math.max(0, Number(process.env.ACCEPTANCE_BANNER_MS ?? 600) || 0);
-const HOST_ID = "orchestrator-kit-ac-banner";
+// The banner host's own element name, so no div, id or class selector of the
+// page's can match it.
+const HOST_TAG = "orchestrator-kit-ac-banner";
 const RESULTS = "acceptance-results.json";
 
 const records = new WeakMap<TestInfo, Record>();
@@ -69,7 +74,8 @@ export const test = base.extend<{ acResults: Record }>({
 
 // Runs `fn` as the step `label`, with the banner shown on `page`.
 export async function ac<T>(page: Page, label: string, fn: () => Promise<T> | T): Promise<T> {
-  const record = records.get(test.info());
+  const info = test.info();
+  const record = records.get(info);
   if (!record) throw new Error('ac() needs the kit\'s test: import { test, expect, ac } from "../_kit/ac" instead of "@playwright/test".');
   const state = watch(page);
   record.firstPage ??= page;
@@ -79,13 +85,20 @@ export async function ac<T>(page: Page, label: string, fn: () => Promise<T> | T)
     state.label = label;
     await banner(page, label, false);
     if (HOLD_MS) await page.waitForTimeout(HOLD_MS);
+    // An expect.soft that fails doesn't throw: it adds to the test's errors.
+    const errorsBefore = info.errors.length;
     try {
       const out = await fn();
-      step.status = "passed";
+      const soft = info.errors.slice(errorsBefore);
+      if (soft.length) {
+        step.status = "failed";
+        step.error = soft.map(firstLine).join("; ");
+        await banner(page, `FAILED  ${label}`, true);
+      } else step.status = "passed";
       return out;
     } catch (e) {
       step.status = "failed";
-      step.error = firstLine(e);
+      step.error = [...info.errors.slice(errorsBefore).map(firstLine), firstLine(e)].join("; ");
       await banner(page, `FAILED  ${label}`, true);
       throw e;
     } finally {
@@ -117,11 +130,10 @@ function watch(page: Page): PageState {
 async function banner(page: Page, text: string | null, failed: boolean): Promise<void> {
   try {
     await page.evaluate(
-      async ([id, text, failed]) => {
-        document.getElementById(id)?.remove();
+      async ([tag, text, failed]) => {
+        for (const old of Array.from(document.getElementsByTagName(tag))) old.remove();
         if (text === null) return;
-        const host = document.createElement("div");
-        host.id = id;
+        const host = document.createElement(tag);
         host.setAttribute("aria-hidden", "true");
         // Styles through the CSSOM, which a page's CSP doesn't block.
         host.style.cssText =
@@ -150,7 +162,7 @@ async function banner(page: Page, text: string | null, failed: boolean): Promise
           setTimeout(r, 100);
         });
       },
-      [HOST_ID, text, failed] as const,
+      [HOST_TAG, text, failed] as const,
     );
   } catch {}
 }
@@ -166,9 +178,9 @@ function writeResults(testInfo: TestInfo, record: Record): void {
   const dir = path.dirname(file);
   const posix = (p: string) => p.split(path.sep).join("/");
   const videos = testInfo.attachments.filter((a) => a.name === "video" && a.path).map((a) => a.path as string);
-  // The first page's video, as the runner saved it (video.webm, if it
-  // wasn't saved yet when this runs).
-  const video = videos[0] ?? (record.firstPage ? path.join(dir, "video.webm") : null);
+  // The first page's video, as the runner saved it; null when there's no
+  // such file (no page, or video off).
+  const video = [...videos, path.join(dir, "video.webm")].find((v) => fs.existsSync(v)) ?? null;
   const state = record.firstPage ? pages.get(record.firstPage) : undefined;
   const result = {
     title: testInfo.title,
