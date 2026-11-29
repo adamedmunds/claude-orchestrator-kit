@@ -706,6 +706,26 @@ describe("not a kit repo (no .claude/orchestrator-kit.json): every hook does not
     });
   for (const file of ["orchestrator-guard.mjs", "implementer-guard.mjs", "command-guard.mjs", "implementer-stop.mjs"])
     test(`${file}: unreadable hook input`, () => silent(runIn(noGit, file, "{", nokit)));
+  // No config anywhere above the project folder either.
+  for (const [label, project] of [
+    ["ticket worktree", nokitWt],
+    ["subfolder", path.join(nokit, "scripts")],
+  ])
+    test(`CLAUDE_PROJECT_DIR is a ${label}: every hook still does nothing`, () => {
+      const env = { CLAUDE_PROJECT_DIR: project };
+      const at = { cwd: project };
+      silent(runHook("orchestrator-guard.mjs", { ...at, agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: src } }, env));
+      silent(runHook("implementer-guard.mjs", { ...at, agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: src } }, env));
+      for (const command of [`git -C ${fwd(nokit)} commit -m x`, "gh pr merge 1 --squash", "npx supabase db push"])
+        silent(runHook("command-guard.mjs", { ...at, tool_name: "Bash", tool_input: { command } }, env));
+      silent(
+        runHook(
+          "implementer-stop.mjs",
+          { ...at, agent_type: IMPLEMENTER, agent_id: `nokit-${label.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${nokitWt}` },
+          env,
+        ),
+      );
+    });
   test("the worktree script refuses to run", () => {
     const r = spawn(process.execPath, [path.join(plugin, "scripts", "worktree.mjs"), "list"], { cwd: nokit, encoding: "utf8" });
     assert.equal(r.status, 1);
@@ -752,6 +772,115 @@ describe("bare agent names aren't the kit's agents", () => {
       assert.equal(stop("implementer"), "stop");
       assert.equal(stop(IMPLEMENTER), "block");
     }));
+});
+
+// A session can start in a ticket worktree (`claude -w`, or cd'ing there) or
+// a subfolder, so CLAUDE_PROJECT_DIR isn't always the main checkout. The
+// config is found by walking up from it. In the design's default "just for
+// me" mode the config is gitignored, so only the main checkout has it: a
+// session in a worktree must still be guarded by it.
+describe("config found above the project folder (worktree or subfolder sessions)", () => {
+  const gi = mkrepo("gitignored-config", { config: false });
+  fs.writeFileSync(path.join(gi, ".gitignore"), [".claude/orchestrator-kit.json", ".claude/worktrees/", ""].join(NL));
+  g(["add", ".gitignore"], gi);
+  g(["commit", "-qm", "ignore the kit config"], gi);
+  const c = JSON.parse(fs.readFileSync(exampleConfig, "utf8"));
+  fs.writeFileSync(cfgFile(gi), JSON.stringify({ ...c, verifyCommand: "node scripts/verify.mjs" }));
+  const giWt = path.join(gi, ".claude", "worktrees", "abc-5");
+  g(["worktree", "add", "-q", giWt, "-b", "feat/abc-5-x"], gi);
+  const giSub = path.join(gi, "src");
+  fs.mkdirSync(giSub);
+  test("the worktree has no config of its own", () => assert.equal(fs.existsSync(cfgFile(giWt)), false));
+
+  for (const [label, project] of [
+    ["ticket worktree", giWt],
+    ["subfolder", giSub],
+  ])
+    describe(`CLAUDE_PROJECT_DIR is a ${label}`, () => {
+      const env = { CLAUDE_PROJECT_DIR: project };
+      const cmd = (command) =>
+        runHook("command-guard.mjs", { agent_type: ORCHESTRATOR, tool_name: "Bash", tool_input: { command }, cwd: project }, env);
+      const edit = (file, agent_type, file_path) =>
+        runHook(file, { agent_type, tool_name: "Edit", tool_input: { file_path }, cwd: project }, env);
+      for (const command of ["npx supabase db push", `git -C ${fwd(gi)} commit -m x`, `cd ${fwd(gi)} && git commit -m x`, "gh pr merge 1 --squash"])
+        test(`command guard denies ${command.replace(fwd(gi), "<main>")}`, () => assert.equal(decision(cmd(command)), "deny"));
+      test("command guard still asks for a merge", () => assert.equal(decision(cmd("gh pr merge 1 --merge")), "ask"));
+      test("orchestrator guard: code is denied, the main checkout's notes folder is allowed", () => {
+        const r = edit("orchestrator-guard.mjs", ORCHESTRATOR, path.join(gi, "src", "a.ts"));
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /doesn't edit/);
+        assert.equal(decision(edit("orchestrator-guard.mjs", ORCHESTRATOR, path.join(gi, "docs", "agents", "b.md"))), "allow");
+      });
+      test("implementer guard: an edit of the main checkout is denied", () => {
+        const r = edit("implementer-guard.mjs", IMPLEMENTER, path.join(gi, "src", "a.ts"));
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /is in the main checkout/);
+        assert.equal(decision(edit("implementer-guard.mjs", IMPLEMENTER, path.join(giWt, "src", "a.ts"))), "allow");
+      });
+      test("stop gate: runs verify in the named worktree and sends back on failure", () => {
+        fs.writeFileSync(path.join(giWt, "FAIL"), "boom in the worktree");
+        try {
+          const r = runHook(
+            "implementer-stop.mjs",
+            { agent_type: IMPLEMENTER, agent_id: `gi-${label.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${giWt}`, cwd: project },
+            env,
+          );
+          assert.equal(gate(r), "block");
+          assert.match(gateReason(r), /failed in .*abc-5[\s\S]*boom in the worktree/);
+        } finally {
+          fs.rmSync(path.join(giWt, "FAIL"));
+        }
+      });
+    });
+
+  // When the main checkout and the worktree's branch both have a config, the
+  // implementer guard and stop gate use the main checkout's, as the legacy
+  // hooks did: a ticket branch can't loosen its own checks.
+  test("the main checkout's config wins over a ticket branch's own copy", () => {
+    const d = mkrepo("diverged-config");
+    const dWt = path.join(d, ".claude", "worktrees", "abc-6");
+    g(["worktree", "add", "-q", dWt, "-b", "feat/abc-6-x"], d);
+    fs.writeFileSync(cfgFile(dWt), JSON.stringify({ protectedBranches: [], verifyCommand: 'node -e "process.exit(0)"' }));
+    g(["commit", "-qam", "loosen the checks"], dWt);
+    const env = { CLAUDE_PROJECT_DIR: dWt };
+    const r = runHook("implementer-guard.mjs", { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: dWt }, env);
+    assert.equal(decision(r), "deny");
+    fs.writeFileSync(path.join(dWt, "FAIL"), "");
+    try {
+      const s = runHook("implementer-stop.mjs", { agent_type: IMPLEMENTER, agent_id: `div-${process.pid}`, last_assistant_message: `WORKTREE: ${dWt}`, cwd: dWt }, env);
+      assert.equal(gate(s), "block");
+    } finally {
+      fs.rmSync(path.join(dWt, "FAIL"));
+    }
+  });
+  // And when only the ticket branch has a config (the kit is being set up in
+  // that ticket), a session there is guarded by it.
+  test("a config only on the ticket branch still guards a session there", () => {
+    const d = mkrepo("branch-only-config", { config: false });
+    const dWt = path.join(d, ".claude", "worktrees", "abc-7");
+    g(["worktree", "add", "-q", dWt, "-b", "feat/abc-7-x"], d);
+    fs.mkdirSync(path.join(dWt, ".claude"), { recursive: true });
+    fs.copyFileSync(exampleConfig, cfgFile(dWt));
+    const env = { CLAUDE_PROJECT_DIR: dWt };
+    const r = runHook("implementer-guard.mjs", { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: path.join(d, "src", "a.ts") }, cwd: dWt }, env);
+    assert.equal(decision(r), "deny");
+  });
+  // ~/.claude is Claude Code's user folder, not a project's: a config there
+  // doesn't make every folder under home a kit repo.
+  test("a config in the home folder's .claude is ignored", () => {
+    const home = path.join(tmp, "fake-home");
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.copyFileSync(exampleConfig, cfgFile(home));
+    const project = path.join(home, "code", "some-repo");
+    fs.mkdirSync(project, { recursive: true });
+    g(["init", "-q", "-b", "main"], project);
+    const r = runHook(
+      "command-guard.mjs",
+      { tool_name: "Bash", tool_input: { command: "git commit -m x" }, cwd: project },
+      { CLAUDE_PROJECT_DIR: project, HOME: home, USERPROFILE: home },
+    );
+    silent(r);
+  });
 });
 
 describe("command guard: if it can't tell, it blocks", () => {

@@ -15,15 +15,15 @@
 // report without the line may stop: there's nothing to verify yet, and the
 // orchestrator re-runs verify itself.
 //
-// In a repo without .claude/orchestrator-kit.json (not a kit repo) it lets the
-// implementer stop. In a kit repo, if the gate itself can't tell (git gives no
+// With no .claude/orchestrator-kit.json in the project folder or above it
+// (not a kit repo) it lets the implementer stop. In a kit repo, if the gate itself can't tell (git gives no
 // answer, orchestrator-kit.json exists but can't be used, a state file can't
 // be read or written), it sends the implementer back instead of letting it
 // stop, within the same budget.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULTS, IMPLEMENTER, isKitRepo, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { DEFAULTS, findConfigRoot, IMPLEMENTER, loadConfig, projectRoot, readStdin } from "./config.mjs";
 import { fromBashPath, GitUnknown, mainRoot, samePath, spawnRetry, worktrees } from "./worktrees.mjs";
 
 const STDERR_LINES = 40; // tail of verify's stderr shown in the bounce message
@@ -44,7 +44,8 @@ try {
 // continuing. CLAUDE_PROJECT_DIR is the main checkout, even for agents working
 // in a worktree.
 const root = projectRoot(input);
-if (!isKitRepo(root)) process.exit(0); // not a kit repo: let it stop
+const kitRoot = findConfigRoot(root);
+if (!kitRoot) process.exit(0); // not a kit repo: let it stop
 // The matcher only sends the kit's implementer here; a hook input naming some
 // other agent (a bare "implementer" from a project's own copy, say) isn't
 // the kit's to gate.
@@ -121,11 +122,11 @@ function sendBack(reason) {
 }
 
 function gate() {
-  // The budget first, from the project folder, so a configured budget holds
+  // The budget first, from the config found above, so a configured budget holds
   // even when git fails below. If the config can't be used, keep the default
   // for now: loadConfig(main) below throws again and that bounces.
   try {
-    maxBounces = loadConfig(root)?.maxVerifyBounces ?? maxBounces;
+    maxBounces = loadConfig(kitRoot)?.maxVerifyBounces ?? maxBounces;
   } catch {}
   const counted = counterFile
     ? Number(fs.existsSync(counterFile) ? fs.readFileSync(counterFile, "utf8") : 0) || 0
@@ -178,10 +179,11 @@ function gate() {
     );
   }
 
-  // The main checkout's config (usually the same file as above; the project's
-  // if the main checkout has none). Throws ConfigError on a file that can't be
-  // used; loadConfig has checked that maxVerifyBounces is a whole number.
-  const config = loadConfig(main) ?? loadConfig(root);
+  // The main checkout's config (usually the same file as above; the one found
+  // above if the main checkout has none). Throws ConfigError on a file that
+  // can't be used; loadConfig has checked that maxVerifyBounces is a whole
+  // number.
+  const config = loadConfig(main) ?? loadConfig(kitRoot);
   if (!config) pass(); // removed since the check at the start: not a kit repo
   maxBounces = config.maxVerifyBounces;
 

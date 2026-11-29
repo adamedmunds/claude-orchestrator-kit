@@ -1,5 +1,6 @@
 // PreToolUse hook (Bash|PowerShell). Enforces the project's "never" rules for
-// every session and agent, from .claude/orchestrator-kit.json:
+// every session and agent, from .claude/orchestrator-kit.json (in the project
+// folder or the nearest folder above it that has one):
 //   - blockedCommands: e.g. `supabase db push`, also via npx/npm exec/bunx/pnpm dlx
 //   - protectedBranches: no push to them (explicit refspec, HEAD/@ or a $(...)
 //     branch while on one, --all/--mirror, or a bare push while on one), and
@@ -23,13 +24,13 @@
 // word, so commit messages, PR bodies and echo text that mention these
 // commands pass. This guards against accidents, not deliberate obfuscation.
 //
-// In a repo without .claude/orchestrator-kit.json (not a kit repo) it does
-// nothing. In a kit repo, if it can't tell, it blocks: unreadable hook input,
+// With no .claude/orchestrator-kit.json in the project folder or above it
+// (not a kit repo) it does nothing. In a kit repo, if it can't tell, it blocks: unreadable hook input,
 // an orchestrator-kit.json that exists but can't be used, git not giving an
 // answer where the branch matters, or an error in the guard itself is a deny,
 // never an allow.
 import { check } from "./command-rules.mjs";
-import { ConfigError, emitDecision, isKitRepo, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { ConfigError, emitDecision, findConfigRoot, loadConfig, projectRoot, readStdin } from "./config.mjs";
 
 let verdict;
 try {
@@ -39,7 +40,8 @@ try {
     input = JSON.parse(raw);
   } catch {}
   const root = projectRoot(input);
-  const config = isKitRepo(root) ? loadConfig(root) : null; // null: not a kit repo
+  const kitRoot = findConfigRoot(root);
+  const config = kitRoot ? loadConfig(kitRoot) : null; // null: not a kit repo
   if (!config) {
     // nothing to guard
   } else if (!input || typeof input !== "object" || Array.isArray(input)) {

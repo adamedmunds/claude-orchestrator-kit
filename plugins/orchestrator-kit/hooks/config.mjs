@@ -1,11 +1,13 @@
 // Shared config loader for the orchestrator-kit hooks.
-// Reads .claude/orchestrator-kit.json from the project. Its presence is what
-// switches the kit on for a repo: without it the repo isn't a kit repo, and
+// Reads .claude/orchestrator-kit.json, found in the project folder or the
+// nearest folder above it that has one (see findConfigRoot). Its presence is
+// what switches the kit on: with none, the folder isn't in a kit repo, and
 // every hook allows or does nothing (the plugin's hooks run in every repo).
 // In a file that exists, missing keys fall back to the defaults below, so a
 // partial file is fine. A file that exists but isn't valid JSON, or a known
 // key with a value of the wrong type, is an error, never "use the defaults".
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 // The kit's agents as hooks see them: plugin agents are namespaced
@@ -20,15 +22,28 @@ export const IMPLEMENTER = `${PLUGIN}:implementer`;
 export const CONFIG_FILE = path.join(".claude", "orchestrator-kit.json");
 export const configPath = (root) => path.join(root, CONFIG_FILE);
 
-// Whether the repo has opted into the kit: its config file exists. Anything
-// but "not there" (a permissions error, say) counts as there, so loadConfig
-// then fails closed on it instead of the hooks going quiet.
-export function isKitRepo(root) {
-  try {
-    fs.statSync(configPath(root));
-    return true;
-  } catch (e) {
-    return !(e.code === "ENOENT" || e.code === "ENOTDIR");
+// The folder whose .claude/orchestrator-kit.json applies to `start`: `start`
+// itself or the nearest folder above it that has one, or null when none does
+// (not a kit repo). Walking up matters: a session can start in a ticket
+// worktree (they live inside the main checkout, under worktreesDir) or in a
+// subfolder, and a gitignored config, or one not yet on the base branch,
+// exists only in the main checkout. No git call, so a broken git can't sway
+// it. Anything but "not there" (a permissions error, say) counts as there, so
+// loadConfig then fails closed on it instead of the hooks going quiet. The
+// home folder is skipped: ~/.claude is Claude Code's user folder, not a
+// project's.
+export function findConfigRoot(start) {
+  const home = path.resolve(os.homedir());
+  for (let dir = path.resolve(start); ; dir = path.dirname(dir)) {
+    if (dir !== home) {
+      try {
+        fs.statSync(configPath(dir));
+        return dir;
+      } catch (e) {
+        if (!(e.code === "ENOENT" || e.code === "ENOTDIR")) return dir;
+      }
+    }
+    if (path.dirname(dir) === dir) return null;
   }
 }
 
