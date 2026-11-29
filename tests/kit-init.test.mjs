@@ -34,7 +34,7 @@ const status = (dir) =>
     .sort();
 const SUPERPOWERS = "superpowers@claude-plugins-official";
 // What kit-init adds for the acceptance library.
-const ACC = ["acceptance/_kit/ac.ts", "acceptance/playwright.config.ts"];
+const ACC = ["acceptance/.gitignore", "acceptance/_kit/ac.ts", "acceptance/playwright.config.ts"];
 const ACC_SCRIPT = '"acceptance": "playwright test --config acceptance/playwright.config.ts"';
 const tpl = (f) => fs.readFileSync(path.join(plugin, "templates", f), "utf8");
 const setPkg = (dir, text) => fs.writeFileSync(path.join(dir, "package.json"), text);
@@ -98,7 +98,7 @@ describe("kit-init: just-me", () => {
   test("the local-only files go in .git/info/exclude; .gitignore is byte-identical", () => {
     assert.ok(exclude(dir).startsWith(excludeBefore));
     const added = exclude(dir).slice(excludeBefore.length).split("\n").filter((l) => l && !l.startsWith("#"));
-    assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/", "/acceptance/.results/"]);
+    assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/"]);
     assert.ok(before[".gitignore"].equals(fs.readFileSync(path.join(dir, ".gitignore"))));
   });
   test("git sees only what's meant to be committed", () =>
@@ -140,9 +140,9 @@ describe("kit-init: whole-repo", () => {
       removed: [],
       changed: [".gitignore", "package.json"],
     }));
-  test(".gitignore gets the notes and worktrees folders, and the acceptance output", () => {
+  test(".gitignore gets the notes and worktrees folders", () => {
     const gi = read(dir, ".gitignore");
-    assert.deepEqual(inserted(before[".gitignore"].toString(), gi).filter((l) => l && !l.startsWith("#")), ["/docs/agents/", "/.claude/worktrees/", "/acceptance/.results/"]);
+    assert.deepEqual(inserted(before[".gitignore"].toString(), gi).filter((l) => l && !l.startsWith("#")), ["/docs/agents/", "/.claude/worktrees/"]);
   });
   test(".git/info/exclude is never touched, also on a re-run", () => {
     assert.equal(exclude(dir), excludeBefore);
@@ -322,6 +322,7 @@ describe("kit-init: safety", () => {
     const r = init(dir);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /Nothing was written[\s\S]*\.claude is a symlink or junction/);
+    assert.equal(r.stderr.split("is a symlink or junction").length - 1, 1, "the link is reported once");
     assert.deepEqual(fs.readdirSync(elsewhere), []);
     fs.rmdirSync(path.join(dir, ".claude")); // removes the junction, not its target
     assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
@@ -342,7 +343,7 @@ describe("kit-init: safety", () => {
     const r = init(dir, "--mode", "whole-repo");
     ok(r);
     // (.gitignore has uncommitted changes, so git can't restore it: backed up.)
-    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/, \/acceptance\/\.results\/; old file kept as \.gitignore\.bak-/m);
+    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/; old file kept as \.gitignore\.bak-/m);
     assert.doesNotMatch(read(dir, ".gitignore"), /worktrees/);
     assert.match(init(dir, "--mode", "whole-repo").stdout, /^ {2}skipped +\.gitignore \(already ignores/m);
   });
@@ -563,7 +564,9 @@ describe("kit-init: the acceptance library", () => {
     const r = init(dir);
     ok(r);
     for (const f of ACC) assert.equal(read(dir, f), tpl(f), f);
-    assert.match(r.stdout, /^ {2}wrote +acceptance\/ \(added _kit\/ac\.ts, playwright\.config\.ts\)$/m);
+    assert.match(r.stdout, /^ {2}wrote +acceptance\/ \(added \.gitignore, _kit\/ac\.ts, playwright\.config\.ts\)$/m);
+    assert.match(r.stdout, /Keep acceptance\/ out of the unit test runner's and the linter's globs/);
+    assert.match(read(dir, "acceptance/.gitignore"), /^\.results\/$/m);
     assert.match(r.stdout, /Acceptance library: install its tools with `npm i -D @playwright\/test` then `npx playwright install chromium`, and commit acceptance\//);
     assert.equal(json(dir, "package.json").scripts.acceptance, "playwright test --config acceptance/playwright.config.ts");
   });
@@ -577,11 +580,11 @@ describe("kit-init: the acceptance library", () => {
     fs.writeFileSync(path.join(dir, "acceptance", "refunds", "refund.spec.ts"), "// a check\n");
     const r = init(dir, "--force");
     ok(r);
-    assert.match(r.stdout, /^ {2}updated +acceptance\/ \(added playwright\.config\.ts; kept _kit\/ac\.ts\)$/m);
+    assert.match(r.stdout, /^ {2}updated +acceptance\/ \(added playwright\.config\.ts; kept \.gitignore, _kit\/ac\.ts\)$/m);
     assert.equal(read(dir, "acceptance/_kit/ac.ts"), "// mine\n");
     assert.equal(read(dir, "acceptance/refunds/refund.spec.ts"), "// a check\n");
     assert.equal(read(dir, "acceptance/playwright.config.ts"), tpl("acceptance/playwright.config.ts"));
-    assert.match(init(dir).stdout, /^ {2}skipped +acceptance\/ \(has _kit\/ac\.ts, playwright\.config\.ts; kept\)$/m);
+    assert.match(init(dir).stdout, /^ {2}skipped +acceptance\/ \(has \.gitignore, _kit\/ac\.ts, playwright\.config\.ts; kept\)$/m);
   });
 
   test("a repo's own acceptance script is kept, with a note", () => {
@@ -620,8 +623,18 @@ describe("kit-init: the acceptance library", () => {
     commitAll(dir);
     const r = init(dir, "--mode", "whole-repo");
     ok(r);
-    assert.match(r.stdout, /^WARNING: \.gitignore ignores .*git add -f .*acceptance\/_kit\/ac\.ts acceptance\/playwright\.config\.ts$/m);
+    assert.match(r.stdout, /^WARNING: \.gitignore ignores .*git add -f .*acceptance\/\.gitignore acceptance\/_kit\/ac\.ts acceptance\/playwright\.config\.ts$/m);
   });
+
+  for (const mode of ["just-me", "whole-repo"])
+    test(`${mode}: the output folder is ignored by acceptance/.gitignore, not the mode's ignore file`, () => {
+      const dir = repo();
+      ok(init(dir, "--mode", mode));
+      fs.mkdirSync(path.join(dir, "acceptance", ".results", "test-output"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "acceptance", ".results", "test-output", "video.webm"), "x");
+      assert.ok(!status(dir).some((l) => l.includes(".results")), status(dir).join("\n"));
+      assert.doesNotMatch(exclude(dir) + read(dir, ".gitignore"), /results/);
+    });
 
   test("the new config says the repo has the acceptance library", () => {
     const dir = repo();

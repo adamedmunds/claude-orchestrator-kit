@@ -1,0 +1,2 @@
+# The acceptance library's output (videos, screenshots, results), rewritten on every run.
+.results/

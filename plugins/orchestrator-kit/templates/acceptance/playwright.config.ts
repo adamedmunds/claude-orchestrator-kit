@@ -6,8 +6,8 @@
 //
 // Every test is recorded on video. Output (videos, screenshots, traces, and
 // each test's acceptance-results.json from _kit/ac.ts) goes under
-// acceptance/.results/, which is gitignored and emptied at the start of each
-// run. Specs live in acceptance/<feature>/<name>.spec.ts (or .spec.mjs).
+// acceptance/.results/, which acceptance/.gitignore keeps out of git; it's
+// emptied at the start of each run. Specs live in acceptance/<feature>/<name>.spec.ts (or .spec.mjs).
 // Playwright reads TypeScript itself: the repo needs no tsconfig or build.
 // Relative paths here are from this folder.
 import { defineConfig, devices } from "@playwright/test";

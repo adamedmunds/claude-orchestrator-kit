@@ -13,7 +13,7 @@
 //   acceptance/                          the acceptance library's Playwright config and helper
 //                                        (templates/acceptance/), file by file, never replacing one
 //   package.json                         an `acceptance` script, if missing
-//   ignore file (by mode, below)         the library's output folder, acceptance/.results/
+//                                        (its own .gitignore keeps its output, .results/, out of git)
 // It doesn't install anything: it prints the install step for @playwright/test
 // and Chromium.
 // just-me (the default): the config, the project file, .claude/settings.local.json,
@@ -58,7 +58,6 @@ export const PROJECT_REL = ".claude/orchestrator-kit/project.md";
 export const VERIFY_REL = "scripts/verify.mjs";
 export const ACCEPTANCE_REL = "acceptance";
 export const ACCEPTANCE_SCRIPT = "playwright test --config acceptance/playwright.config.ts";
-export const ACCEPTANCE_OUTPUT = "/acceptance/.results/";
 export const PLAYWRIGHT_INSTALL = ["npm i -D @playwright/test", "npx playwright install chromium"];
 
 // The acceptance library's files, as paths relative to acceptance/ (posix).
@@ -369,9 +368,10 @@ function main() {
     const st = fs.statSync(abs(rel), { throwIfNoEntry: false });
     if (st && !st.isDirectory()) problems.push(`${rel} exists but isn't a folder, so the acceptance library can't go there. Move it aside first.`);
   }
+  const links = new Set(); // each link once, however many files sit behind it
   for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel, ...accFiles]) {
     const link = findLink(abs(rel), root);
-    if (link) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
+    if (link && !links.has(link) && links.add(link)) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
   }
   if (problems.length) {
     console.error(`Nothing was written:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
@@ -484,8 +484,8 @@ function main() {
   // Ignore lines.
   const ignore =
     mode === "just-me"
-      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir), ACCEPTANCE_OUTPUT]
-      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir), ACCEPTANCE_OUTPUT];
+      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir)]
+      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir)];
   const missing = [...new Set(ignore)].filter((p) => !alreadyIgnored(root, p, mode === "whole-repo"));
   if (missing.length) {
     const t = readTextFile(abs(ignoreRel));
@@ -541,7 +541,7 @@ function main() {
     const deps = pkg.exists ? { ...(pkg.data.dependencies ?? {}), ...(pkg.data.devDependencies ?? {}) } : {};
     const steps = deps["@playwright/test"] ? PLAYWRIGHT_INSTALL.slice(1) : PLAYWRIGHT_INSTALL;
     left.push(
-      `Acceptance library: install its tools with ${steps.map((s) => `\`${s}\``).join(" then ")}, and commit ${ACCEPTANCE_REL}/ (and the package.json change) to ${base} with the rest. It runs against the app named by ACCEPTANCE_BASE_URL: \`npm run acceptance\`.`,
+      `Acceptance library: install its tools with ${steps.map((s) => `\`${s}\``).join(" then ")}, and commit ${ACCEPTANCE_REL}/ (and the package.json change) to ${base} with the rest. It runs against the app named by ACCEPTANCE_BASE_URL: \`npm run acceptance\`. Keep ${ACCEPTANCE_REL}/ out of the unit test runner's and the linter's globs (vitest or jest \`exclude\`, ESLint ignores): its specs only run under Playwright.`,
     );
   }
   if (!pkg.exists)
