@@ -110,6 +110,81 @@ describe("skills", () => {
     });
 });
 
+// The principles (design §14): the index skill lists all 24 in the design's
+// groups, each a skill of its own.
+const PRINCIPLE_GROUPS = {
+  Everyone: [
+    "prove-it-works",
+    "test-behavior-not-implementation",
+    "fix-root-causes",
+    "sequence-verifiable-units",
+    "laziness-protocol",
+    "subtract-before-you-add",
+    "encode-lessons-in-structure",
+  ],
+  "Shaping code": [
+    "foundational-thinking",
+    "model-the-domain",
+    "boundary-discipline",
+    "type-system-discipline",
+    "minimize-reader-load",
+    "redesign-from-first-principles",
+    "migrate-callers-then-delete-legacy-apis",
+    "make-operations-idempotent",
+    "separate-before-serializing-shared-state",
+  ],
+  "Stuck or measuring": ["attack-the-premise", "explain-the-number", "build-the-lever", "outcome-oriented-execution"],
+  "Product and UX": ["experience-first", "exhaust-the-design-space"],
+  "Running agents": ["guard-the-context-window", "never-block-on-the-human"],
+};
+
+describe("principles", () => {
+  const skills = path.join(plugin, "skills");
+  const leaves = fs.readdirSync(skills).filter((d) => d.startsWith("principle-"));
+  const index = fs.readFileSync(path.join(skills, "principles", "SKILL.md"), "utf8");
+  const all = Object.values(PRINCIPLE_GROUPS).flat();
+
+  test("there are 24 principle skills, one per principle, plus the index", () => {
+    assert.equal(all.length, 24);
+    assert.deepEqual(leaves.sort(), all.map((p) => `principle-${p}`).sort());
+    assert.ok(fs.existsSync(path.join(skills, "principles", "SKILL.md")));
+  });
+  test("the index lists every principle under its group, in the design's order", () => {
+    const sections = index.split(/^## /m).slice(1);
+    assert.deepEqual(
+      sections.map((s) => s.split("\n")[0].trim()),
+      Object.keys(PRINCIPLE_GROUPS),
+    );
+    for (const s of sections) {
+      const group = s.split("\n")[0].trim();
+      const named = [...s.matchAll(/`principle-([a-z-]+)`/g)].map((m) => m[1]);
+      assert.deepEqual(named, PRINCIPLE_GROUPS[group], group);
+    }
+  });
+  test("every principle the index names is a skill that exists", () => {
+    const named = [...index.matchAll(/principle-([a-z][a-z-]*[a-z])/g)].map((m) => m[1]);
+    assert.ok(named.length >= 24);
+    for (const p of named) assert.ok(fs.existsSync(path.join(skills, `principle-${p}`, "SKILL.md")), `principle-${p}`);
+  });
+  test("the index carries the naming rule", () =>
+    assert.match(index, /Name each principle that shaped a decision and the specific choice it changed\. Cite only principles read in full this session\./));
+  // A model can't read a skill file outside the repo without permission, so
+  // the principles must be reachable through the Skill tool.
+  test("the index and every principle can be invoked by the model", () => {
+    for (const d of ["principles", ...leaves])
+      assert.doesNotMatch(fs.readFileSync(path.join(skills, d, "SKILL.md"), "utf8"), /^disable-model-invocation:\s*true/m, d);
+  });
+  // Thin in pstack, filled out here: each gives its rule, when it applies,
+  // and a test.
+  for (const p of ["exhaust-the-design-space", "migrate-callers-then-delete-legacy-apis", "guard-the-context-window", "encode-lessons-in-structure"])
+    test(`principle-${p} says when it applies and gives a test`, () => {
+      const body = fs.readFileSync(path.join(skills, `principle-${p}`, "SKILL.md"), "utf8").split(/^---$/m)[2];
+      assert.match(body, /^\*\*When (it|this) applies:\*\*/m);
+      assert.match(body, /^The test: .+\?/m);
+      assert.ok(body.split(/\n\s*\n/).length >= 5, "still thin");
+    });
+});
+
 // Claude Code puts the plugin's bin/ on the Bash and PowerShell tools' PATH:
 // the sh form for Bash (and macOS/Linux), the .cmd form for Windows.
 describe("bin/", () => {
