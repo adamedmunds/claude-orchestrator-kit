@@ -51,11 +51,16 @@ const gate = (r) => {
   assert.equal(r.stderr, "", "the stop gate writes nothing on stderr");
   if (!r.stdout) return "stop";
   const out = JSON.parse(r.stdout);
+  // A loud stop is a stop: allowed, with a message for the user (and the
+  // scope warnings file; see stop-gate.mjs's warnLoudly). loudMessage reads it.
+  if (out.decision === undefined && typeof out.systemMessage === "string") return "stop";
   assert.equal(out.decision, "block", r.stdout);
   assert.equal(typeof out.reason, "string");
   return "block";
 };
 const gateReason = (r) => (gate(r) === "block" ? JSON.parse(r.stdout).reason : "");
+// The message of a loud stop ("" for a quiet one or a bounce).
+const loudMessage = (r) => (gate(r) === "stop" && r.stdout ? JSON.parse(r.stdout).systemMessage : "");
 
 function repo(name, branch) {
   const dir = path.join(tmp, name);
@@ -1962,14 +1967,15 @@ describe("guards: the verifier's files, however the path is spelled", () => {
 // --- what an agent changed by any tool: the start record and the stop gates ---
 
 // A fresh repo on main with one ticket worktree, abc-1, and a tracked file
-// in each place that matters.
+// in each place that matters (`lib`: the acceptance folder's name).
 let scopeRepos = 0;
-function scopeRepo() {
+function scopeRepo({ lib = "acceptance" } = {}) {
   const d = mkrepo(`scope-${scopeRepos++}`);
   fs.mkdirSync(path.join(d, "src"));
   fs.writeFileSync(path.join(d, "src", "app.mjs"), "export const app = 1;\n");
-  fs.mkdirSync(path.join(d, "acceptance"));
-  fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "// a check\n");
+  fs.writeFileSync(path.join(d, "src", "other.mjs"), "export const other = 1;\n");
+  fs.mkdirSync(path.join(d, lib));
+  fs.writeFileSync(path.join(d, lib, "old.spec.ts"), "// a check\n");
   g(["add", "."], d);
   g(["commit", "-qm", "app"], d);
   const w = path.join(d, ".claude", "worktrees", "abc-1");
@@ -1985,6 +1991,12 @@ const commitIn = (dir, msg = "x") => {
   g(["add", "-A"], dir);
   g(["commit", "-qm", msg], dir);
 };
+// A spawn prompt (the transcript's first user entry) naming `dir`.
+const sentTo = (dir) => transcript(JSON.stringify({ type: "user", message: { role: "user", content: `Brief: ...\nYour worktree: ${dir}\nGo.` } }));
+const scopeWarnings = (d) => {
+  const f = path.join(d, "docs", "agents", "runs", "scope-warnings.md");
+  return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+};
 
 describe("agent-start: the start record", () => {
   test("records every checkout's HEAD and uncommitted files for the kit's implementer and verifier", () => {
@@ -1995,7 +2007,7 @@ describe("agent-start: the start record", () => {
       silent(startHook(d, agent, id));
       const rec = JSON.parse(fs.readFileSync(startFile(d, id), "utf8"));
       assert.equal(rec.checkouts.length, 2);
-      const wt = rec.checkouts.find((c) => c.dir === w || path.resolve(c.dir) === path.resolve(w));
+      const wt = rec.checkouts.find((c) => path.resolve(c.dir) === path.resolve(w));
       assert.match(wt.head, /^[0-9a-f]{40}$/);
       assert.deepEqual(Object.keys(wt.dirty), ["src/app.mjs"]);
     }
@@ -2021,104 +2033,155 @@ describe("agent-start: the start record", () => {
     silent(runIn(noGit, "agent-start.mjs", { agent_type: VERIFIER, agent_id: id, cwd: d }, d));
     assert.equal(fs.existsSync(startFile(d, id)), false);
   });
+  test("prunes start records more than a day old", () => {
+    const { d } = scopeRepo();
+    const old = startFile(d, agentId());
+    fs.writeFileSync(old, "{}");
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(old, twoDaysAgo, twoDaysAgo);
+    const fresh = startFile(d, agentId());
+    fs.writeFileSync(fresh, "{}");
+    silent(startHook(d, VERIFIER, agentId()));
+    assert.equal(fs.existsSync(old), false);
+    assert.ok(fs.existsSync(fresh));
+  });
 });
 
-describe("verifier stop gate: nothing changed outside acceptance/, by any tool", () => {
-  // A verifier run: start record, `work` in its worktree, then the stop.
-  const verify = (work, { msg = (w) => `ALL PASS\nWORKTREE: ${w}`, record = true, before } = {}) => {
-    const { d, w } = scopeRepo();
+describe("verifier stop gate: nothing changed but acceptance/ in its worktree, nothing in the main checkout", () => {
+  // A verifier run: start record, `work`, then the stop.
+  const verify = (work, { msg = (w) => `ALL PASS\nWORKTREE: ${w}`, record = true, before, repo, prompt } = {}) => {
+    const { d, w } = repo ?? scopeRepo();
     before?.(d, w);
     const id = agentId();
     if (record) silent(startHook(d, VERIFIER, id));
     work(d, w);
-    const r = stopHook("verifier-stop.mjs", d, { agent_type: VERIFIER, agent_id: id, last_assistant_message: msg(w) });
-    return { d, w, id, r, result: gate(r), why: gateReason(r) };
+    const r = stopHook("verifier-stop.mjs", d, {
+      agent_type: VERIFIER,
+      agent_id: id,
+      last_assistant_message: msg(w),
+      ...(prompt ? { agent_transcript_path: prompt(d, w) } : {}),
+    });
+    return { d, w, id, r, result: gate(r), why: gateReason(r), loud: loudMessage(r) };
+  };
+  const quiet = (v) => {
+    assert.equal(v.result, "stop", v.r.stdout);
+    assert.equal(v.r.stdout, "", "a quiet stop");
   };
 
-  test("acceptance/ changes, committed and not, may stop", () => {
-    const { result } = verify((d, w) => {
-      fs.mkdirSync(path.join(w, "acceptance", "refunds"));
-      fs.writeFileSync(path.join(w, "acceptance", "refunds", "refund.spec.ts"), "// new\n");
-      commitIn(w, "test(acceptance): refund");
-      fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "// edited\n");
-    });
-    assert.equal(result, "stop");
-  });
-  test("nothing changed may stop (API-only checks)", () => assert.equal(verify(() => {}).result, "stop"));
+  test("acceptance/ changes, committed and not, stop quietly", () =>
+    quiet(
+      verify((d, w) => {
+        fs.mkdirSync(path.join(w, "acceptance", "refunds"));
+        fs.writeFileSync(path.join(w, "acceptance", "refunds", "refund.spec.ts"), "// new\n");
+        commitIn(w, "test(acceptance): refund");
+        fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "// edited\n");
+      }),
+    ));
+  test("nothing changed stops quietly (API-only checks)", () => quiet(verify(() => {})));
+  test("a change made and put back is no change", () =>
+    quiet(
+      verify((d, w) => {
+        fs.writeFileSync(path.join(w, "src", "app.mjs"), "temp\n");
+        commitIn(w);
+        g(["revert", "--no-edit", "HEAD"], w);
+      }),
+    ));
 
-  for (const [label, work] of [
-    ["an uncommitted edit to src (sed -i)", (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "export const app = 3;\n")],
-    ["a commit touching src", (d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), commitIn(w))],
-    ["a new file outside acceptance/ (npm i writing a lock file)", (d, w) => fs.writeFileSync(path.join(w, "package-lock.json"), "{}")],
-    ["a deleted file", (d, w) => fs.rmSync(path.join(w, "src", "app.mjs"))],
+  for (const [label, work, p] of [
+    ["an uncommitted edit to src (sed -i)", (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), "src/app.mjs"],
+    ["a commit touching src", (d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), commitIn(w)), "src/app.mjs"],
+    ["a new lock file (npm i)", (d, w) => fs.writeFileSync(path.join(w, "package-lock.json"), "{}"), "package-lock.json"],
+    ["a deleted file", (d, w) => fs.rmSync(path.join(w, "src", "app.mjs")), "src/app.mjs"],
+    ["a sibling folder named like the library (acceptance-old/)", (d, w) => (fs.mkdirSync(path.join(w, "acceptance-old")), fs.writeFileSync(path.join(w, "acceptance-old", "a.spec.ts"), "x")), "acceptance-old/a.spec.ts"],
+    ["a root file named like the library (acceptance.config.js)", (d, w) => fs.writeFileSync(path.join(w, "acceptance.config.js"), "x"), "acceptance.config.js"],
+    ["a staged rename out of src (its source path counts)", (d, w) => g(["mv", "src/app.mjs", "acceptance/app.mjs"], w), "src/app.mjs"],
   ])
-    test(`${label} is sent back, naming the path`, () => {
-      const { result, why } = verify(work);
-      assert.equal(result, "block");
-      assert.match(why, /You changed files outside acceptance\/ in .* since you started \(attempt 1 of 2\): (src\/app\.mjs|package-lock\.json)/);
-      assert.match(why, /by any tool/);
+    test(`${label} is sent back, with how to put it back`, () => {
+      const v = verify(work);
+      assert.equal(v.result, "block", v.r.stdout);
+      assert.match(v.why, /You changed files you mustn't \(attempt 1 of 2\)/);
+      assert.ok(v.why.includes(`in ${v.w}: ${p}`), v.why);
+      assert.match(v.why, /Put (it|them) back as at your start \(`git -C .* checkout [0-9a-f]{40} -- <path>`/);
     });
 
-  test("throwing away uncommitted work that was there at the start (git checkout -- .) is sent back", () => {
-    const { result, why } = verify((d, w) => g(["checkout", "--", "."], w), {
-      before: (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "implementer's work\n"),
-    });
-    assert.equal(result, "block");
-    assert.match(why, /src\/app\.mjs/);
+  test("a change in the main checkout is sent back too", () => {
+    const v = verify((d) => fs.writeFileSync(path.join(d, "src", "app.mjs"), "x\n"));
+    assert.equal(v.result, "block");
+    assert.ok(v.why.includes(`in ${v.d}: src/app.mjs`), v.why);
   });
-  test("uncommitted work that was there at the start, left alone, isn't the verifier's", () => {
-    const { result } = verify(() => {}, { before: (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "implementer's work\n") });
-    assert.equal(result, "stop");
-  });
-  test("a change made and put back is no change", () => {
-    const { result } = verify((d, w) => {
-      fs.writeFileSync(path.join(w, "src", "app.mjs"), "temp\n");
-      commitIn(w);
-      g(["revert", "--no-edit", "HEAD"], w);
+
+  test("matching acceptance/ ignores case on Windows", { skip: process.platform !== "win32" && "Windows only" }, () =>
+    quiet(verify((d, w) => fs.writeFileSync(path.join(w, "Acceptance", "old.spec.ts"), "// edited\n"), { repo: scopeRepo({ lib: "Acceptance" }) })));
+
+  describe("files that already had uncommitted changes when it started", () => {
+    const implementersWork = (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "implementer's work\n");
+    test("left alone: a quiet stop", () => quiet(verify(() => {}, { before: implementersWork })));
+    for (const [label, work] of [
+      ["changed again", (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "changed again\n")],
+      ["thrown away (git checkout -- .)", (d, w) => g(["checkout", "--", "."], w)],
+    ])
+      test(`${label}: not sent back to undo it, but a loud stop naming the path`, () => {
+        const v = verify(work, { before: implementersWork });
+        assert.equal(v.result, "stop");
+        assert.match(v.loud, /already had uncommitted changes when it started, so they may not be its doing: src\/app\.mjs/);
+        assert.match(scopeWarnings(v.d), new RegExp(`${VERIFIER} ${v.id} in .*abc-1[\\s\\S]*src/app\\.mjs`));
+      });
+    test("with a clean-state change too: sent back, restoring only its own change and told to leave the other", () => {
+      const v = verify((d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "changed again\n"), fs.writeFileSync(path.join(w, "src", "other.mjs"), "x\n")), {
+        before: implementersWork,
+      });
+      assert.equal(v.result, "block");
+      assert.ok(v.why.includes(`in ${v.w}: src/other.mjs. Put it back`), v.why);
+      assert.match(v.why, /already had uncommitted changes before you started, so don't touch them; say in your report that they changed: src\/app\.mjs\./);
+      assert.doesNotMatch(v.why, /src\/app\.mjs\. Put/);
     });
-    assert.equal(result, "stop");
   });
 
   test("without the WORKTREE line it's sent back to add it", () => {
-    const { result, why } = verify(() => {}, { msg: () => "ALL PASS" });
-    assert.equal(result, "block");
-    assert.match(why, /End your report with a line `WORKTREE: <absolute path>` naming the ticket worktree you checked/);
+    const v = verify(() => {}, { msg: () => "ALL PASS" });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /End your report with a line `WORKTREE: <absolute path>` naming the ticket worktree you checked/);
   });
   test("naming the main checkout is sent back", () => {
-    const { result, why } = verify(() => {}, { msg: (w) => `ALL PASS\nWORKTREE: ${path.resolve(w, "..", "..", "..")}` });
-    assert.equal(result, "block");
-    assert.match(why, /isn't a ticket worktree of this repo/);
+    const v = verify(() => {}, { msg: (w) => `ALL PASS\nWORKTREE: ${path.resolve(w, "..", "..", "..")}` });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /isn't a ticket worktree of this repo/);
   });
-  test("a Git Bash path is fine", () =>
-    assert.equal(verify(() => {}, { msg: (w) => `ALL PASS\nWORKTREE: ${process.platform === "win32" ? bash(w) : w}` }).result, "stop"));
+  test("a Git Bash path is fine", () => quiet(verify(() => {}, { msg: (w) => `ALL PASS\nWORKTREE: ${process.platform === "win32" ? bash(w) : w}` })));
 
-  test("sent back at most maxVerifyBounces times, then it may stop", () => {
+  test("a WORKTREE line that isn't the worktree its brief names is sent back; the right one passes", () => {
+    const other = (d) => {
+      const w2 = path.join(d, ".claude", "worktrees", "abc-12");
+      if (!fs.existsSync(w2)) g(["worktree", "add", "-q", w2, "-b", "feat/abc-12-y"], d);
+      return w2;
+    };
+    const wrong = verify(() => {}, { prompt: (d) => sentTo(other(d)) });
+    assert.equal(wrong.result, "block");
+    assert.match(wrong.why, /but you were sent to .*abc-12/);
+    quiet(verify(() => {}, { prompt: (d, w) => (other(d), sentTo(w)) }));
+  });
+
+  test("sent back at most maxVerifyBounces times, then a loud stop that says what's still wrong", () => {
     const { d, w, id } = verify((d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"));
-    const again = () =>
-      gate(stopHook("verifier-stop.mjs", d, { agent_type: VERIFIER, agent_id: id, last_assistant_message: `WORKTREE: ${w}` }));
-    assert.deepEqual([again(), again()], ["block", "stop"]); // the first bounce was verify()'s
+    const again = () => stopHook("verifier-stop.mjs", d, { agent_type: VERIFIER, agent_id: id, last_assistant_message: `WORKTREE: ${w}` });
+    assert.equal(gate(again()), "block");
+    const last = again();
+    assert.match(loudMessage(last), /sent back 2 time\(s\), and it's still so: changed from a clean state: src\/app\.mjs/);
+    assert.match(scopeWarnings(d), /sent back 2 time\(s\)/);
   });
 
-  test("after a clean stop the record moves on: a resumed run is judged on its own changes", () => {
-    const { d, w, id, result } = verify((d, w) => {
-      fs.writeFileSync(path.join(w, "acceptance", "new.spec.ts"), "// new\n");
-      commitIn(w);
-    });
-    assert.equal(result, "stop");
-    const rec = JSON.parse(fs.readFileSync(startFile(d, id), "utf8"));
-    assert.equal(rec.checkouts.find((c) => path.basename(c.dir) === "abc-1").head, g(["rev-parse", "HEAD"], w));
-  });
-
-  test("with no start record, the uncommitted files are still judged", () => {
-    const { result, why } = verify((d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), { record: false });
-    assert.equal(result, "block");
-    assert.match(why, /in .* \(uncommitted\) \(attempt 1 of 2\): src\/app\.mjs/);
+  test("with no start record: a loud stop, listing what it can see", () => {
+    const v = verify((d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), { record: false });
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /no start record/);
+    assert.match(v.loud, /whose they are is unknown: src\/app\.mjs/);
+    assert.match(scopeWarnings(v.d), /no start record/);
   });
 
   test("other agents, and repos without the kit, are left alone", () => {
     const { d, w } = scopeRepo();
     fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n");
-    assert.equal(gate(stopHook("verifier-stop.mjs", d, { agent_type: "verifier", agent_id: agentId(), last_assistant_message: "done" })), "stop");
+    silent(stopHook("verifier-stop.mjs", d, { agent_type: "verifier", agent_id: agentId(), last_assistant_message: "done" }));
     const nokit = mkrepo(`scope-nokit-${scopeRepos++}`, { config: false });
     silent(stopHook("verifier-stop.mjs", nokit, { agent_type: VERIFIER, agent_id: agentId(), last_assistant_message: "done" }));
   });
@@ -2132,47 +2195,129 @@ describe("verifier stop gate: nothing changed outside acceptance/, by any tool",
 });
 
 describe("implementer stop gate: the verifier's files are off limits, by any tool", () => {
-  const build = (work, { worktree = true } = {}) => {
-    const { d, w } = scopeRepo();
-    const id = agentId();
+  const build = (work, { msg = (d, w) => `Done.\nWORKTREE: ${w}`, before, prompt, id = agentId(), repo } = {}) => {
+    const { d, w } = repo ?? scopeRepo();
+    before?.(d, w);
     silent(startHook(d, IMPLEMENTER, id));
     work(d, w);
-    const r = stopHook("implementer-stop.mjs", d, { agent_type: IMPLEMENTER, agent_id: id, last_assistant_message: `Done.\nWORKTREE: ${worktree ? w : d}` });
-    return { result: gate(r), why: gateReason(r) };
+    const r = stopHook("implementer-stop.mjs", d, {
+      agent_type: IMPLEMENTER,
+      agent_id: id,
+      last_assistant_message: msg(d, w),
+      ...(prompt ? { agent_transcript_path: prompt(d, w) } : {}),
+    });
+    return { d, w, id, r, result: gate(r), why: gateReason(r), loud: loudMessage(r) };
   };
-  const evidence = (d, run) => {
+  const evidence = (d, run, text = "{}") => {
     const e = path.join(d, "docs", "agents", "runs", run, "evidence");
     fs.mkdirSync(e, { recursive: true });
-    fs.writeFileSync(path.join(e, "evidence.json"), "{}");
+    fs.writeFileSync(path.join(e, "evidence.json"), text);
   };
 
-  test("ordinary code changes pass (verify passes)", () =>
-    assert.equal(build((d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n"), commitIn(w))).result, "stop"));
-  test("a commit touching acceptance/ (prettier --write .) is sent back", () => {
-    const { result, why } = build((d, w) => {
-      fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "// reformatted\n");
-      commitIn(w);
-    });
-    assert.equal(result, "block");
-    assert.match(why, /You changed files only the verifier changes \(attempt 1 of 2\):\n- in .*, the acceptance library: acceptance\/old\.spec\.ts/);
+  test("ordinary code changes pass quietly (verify passes)", () => {
+    const v = build((d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n"), commitIn(w)));
+    assert.equal(v.result, "stop");
+    assert.equal(v.r.stdout, "");
   });
-  test("an uncommitted acceptance/ change is sent back", () =>
-    assert.equal(build((d, w) => fs.rmSync(path.join(w, "acceptance", "old.spec.ts"))).result, "block"));
+  test("a commit touching acceptance/ (prettier --write .) is sent back", () => {
+    const v = build((d, w) => (fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "// reformatted\n"), commitIn(w)));
+    assert.equal(v.result, "block");
+    assert.match(v.why, /You changed files only the verifier changes \(attempt 1 of 2\):\n- in .*, the acceptance library: acceptance\/old\.spec\.ts/);
+  });
+  test("an uncommitted acceptance/ change is sent back", () => assert.equal(build((d, w) => fs.rmSync(path.join(w, "acceptance", "old.spec.ts"))).result, "block"));
+  test("an acceptance/ change in the main checkout is sent back too", () => {
+    const v = build((d) => fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "x\n"));
+    assert.equal(v.result, "block");
+    assert.ok(v.why.includes(`in ${v.d}, the acceptance library: acceptance/old.spec.ts`), v.why);
+  });
   test("writing its ticket's evidence is sent back", () => {
-    const { result, why } = build((d) => evidence(d, "abc-1-refund"));
-    assert.equal(result, "block");
-    assert.match(why, /the ticket evidence in .*: abc-1-refund\/evidence\/evidence\.json/);
+    const v = build((d) => evidence(d, "abc-1-refund"));
+    assert.equal(v.result, "block");
+    assert.match(v.why, /the ticket evidence in .*: abc-1-refund\/evidence\/evidence\.json/);
+  });
+  test("deleting its ticket's evidence is sent back", () => {
+    const v = build((d) => fs.rmSync(path.join(d, "docs", "agents", "runs", "abc-1-refund", "evidence", "evidence.json")), {
+      before: (d) => evidence(d, "abc-1-refund"),
+    });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /abc-1-refund\/evidence\/evidence\.json/);
   });
   test("another ticket's evidence (its verifier at work meanwhile) isn't this implementer's", () =>
     assert.equal(build((d) => evidence(d, "abc-12-other")).result, "stop"));
   test("in the main checkout (no ticket), any run's evidence counts", () => {
     const { d } = scopeRepo();
     g(["worktree", "remove", "--force", path.join(d, ".claude", "worktrees", "abc-1")], d);
+    const v = build((d2) => evidence(d2, "xyz-3-anything"), { repo: { d, w: d } });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /xyz-3-anything\/evidence\/evidence\.json/);
+  });
+
+  describe("a BLOCKED report without the WORKTREE line is still checked", () => {
+    const blockedMsg = () => "BLOCKED: which currency?";
+    test("an acceptance/ change in the worktree its brief names is sent back", () => {
+      const v = build((d, w) => fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "x\n"), { msg: blockedMsg, prompt: (d, w) => sentTo(w) });
+      assert.equal(v.result, "block");
+      assert.match(v.why, /acceptance\/old\.spec\.ts/);
+    });
+    test("nothing changed: a quiet stop", () => {
+      const v = build(() => {}, { msg: blockedMsg, prompt: (d, w) => sentTo(w) });
+      assert.equal(v.result, "stop");
+      assert.equal(v.r.stdout, "");
+    });
+    test("no worktree named anywhere: the main checkout is checked, and the stop is loud about the rest", () => {
+      const v = build((d) => fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "x\n"), { msg: blockedMsg });
+      assert.equal(v.result, "block");
+      const quietButUnsure = build(() => {}, { msg: blockedMsg });
+      assert.match(quietButUnsure.loud, /only the main checkout was checked/);
+    });
+  });
+
+  test("a WORKTREE line that isn't the worktree its brief names is sent back", () => {
+    const v = build(() => {}, { msg: (d) => `Done.\nWORKTREE: ${d}`, prompt: (d, w) => sentTo(w) });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /but you were sent to .*abc-1/);
+  });
+
+  test("a resumed implementer is judged on its new changes, not the verifier's commits in between", () => {
+    const repo = scopeRepo();
     const id = agentId();
-    silent(startHook(d, IMPLEMENTER, id));
-    evidence(d, "xyz-3-anything");
-    const r = stopHook("implementer-stop.mjs", d, { agent_type: IMPLEMENTER, agent_id: id, last_assistant_message: `Done.\nWORKTREE: ${d}` });
-    assert.equal(gate(r), "block");
-    assert.match(gateReason(r), /xyz-3-anything\/evidence\/evidence\.json/);
+    const first = build((d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n"), commitIn(w)), { repo, id });
+    assert.equal(first.result, "stop");
+    // The ticket's verifier then commits a check, and stops clean.
+    const vid = agentId();
+    silent(startHook(repo.d, VERIFIER, vid));
+    fs.writeFileSync(path.join(repo.w, "acceptance", "refund.spec.ts"), "// new check\n");
+    commitIn(repo.w, "test(acceptance): refund");
+    assert.equal(gate(stopHook("verifier-stop.mjs", repo.d, { agent_type: VERIFIER, agent_id: vid, last_assistant_message: `WORKTREE: ${repo.w}` })), "stop");
+    // The implementer, resumed (same id, no new SubagentStart), fixes src only.
+    fs.writeFileSync(path.join(repo.w, "src", "app.mjs"), "fixed\n");
+    commitIn(repo.w);
+    const resumed = stopHook("implementer-stop.mjs", repo.d, { agent_type: IMPLEMENTER, agent_id: id, last_assistant_message: `Done.\nWORKTREE: ${repo.w}` });
+    assert.equal(gate(resumed), "stop", resumed.stdout);
+    // ...but touching the check now is still its own change.
+    fs.writeFileSync(path.join(repo.w, "acceptance", "refund.spec.ts"), "// edited\n");
+    const again = stopHook("implementer-stop.mjs", repo.d, { agent_type: IMPLEMENTER, agent_id: id, last_assistant_message: `Done.\nWORKTREE: ${repo.w}` });
+    assert.equal(gate(again), "block");
+  });
+});
+
+describe("implementer guard: the acceptance folder itself is placed by its real path", () => {
+  test("a write into the folder acceptance/ really is (a junction) is denied", (t) => {
+    const { d, w } = scopeRepo();
+    const real = path.join(w, "specs-real");
+    fs.renameSync(path.join(w, "acceptance"), real);
+    try {
+      fs.symlinkSync(real, path.join(w, "acceptance"), "junction");
+    } catch {
+      return t.skip("can't make links here");
+    }
+    const r = runHook(
+      "implementer-guard.mjs",
+      { agent_type: IMPLEMENTER, tool_name: "Write", tool_input: { file_path: path.join(real, "x.spec.ts") }, cwd: d },
+      { CLAUDE_PROJECT_DIR: d },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /acceptance library/);
+    fs.rmdirSync(path.join(w, "acceptance"));
   });
 });

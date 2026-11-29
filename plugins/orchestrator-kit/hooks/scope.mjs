@@ -1,7 +1,10 @@
 // What an agent changed during its run, checked by its stop gate instead of
 // by parsing its Bash and PowerShell commands (which can write anything):
-//   - the verifier may change nothing in its ticket worktree but acceptance/;
-//   - the implementer may change neither acceptance/ nor the evidence folders.
+//   - the verifier may change nothing but acceptance/ in its ticket worktree,
+//     and nothing at all in the main checkout;
+//   - the implementer may change neither acceptance/ (in its folder or the
+//     main checkout) nor its ticket's evidence.
+// Other tickets' worktrees aren't judged: their own agents may be at work.
 //
 // "Since the start": agent-start.mjs (a SubagentStart hook) records, per
 // agent_id, every checkout's HEAD and its uncommitted files (with a hash of
@@ -10,12 +13,15 @@
 // so a change made and undone is no change), or when its uncommitted state
 // differs from the start: newly dirty, dirty in a different way, or put back
 // (a `git checkout -- .` that throws away someone's work is a change too).
-// After a run that passes its gate, the record moves to the current state,
-// so a resumed run (SendMessage) is judged on its own changes.
+// A path that already had uncommitted changes at the start is reported as
+// such, since the change may not be the agent's. After a clean stop the
+// records move on (see settle), so a resumed run (SendMessage) is judged on
+// its own changes.
 //
-// With no record (SubagentStart didn't run, or its hook failed), only the
-// uncommitted files are judged: every one counts as changed, and commits and
-// evidence go unchecked.
+// With no record (SubagentStart didn't run, or its hook failed), the
+// uncommitted files are all the gates can see, and they can't tell whose
+// they are: the gates let the agent stop and say so loudly (stop-gate.mjs's
+// warnLoudly) instead of judging.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -63,6 +69,10 @@ export function checkoutState(dir) {
   for (let i = 0; i < tokens.length; i++) {
     const code = tokens[i].slice(0, 2);
     const rel = tokens[i].slice(3);
+    // With --untracked-files=all, a folder shows only when it's another
+    // repo or a worktree nested here (a ticket worktree in the main checkout,
+    // where worktreesDir isn't ignored): not this checkout's files.
+    if (rel.endsWith("/")) continue;
     dirty[rel] = hashOf(path.join(dir, rel));
     if (code[0] === "R" || code[0] === "C") {
       const from = tokens[++i];
@@ -155,26 +165,75 @@ export function startOf(root, agentId) {
   }
 }
 
-// What the agent changed that it mustn't, for its stop gate's message:
-//   { outside: [paths in `dir` that fail `allowed`], evidence: [evidence files changed] }
-// `dir` is the checkout it worked in; `evidenceRuns(runName)` says which run
-// folders' evidence to check (none when omitted).
-export function scopeOf({ root, agentId, dir, main, notesDir, allowed, evidenceRuns }) {
+// What the agent changed that it mustn't, checked in each of `checks`
+// ([{ dir, allowed(path) }]; the gates pass the agent's own folder and the
+// main checkout), and, with `evidenceRuns(runName)`, in those runs' evidence:
+//   { recorded,                  // a start record was found
+//     findings: [{ dir, path, before }],
+//       // before: "clean" (the agent changed it from a clean state),
+//       //         "dirty" (it had uncommitted changes at the start: maybe not the agent's),
+//       //         "unknown" (no record for that checkout: can't tell)
+//     evidence: [files changed],
+//     heads: { dir: HEAD at the start, or null } }
+export function judge({ root, agentId, main, notesDir, checks, evidenceRuns }) {
   const record = startOf(root, agentId);
-  const start = record?.checkouts?.find((c) => samePath(c.dir, dir));
-  const { paths } = changedSince(dir, start);
-  const outside = paths.filter((p) => !allowed(p));
+  const findings = [];
+  const heads = {};
+  for (const { dir, allowed } of checks) {
+    const start = record?.checkouts?.find((c) => samePath(c.dir, dir));
+    heads[dir] = start?.head ?? null;
+    for (const p of changedSince(dir, start).paths)
+      if (!allowed(p)) findings.push({ dir, path: p, before: !start ? "unknown" : Object.hasOwn(start.dirty, p) ? "dirty" : "clean" });
+  }
   const evidence = [];
   if (evidenceRuns && record?.evidence) {
     const now = evidenceState(main, notesDir);
     for (const k of new Set([...Object.keys(record.evidence), ...Object.keys(now)]))
       if (record.evidence[k] !== now[k] && evidenceRuns(k.split("/")[0])) evidence.push(k);
   }
-  return { outside, evidence: evidence.sort(), checkedCommits: !!start, startHead: start?.head ?? null };
+  return { recorded: !!record, findings, evidence: evidence.sort(), heads };
 }
 
-// Whether a repo-relative path (as git prints it) is in acceptance/.
+// After a clean stop: the agent's record moves to now (so a resumed run is
+// judged on its own changes), and every other agent's record moves to now for
+// `dir`, the folder the agent was judged clean in. One ticket's agents run one
+// after another, so what a clean verifier committed in the ticket's worktree
+// isn't charged to its implementer's next (resumed) run, nor the
+// implementer's fixes to the verifier's.
+export function settle(root, agentId, dir) {
+  if (agentId) recordStart(root, agentId);
+  const now = checkoutState(dir);
+  const prefix = path.basename(startFile(root, "x")).replace(/x\.json$/, "");
+  const own = path.basename(startFile(root, agentId ?? ""));
+  for (const f of fs.readdirSync(os.tmpdir())) {
+    if (!f.startsWith(prefix) || !f.endsWith(".json") || f === own) continue;
+    const file = path.join(os.tmpdir(), f);
+    try {
+      const rec = JSON.parse(fs.readFileSync(file, "utf8"));
+      const entry = rec.checkouts?.find((c) => samePath(c.dir, dir));
+      if (!entry) continue;
+      Object.assign(entry, now);
+      fs.writeFileSync(file, JSON.stringify(rec));
+    } catch {}
+  }
+}
+
+// Removes start records older than `maxAgeMs` (default a day), from any project.
+export function pruneStarts(maxAgeMs = 24 * 60 * 60 * 1000) {
+  const cutoff = Date.now() - maxAgeMs;
+  for (const f of fs.readdirSync(os.tmpdir())) {
+    if (!/^orch-kit-start-.*\.json$/.test(f)) continue;
+    try {
+      const file = path.join(os.tmpdir(), f);
+      if (fs.statSync(file).mtimeMs < cutoff) fs.rmSync(file, { force: true });
+    } catch {}
+  }
+}
+
+// Whether a repo-relative path (as git prints it) is in acceptance/ (not
+// acceptance-old/, not a file named acceptance.config.js). Case-insensitive on
+// Windows, like the file system.
 export function inAcceptance(p) {
   const s = process.platform === "win32" ? p.toLowerCase() : p;
-  return s === "acceptance" || s.startsWith("acceptance/");
+  return s.startsWith("acceptance/");
 }

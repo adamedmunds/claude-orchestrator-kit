@@ -1,8 +1,69 @@
 // Shared by the kit's stop gates (implementer-stop.mjs, verifier-stop.mjs):
-// sending an agent back, and finding its report and the WORKTREE line in it.
+// sending an agent back, letting it stop loudly, finding its report and the
+// WORKTREE line in it, and the worktrees its spawn prompt names.
 import fs from "node:fs";
+import path from "node:path";
 
 export const BLOCKED = /^[\s>*_-]*BLOCKED:/m;
+
+// The scope warnings file: one per repo, in the main checkout's notes folder,
+// read by the orchestrator after every implementer and verifier run.
+export const scopeWarningsFile = (main, notesDir) => path.join(main, notesDir, "runs", "scope-warnings.md");
+
+// Lets the agent stop, but loudly, for when a stop gate can't tell or has
+// given up sending it back (`lines`: what wasn't checked, or is still wrong,
+// with the paths). Appends an entry to the scope warnings file, and prints a
+// systemMessage, which Claude Code shows the user (a SubagentStop hook has no
+// way to reach the orchestrator's model; the orchestrator reads the file).
+export function warnLoudly({ main, notesDir, agent, agentId, worktree, lines }) {
+  const head = `${agent}${agentId ? ` ${agentId}` : ""} in ${worktree ?? "(no worktree named)"}`;
+  let where;
+  try {
+    const file = scopeWarningsFile(main, notesDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `\n## ${new Date().toISOString()}: ${head}\n\n${lines.map((l) => `- ${l}`).join("\n")}\n`);
+    where = `Written to ${file}.`;
+  } catch (e) {
+    where = `Couldn't write the scope warnings file (${e?.message ?? e}).`;
+  }
+  const message = `Orchestrator kit scope check, ${head}:\n${lines.map((l) => `- ${l}`).join("\n")}\n${where}`;
+  const buf = Buffer.from(JSON.stringify({ systemMessage: message }));
+  for (let off = 0; off < buf.length; ) off += fs.writeSync(1, buf, off);
+  process.exit(0);
+}
+
+// The text of the agent's spawn prompt: the first user entry in its
+// transcript ("" when there's none).
+export function spawnPrompt(input) {
+  const first = transcript(input.agent_transcript_path).find((e) => e.type === "user");
+  const c = first?.message?.content;
+  return Array.isArray(c) ? c.filter((b) => b?.type === "text").map((b) => b.text).join("\n") : String(c ?? "");
+}
+
+// The checkouts in `candidates` that `text` names by absolute path (Windows or
+// Git Bash spelling, followed by the end of the path or a "/"), so .../abc-1
+// isn't read in .../abc-12.
+export function namedCheckouts(text, candidates) {
+  const fold = (s) => {
+    const t = String(s).replace(/\\/g, "/");
+    return process.platform === "win32" ? t.toLowerCase() : t;
+  };
+  const hay = fold(text);
+  // Found at i, and what follows ends the path or goes into it ("/"): not
+  // more of a name, and not a "." that starts an extension.
+  const at = (form) => {
+    for (let i = hay.indexOf(form); i !== -1; i = hay.indexOf(form, i + 1)) {
+      const next = hay.slice(i + form.length, i + form.length + 2);
+      if (!/^[\w-]/.test(next) && !/^\.\w/.test(next)) return true;
+    }
+    return false;
+  };
+  return candidates.filter((c) => {
+    const win = fold(path.resolve(c)).replace(/\/+$/, "");
+    const bash = win.replace(/^([a-z]):/i, (_, d) => `/${d.toLowerCase()}`);
+    return at(win) || (bash !== win && at(bash));
+  });
+}
 
 // Keeps the agent working and hands it `reason` as its next
 // instruction: {"decision":"block","reason"} on stdout, exit 0, nothing on

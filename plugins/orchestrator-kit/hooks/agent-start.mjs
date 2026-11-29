@@ -7,14 +7,18 @@
 // .claude/orchestrator-kit.json (not a kit repo), for any other agent, or with
 // no agent_id, it does nothing. If the record can't be made (git gives no
 // answer, say), an old one for the same agent is removed, and the stop gate
-// falls back to judging only the uncommitted files.
+// lets the agent stop loudly, saying it couldn't check. Each run also
+// removes start records more than a day old.
 import fs from "node:fs";
 import { findConfigRoot, IMPLEMENTER, projectRoot, readStdin, VERIFIER } from "./config.mjs";
-import { recordStart, startFile } from "./scope.mjs";
+import { pruneStarts, recordStart, startFile } from "./scope.mjs";
 
 let input = {};
 try {
   input = JSON.parse(await readStdin()) ?? {};
+} catch {}
+try {
+  pruneStarts(); // records over a day old, from any project
 } catch {}
 try {
   const root = projectRoot(input);

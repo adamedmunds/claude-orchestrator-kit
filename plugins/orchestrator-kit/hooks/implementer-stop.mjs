@@ -30,8 +30,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULTS, findConfigRoot, IMPLEMENTER, loadConfig, projectRoot, readStdin } from "./config.mjs";
-import { inAcceptance, recordStart, scopeOf } from "./scope.mjs";
-import { blocked, reports, sendBack, worktreeLine } from "./stop-gate.mjs";
+import { inAcceptance, judge, settle } from "./scope.mjs";
+import { blocked, namedCheckouts, reports, sendBack, spawnPrompt, warnLoudly, worktreeLine } from "./stop-gate.mjs";
 import { fromBashPath, GitUnknown, mainRoot, samePath, spawnRetry, worktrees } from "./worktrees.mjs";
 
 const STDERR_LINES = 40; // tail of verify's stderr shown in the bounce message
@@ -128,33 +128,50 @@ function gate() {
     ? Number(fs.existsSync(counterFile) ? fs.readFileSync(counterFile, "utf8") : 0) || 0
     : null;
 
-  const pass = () => {
+  // Where a loud stop is written (see warnLoudly): known once the config is.
+  let loud = null;
+  // Lets it stop; with `lines` (and somewhere to write them), loudly.
+  const pass = (lines = []) => {
     // A lock (antivirus, the indexer) mustn't turn a pass into a bounce.
     try {
       if (counterFile) fs.rmSync(counterFile, { force: true });
     } catch {}
+    if (lines.length && loud) warnLoudly({ ...loud, agent: IMPLEMENTER, agentId: id, lines });
     process.exit(0);
   };
-  const bounce = (message) => {
+  // With `stillWrong`, giving up is loud: the scope check's findings mustn't
+  // pass quietly. (A verify that still fails is the orchestrator's to see when
+  // it runs verify itself.)
+  const bounce = (message, stillWrong) => {
     // Read at bounce time: maxBounces may have changed once the config loaded.
     const bounces = counted ?? (input.stop_hook_active ? maxBounces : 0);
     // Give up for now, but reset so a resumed run (e.g. a review fix round via
     // SendMessage) gets a fresh budget instead of an open gate.
-    if (bounces >= maxBounces) pass();
+    if (bounces >= maxBounces) pass(stillWrong ? [`sent back ${bounces} time(s), and it's still so: ${stillWrong}`] : []);
     if (counterFile) fs.writeFileSync(counterFile, String(bounces + 1));
     sendBack(message.replace("{n}", `attempt ${bounces + 1} of ${maxBounces}`));
   };
 
   const texts = reports(input);
-  let claimed = worktreeLine(texts);
-  if (!claimed && folderFile && fs.existsSync(folderFile))
-    claimed = fs.readFileSync(folderFile, "utf8").trim();
-  else if (!claimed && blocked(texts)) pass();
+  const lineClaim = worktreeLine(texts);
+  let claimed = lineClaim;
+  if (!claimed && folderFile && fs.existsSync(folderFile)) claimed = fs.readFileSync(folderFile, "utf8").trim();
+  // A BLOCKED report without the line has nothing to verify, but its scope
+  // is still checked (below).
+  const blockedNoLine = !claimed && blocked(texts);
 
   // The checkouts. If git can't list them, don't guess (verifying the main
   // checkout or the project folder instead would let unverified work
   // through): send it back. When git works it always lists at least the main
   // checkout.
+  // Somewhere to write a loud stop even if git fails below: the config's
+  // folder and notes folder.
+  try {
+    loud = { main: kitRoot, notesDir: loadConfig(kitRoot)?.notesDir ?? DEFAULTS.notesDir, worktree: claimed ?? null };
+  } catch {
+    loud = { main: kitRoot, notesDir: DEFAULTS.notesDir, worktree: claimed ?? null };
+  }
+
   let main;
   let all = [];
   let failure = null;
@@ -170,8 +187,10 @@ function gate() {
       : main
         ? "git listed no checkouts"
         : `git says ${root} isn't a checkout`;
+    if (blockedNoLine) pass([`its report is BLOCKED with no WORKTREE line, and the scope check couldn't run: ${why}`]);
     bounce(
       `Couldn't list the checkouts: ${why}; try again ({n}). Keep the \`WORKTREE:\` line at the end of your report.`,
+      `the stop check couldn't list the checkouts: ${why}`,
     );
   }
 
@@ -182,8 +201,11 @@ function gate() {
   const config = loadConfig(main) ?? loadConfig(kitRoot);
   if (!config) pass(); // removed since the check at the start: not a kit repo
   maxBounces = config.maxVerifyBounces;
+  loud = { main, notesDir: config.notesDir, worktree: claimed ?? null };
 
-  let dir;
+  // The worktrees it was sent to, if its spawn prompt names any.
+  const given = namedCheckouts(spawnPrompt(input), all.slice(1));
+  let dir = null;
   if (claimed) {
     const want = path.resolve(main, fromBashPath(claimed));
     dir = all.find((w) => samePath(w, want));
@@ -191,35 +213,65 @@ function gate() {
       bounce(
         `Your report says WORKTREE: ${want}, which isn't a checkout of this repo ({n}). Use the absolute path of the worktree you were given. Checkouts: ${all.join(", ")}`,
       );
+    if (lineClaim && given.length && !given.some((g) => samePath(g, dir)))
+      bounce(
+        `Your report says WORKTREE: ${dir}, but you were sent to ${given.join(", ")} ({n}). Work in the worktree you were given and name it on the WORKTREE line; if you changed files somewhere else by mistake, say so in your report.`,
+        `its WORKTREE line names ${dir}, but its brief names ${given.join(", ")}`,
+      );
+  } else if (blockedNoLine) {
+    // Nothing to verify; the scope check judges the worktree it was given (if
+    // its brief names one) and the main checkout.
+    dir = given.length === 1 ? given[0] : null;
   } else if (all.length > 1) {
     bounce(
       `End your report with a line \`WORKTREE: <absolute path>\` naming the folder you worked in, so verify runs there ({n}). Checkouts: ${all.join(", ")}`,
     );
   } else dir = main;
-  if (folderFile) fs.writeFileSync(folderFile, dir);
+  if (dir && folderFile) fs.writeFileSync(folderFile, dir);
+  loud.worktree = dir ?? loud.worktree;
 
   // The verifier's files, changed by any tool since the implementer started
-  // (scope.mjs): acceptance/ in its folder, and the evidence of its ticket's
-  // runs (every run's when it worked in the main checkout).
-  const ticket = samePath(dir, main) ? null : path.basename(dir).toLowerCase();
-  const { outside, evidence, startHead } = scopeOf({
+  // (scope.mjs): acceptance/ in its folder and in the main checkout, and the
+  // evidence of its ticket's runs (every run's when there's no ticket).
+  const ticket = dir && !samePath(dir, main) ? path.basename(dir).toLowerCase() : null;
+  const folders = [...new Set([dir, main].filter(Boolean))];
+  const { recorded, findings, evidence, heads } = judge({
     root,
     agentId: id,
-    dir,
     main,
     notesDir: config.notesDir,
-    allowed: (p) => !inAcceptance(p),
+    checks: folders.filter((d, i) => folders.findIndex((x) => samePath(x, d)) === i).map((d) => ({ dir: d, allowed: (p) => !inAcceptance(p) })),
     evidenceRuns: (run) => !ticket || run.toLowerCase() === ticket || run.toLowerCase().startsWith(`${ticket}-`),
   });
-  if (outside.length || evidence.length) {
+  const where = (f) => `${f.path}${samePath(f.dir, main) && dir && !samePath(dir, main) ? " (main checkout)" : ""}`;
+  const mine = findings.filter((f) => f.before === "clean");
+  const unsure = findings.filter((f) => f.before !== "clean");
+  const warnings = [];
+  if (!recorded) warnings.push("no start record (SubagentStart didn't record one), so commits and evidence weren't checked and uncommitted files couldn't be told apart");
+  if (blockedNoLine && !dir) warnings.push("its report is BLOCKED with no WORKTREE line and its brief names no single worktree, so only the main checkout was checked");
+  if (unsure.length)
+    warnings.push(
+      `acceptance/ files changed during the run, but ${recorded ? "they already had uncommitted changes when it started, so they may not be its doing" : "whose they are is unknown"}: ${unsure.map(where).join(", ")}`,
+    );
+  if (mine.length || evidence.length) {
+    const byDir = {};
+    for (const f of mine) (byDir[f.dir] ??= []).push(f.path);
     const lines = [
-      outside.length &&
-        `in ${dir}, the acceptance library: ${outside.join(", ")}. Put ${outside.length > 1 ? "them" : "it"} back as ${startHead ? `it was when you started (\`git -C ${dir} checkout ${startHead} -- <path>\`, or revert your commit)` : `it was (\`git -C ${dir} restore <path>\`)`}, and remove files you created there; if a check there needs changing for your work, say so in your report`,
-      evidence.length &&
-        `the ticket evidence in ${path.join(main, config.notesDir, "runs")}: ${evidence.join(", ")}. Only the verifier writes evidence; say in your report what happened`,
+      ...Object.entries(byDir).map(
+        ([d, ps]) =>
+          `in ${d}, the acceptance library: ${ps.join(", ")}. Put ${ps.length > 1 ? "them" : "it"} back as at your start (\`git -C ${d} checkout ${heads[d]} -- <path>\`, or revert your commit), and remove files you created there; if a check there needs changing for your work, say so in your report`,
+      ),
+      evidence.length && `the ticket evidence in ${path.join(main, config.notesDir, "runs")}: ${evidence.join(", ")}. Only the verifier writes evidence; say in your report what happened`,
+      unsure.length && `these already had uncommitted changes before you started, so don't touch them; say in your report that they changed: ${unsure.map(where).join(", ")}`,
     ].filter(Boolean);
-    bounce(`You changed files only the verifier changes ({n}):\n- ${lines.join("\n- ")}\nKeep the \`WORKTREE:\` line at the end of your report.`);
+    bounce(
+      `You changed files only the verifier changes ({n}):\n- ${lines.join("\n- ")}\nKeep the \`WORKTREE:\` line at the end of your report.`,
+      [mine.length && `acceptance/ changed from a clean state: ${mine.map(where).join(", ")}`, evidence.length && `evidence changed: ${evidence.join(", ")}`]
+        .filter(Boolean)
+        .join("; "),
+    );
   }
+  if (blockedNoLine) pass(warnings);
 
   const res = spawnRetry(config.verifyCommand, [], {
     cwd: dir,
@@ -228,11 +280,13 @@ function gate() {
     maxBuffer: 64 * 1024 * 1024,
   });
   if (res.status === 0 && !res.error) {
-    // A clean run: a resumed one is judged from here.
-    try {
-      if (id) recordStart(root, id);
-    } catch {}
-    pass();
+    // A clean run: the records move on (scope.mjs's settle), so a resumed run
+    // is judged on its own changes.
+    if (!warnings.length)
+      try {
+        settle(root, id, dir);
+      } catch {}
+    pass(warnings);
   }
   // The report from stdout, the end of stderr (a crash, say), and why the
   // command didn't run, if it didn't.

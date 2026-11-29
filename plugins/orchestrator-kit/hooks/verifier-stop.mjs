@@ -1,29 +1,35 @@
 // SubagentStop hook (matcher: the kit's verifier, orchestrator-kit:verifier).
-// The verifier may change nothing in its ticket worktree but acceptance/.
-// The verifier guard only sees the file tools; Bash and PowerShell can write
-// anything (`sed -i`, `git checkout -- src`, `npm i`), so this gate checks the
-// result instead: before the verifier may hand back, every path changed in
-// its worktree since it started (commits and uncommitted files; see
-// scope.mjs) must be under acceptance/. Otherwise it's sent back to put them
-// back, at most maxVerifyBounces times per agent (the same budget as the
-// implementer's verify bounces); after that it may stop, and its report is
-// what the orchestrator has to go on.
+// The verifier may change nothing but acceptance/ in its ticket worktree, and
+// nothing in the main checkout. The verifier guard only sees the file tools;
+// Bash and PowerShell can write anything (`sed -i`, `git checkout -- src`,
+// `npm i`), so this gate checks the result instead (see scope.mjs): every
+// path changed since the verifier started, in its worktree and in the main
+// checkout.
 //
 // Which worktree: the verifier ends its report with `WORKTREE: <path>`, the
 // ticket worktree it checked (read like the implementer's: its final message
-// or its SubagentHandback report). The line is required, and must name a
-// ticket worktree, not the main checkout.
+// or its SubagentHandback report). The line is required, must name a ticket
+// worktree (not the main checkout), and, when its spawn prompt names
+// worktrees, one of those.
+//
+// What happens:
+//   - a path it changed from a clean state: sent back with how to put it
+//     back, at most maxVerifyBounces times (the implementer's verify budget);
+//   - a path that already had uncommitted changes when it started (maybe not
+//     its doing), no start record (can't tell), or the budget used up: it may
+//     stop, loudly (stop-gate.mjs's warnLoudly: the scope warnings file in the
+//     notes folder, read by the orchestrator, and a message to the user).
 //
 // With no .claude/orchestrator-kit.json (not a kit repo) it lets the verifier
 // stop. In a kit repo, if the gate can't tell (git gives no answer, a config
-// that can't be used, a state file it can't use), it sends the verifier back,
-// within the same budget.
+// that can't be used), it sends the verifier back, within the same budget,
+// and then lets it stop loudly.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACCEPTANCE_DIR, DEFAULTS, findConfigRoot, loadConfig, projectRoot, readStdin, VERIFIER } from "./config.mjs";
-import { inAcceptance, recordStart, scopeOf } from "./scope.mjs";
-import { reports, sendBack, worktreeLine } from "./stop-gate.mjs";
+import { inAcceptance, judge, settle } from "./scope.mjs";
+import { namedCheckouts, reports, sendBack, spawnPrompt, warnLoudly, worktreeLine } from "./stop-gate.mjs";
 import { fromBashPath, GitUnknown, mainRoot, samePath, worktrees } from "./worktrees.mjs";
 
 let input = {};
@@ -49,6 +55,8 @@ const id = input.agent_id ? String(input.agent_id).replace(/[^\w-]/g, "") : null
 const slug = path.resolve(root).replace(/[^a-zA-Z0-9]/g, "-").slice(-40);
 const counterFile = id ? path.join(os.tmpdir(), `orch-kit-vbounces-${slug}-${id}`) : null;
 let maxBounces = DEFAULTS.maxVerifyBounces;
+// Where a loud stop is written: known once the config and checkouts are.
+let loud = { main: root, notesDir: DEFAULTS.notesDir, worktree: null };
 
 const readCount = () => {
   try {
@@ -57,24 +65,24 @@ const readCount = () => {
     return null;
   }
 };
-// Lets it stop, clearing the count; after a clean run, the start record moves
-// to now, so a resumed run is judged on its own changes.
-const pass = (clean) => {
+const clearCount = () => {
   try {
     if (counterFile) fs.rmSync(counterFile, { force: true });
   } catch {}
-  if (clean && id)
-    try {
-      recordStart(root, id);
-    } catch {}
+};
+// Lets it stop; with `lines`, loudly.
+const stop = (lines = []) => {
+  clearCount();
+  if (lines.length) warnLoudly({ ...loud, agent: VERIFIER, agentId: id, lines });
   process.exit(0);
 };
-// Sends it back, or lets it stop once the budget is used up. Without a
-// counter (no agent_id, or it can't be written), Claude Code's own loop guard
-// (stop_hook_active) ends it.
-const bounce = (message) => {
+// Sends it back, or, once the budget is used up, lets it stop loudly with
+// `stillWrong`. Without a counter (no agent_id, or it can't be written),
+// Claude Code's own loop guard (stop_hook_active) ends it.
+const bounce = (message, stillWrong) => {
   const bounces = readCount() ?? (input.stop_hook_active ? maxBounces : 0);
-  if (bounces >= maxBounces) pass(false);
+  const giveUp = () => stop([`sent back ${bounces} time(s), and it's still so: ${stillWrong}`]);
+  if (bounces >= maxBounces) giveUp();
   let saved = false;
   try {
     if (counterFile) {
@@ -82,15 +90,17 @@ const bounce = (message) => {
       saved = true;
     }
   } catch {}
-  if (!saved && input.stop_hook_active) pass(false);
+  if (!saved && input.stop_hook_active) giveUp();
   sendBack(message.replace("{n}", `attempt ${bounces + 1} of ${maxBounces}`));
 };
+const KEEP_LINE = "Keep the `WORKTREE:` line at the end of your report.";
 
 try {
   if (kitError) throw kitError;
   gate();
 } catch (e) {
-  bounce(`The stop check failed (${e?.message ?? e}); try again ({n}). Keep the \`WORKTREE:\` line at the end of your report.`);
+  const why = e instanceof GitUnknown ? `git didn't run (${e.reason})` : String(e?.message ?? e);
+  bounce(`The stop check failed (${why}); try again ({n}). ${KEEP_LINE}`, `the stop check couldn't run: ${why}`);
 }
 
 function gate() {
@@ -99,40 +109,74 @@ function gate() {
   } catch {}
   const claimed = worktreeLine(reports(input));
 
-  let main;
-  let all = [];
-  try {
-    main = mainRoot(root);
-    if (main) all = worktrees(main);
-  } catch (e) {
-    if (!(e instanceof GitUnknown)) throw e;
-    bounce(`Couldn't list the checkouts: git didn't run (${e.reason}); try again ({n}). Keep the \`WORKTREE:\` line at the end of your report.`);
-  }
-  if (!main || !all.length)
-    bounce(`Couldn't list the checkouts (${main ? "git listed none" : `git says ${root} isn't a checkout`}); try again ({n}). Keep the \`WORKTREE:\` line at the end of your report.`);
+  const main = mainRoot(root);
+  const all = main ? worktrees(main) : [];
+  if (!main || !all.length) throw new GitUnknown(root, main ? "git listed no checkouts" : "not a checkout");
   const config = loadConfig(main) ?? loadConfig(kitRoot);
-  if (!config) pass(false); // removed since the check at the start
+  if (!config) stop(); // removed since the check at the start
   maxBounces = config.maxVerifyBounces;
+  loud = { main, notesDir: config.notesDir, worktree: claimed ?? null };
 
   const tickets = all.slice(1);
+  // The worktrees it was sent to, if its spawn prompt names any.
+  const given = namedCheckouts(spawnPrompt(input), tickets);
   if (!claimed)
     bounce(
-      `End your report with a line \`WORKTREE: <absolute path>\` naming the ticket worktree you checked, so the stop check can confirm you changed nothing outside ${ACCEPTANCE_DIR}/ there ({n}). Ticket worktrees: ${tickets.join(", ") || "none"}`,
+      `End your report with a line \`WORKTREE: <absolute path>\` naming the ticket worktree you checked, so the stop check can confirm you changed nothing outside ${ACCEPTANCE_DIR}/ there ({n}). ${given.length ? `You were given: ${given.join(", ")}` : `Ticket worktrees: ${tickets.join(", ") || "none"}`}`,
+      "its report has no WORKTREE line, so nothing was checked",
     );
   const want = path.resolve(main, fromBashPath(claimed));
   const dir = tickets.find((w) => samePath(w, want));
   if (!dir)
     bounce(
-      `Your report says WORKTREE: ${want}, which isn't a ticket worktree of this repo ({n}). Name the worktree you were given (not the main checkout). Ticket worktrees: ${tickets.join(", ") || "none"}`,
+      `Your report says WORKTREE: ${want}, which isn't a ticket worktree of this repo ({n}). Name the worktree you were given (not the main checkout). ${given.length ? `You were given: ${given.join(", ")}` : `Ticket worktrees: ${tickets.join(", ") || "none"}`}`,
+      `its WORKTREE line names ${want}, which isn't a ticket worktree, so nothing was checked`,
+    );
+  if (given.length && !given.some((g) => samePath(g, dir)))
+    bounce(
+      `Your report says WORKTREE: ${dir}, but you were sent to ${given.join(", ")} ({n}). Check the worktree you were given, and name it on the WORKTREE line; if you worked somewhere else by mistake, say so in your report.`,
+      `its WORKTREE line names ${dir}, but its brief names ${given.join(", ")}; checked neither`,
+    );
+  loud.worktree = dir;
+
+  const { recorded, findings, heads } = judge({
+    root,
+    agentId: id,
+    main,
+    notesDir: config.notesDir,
+    checks: [
+      { dir, allowed: inAcceptance },
+      { dir: main, allowed: () => false },
+    ],
+  });
+  const where = (f) => `${f.path}${samePath(f.dir, main) ? " (main checkout)" : ""}`;
+  const mine = findings.filter((f) => f.before === "clean");
+  const unsure = findings.filter((f) => f.before !== "clean");
+  const warnings = [];
+  if (!recorded) warnings.push("no start record (SubagentStart didn't record one), so commits weren't checked and uncommitted files couldn't be told apart");
+  if (unsure.length)
+    warnings.push(
+      `changed during the run, but ${recorded ? "they already had uncommitted changes when it started, so they may not be its doing" : "whose they are is unknown"}: ${unsure.map(where).join(", ")}`,
     );
 
-  const { outside, checkedCommits, startHead } = scopeOf({ root, agentId: id, dir, main, notesDir: config.notesDir, allowed: inAcceptance });
-  if (!outside.length) pass(true);
-  const shown = outside.slice(0, 30).join(", ") + (outside.length > 30 ? `, and ${outside.length - 30} more` : "");
-  const undo = startHead
-    ? `Put each back as it was when you started: \`git -C ${dir} checkout ${startHead} -- <path>\` (or \`git -C ${dir} restore <path>\`), and remove files you created.`
-    : `Put each back (\`git -C ${dir} restore <path>\`), and remove files you created.`;
-  bounce(
-    `You changed files outside ${ACCEPTANCE_DIR}/ in ${dir}${checkedCommits ? " since you started" : " (uncommitted)"} ({n}): ${shown}. The verifier changes nothing but ${ACCEPTANCE_DIR}/, by any tool. ${undo} If the app needs a change to pass a check, that's a FAIL for your report, not a fix. Keep the \`WORKTREE:\` line at the end of your report.`,
-  );
+  if (mine.length) {
+    const byDir = {};
+    for (const f of mine) (byDir[f.dir] ??= []).push(f.path);
+    const undo = Object.entries(byDir)
+      .map(([d, ps]) => `in ${d}: ${ps.join(", ")}. Put ${ps.length > 1 ? "them" : "it"} back as at your start (\`git -C ${d} checkout ${heads[d]} -- <path>\`, or remove a file you created)`)
+      .join("; ");
+    const leave = unsure.length
+      ? ` These already had uncommitted changes before you started, so don't touch them; say in your report that they changed: ${unsure.map(where).join(", ")}.`
+      : "";
+    bounce(
+      `You changed files you mustn't ({n}): the verifier changes nothing but ${ACCEPTANCE_DIR}/ in its ticket worktree, and nothing in the main checkout, by any tool. ${undo}.${leave} If the app needs a change for a check to pass, that's a FAIL for your report, not a fix. ${KEEP_LINE}`,
+      `changed from a clean state: ${mine.map(where).join(", ")}${unsure.length ? `; ${warnings.at(-1)}` : ""}`,
+    );
+  }
+  if (warnings.length) stop(warnings);
+  // Clean: the records move on (scope.mjs's settle).
+  try {
+    settle(root, id, dir);
+  } catch {}
+  stop();
 }
