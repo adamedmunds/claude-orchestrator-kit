@@ -24,5 +24,6 @@
   "worktreeCopy": [".env", ".env.local"],
   "worktreeSetup": ["npm ci"],
   "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
-  "branchPrefix": "feat/"
+  "branchPrefix": "feat/",
+  "conflictingPlugins": ["superpowers@claude-plugins-official"]
 }

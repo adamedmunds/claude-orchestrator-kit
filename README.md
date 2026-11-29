@@ -83,7 +83,8 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
   "worktreeCopy": [".env", ".env.local"],
   "worktreeSetup": ["npm ci"],
   "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
-  "branchPrefix": "feat/"
+  "branchPrefix": "feat/",
+  "conflictingPlugins": ["superpowers@claude-plugins-official"]
 }
 ```
 
@@ -101,6 +102,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 | `worktreeSetup` | list of strings or `{ "dir": string, "command": string }` | Run in a new worktree, e.g. `{ "dir": "apps/web", "command": "npm ci" }`. |
 | `ticketPattern` | non-empty string (a regular expression) | Ticket keys, matched lowercased; also the worktree folder name. |
 | `branchPrefix` | string | Ticket branches are `<branchPrefix><ticket>-<slug>`. |
+| `conflictingPlugins` | list of non-empty strings | Plugins with their own workflow that repo setup (the plugin's `/kit-init`) switches off for the repo. Default: `["superpowers@claude-plugins-official"]`. The legacy install ignores it. |
 
 ## Parallel tickets
 
