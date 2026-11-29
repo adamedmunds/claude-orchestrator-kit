@@ -14,7 +14,7 @@ The script merges: other keys stay as they are, deny rules already there aren't 
 
 ## Steps
 
-1. **Dry run.** Run `orchestrator-kit-machine-setup` (the plugin's command, on the PATH in Bash and PowerShell; `node <plugin folder>/scripts/machine-setup.mjs` is the same thing). It writes nothing.
+1. **Dry run.** Run `orchestrator-kit-machine-setup` (the plugin's command, on the PATH; `node <plugin folder>/scripts/machine-setup.mjs` is the same thing; run it from the Bash tool, with each argument in single quotes). It writes nothing.
 2. **Show the user the output as it is**: the Node check, the settings file path, the list of changes and the diff. Don't summarise it away. Note the `File hash:` line: it pins the apply to the file the user saw.
    - If it refuses (the settings file isn't valid JSON, or a key has the wrong shape), tell the user what it said and stop. Don't fix the file yourself.
    - If it says "Nothing to change", say so and go to step 4.

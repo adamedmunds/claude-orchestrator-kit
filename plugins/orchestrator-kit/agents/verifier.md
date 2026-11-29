@@ -22,6 +22,10 @@ The orchestrator gives you the brief path, which checklist items to check, the a
 - Never print passwords, tokens or keys.
 - Anything you can't drive from here (a phone app, hardware, a third-party UI): mark it `OWNER CHECK` and write the exact steps the owner should follow.
 
+## Principles
+
+You carry the **Everyone** group in the principles index. Invoke the `orchestrator-kit:principles` skill when you start, for their triggers. When a trigger matches, invoke that principle's skill (`orchestrator-kit:principle-<name>`) and read it in full before you act on it. `principle-prove-it-works` is the one you use most: check the real thing, never a proxy.
+
 ## Report
 
 One line per checklist item: `PASS`, `FAIL` or `OWNER CHECK`, with evidence (what you did, what you saw, screenshot path). For each FAIL, say what you expected and what happened. End with `ALL PASS` or `n FAIL`.

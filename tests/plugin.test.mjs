@@ -110,6 +110,105 @@ describe("skills", () => {
     });
 });
 
+// The principles (design §14): the index skill lists all 24 in the design's
+// groups, each a skill of its own; each agent's prompt names its groups.
+const PRINCIPLE_GROUPS = {
+  Everyone: [
+    "prove-it-works",
+    "test-behavior-not-implementation",
+    "fix-root-causes",
+    "sequence-verifiable-units",
+    "laziness-protocol",
+    "subtract-before-you-add",
+    "encode-lessons-in-structure",
+  ],
+  "Shaping code": [
+    "foundational-thinking",
+    "model-the-domain",
+    "boundary-discipline",
+    "type-system-discipline",
+    "minimize-reader-load",
+    "redesign-from-first-principles",
+    "migrate-callers-then-delete-legacy-apis",
+    "make-operations-idempotent",
+    "separate-before-serializing-shared-state",
+  ],
+  "Stuck or measuring": ["attack-the-premise", "explain-the-number", "build-the-lever", "outcome-oriented-execution"],
+  "Product and UX": ["experience-first", "exhaust-the-design-space"],
+  "Running agents": ["guard-the-context-window", "never-block-on-the-human"],
+};
+const AGENT_GROUPS = {
+  orchestrator: Object.keys(PRINCIPLE_GROUPS),
+  implementer: ["Everyone", "Shaping code", "Stuck or measuring"],
+  reviewer: ["Everyone", "Shaping code"],
+  verifier: ["Everyone"],
+};
+
+describe("principles", () => {
+  const skills = path.join(plugin, "skills");
+  const leaves = fs.readdirSync(skills).filter((d) => d.startsWith("principle-"));
+  const index = fs.readFileSync(path.join(skills, "principles", "SKILL.md"), "utf8");
+  const all = Object.values(PRINCIPLE_GROUPS).flat();
+
+  test("there are 24 principle skills, one per principle, plus the index", () => {
+    assert.equal(all.length, 24);
+    assert.deepEqual(leaves.sort(), all.map((p) => `principle-${p}`).sort());
+    assert.ok(fs.existsSync(path.join(skills, "principles", "SKILL.md")));
+  });
+  test("the index lists every principle under its group, in the design's order", () => {
+    const sections = index.split(/^## /m).slice(1);
+    assert.deepEqual(
+      sections.map((s) => s.split("\n")[0].trim()),
+      Object.keys(PRINCIPLE_GROUPS),
+    );
+    for (const s of sections) {
+      const group = s.split("\n")[0].trim();
+      const named = [...s.matchAll(/`principle-([a-z-]+)`/g)].map((m) => m[1]);
+      assert.deepEqual(named, PRINCIPLE_GROUPS[group], group);
+    }
+  });
+  test("every principle the index names is a skill that exists", () => {
+    const named = [...index.matchAll(/principle-([a-z][a-z-]*[a-z])/g)].map((m) => m[1]);
+    assert.ok(named.length >= 24);
+    for (const p of named) assert.ok(fs.existsSync(path.join(skills, `principle-${p}`, "SKILL.md")), `principle-${p}`);
+  });
+  test("the index carries the naming rule", () =>
+    assert.match(index, /Name each principle that shaped a decision and the specific choice it changed\. Cite only principles read in full this session\./));
+  // A model can't read a skill file outside the repo without permission, so
+  // the principles must be reachable through the Skill tool.
+  test("the index and every principle can be invoked by the model", () => {
+    for (const d of ["principles", ...leaves])
+      assert.doesNotMatch(fs.readFileSync(path.join(skills, d, "SKILL.md"), "utf8"), /^disable-model-invocation:\s*true/m, d);
+  });
+  // Thin in pstack, filled out here: each gives its rule, when it applies,
+  // and a test.
+  for (const p of ["exhaust-the-design-space", "migrate-callers-then-delete-legacy-apis", "guard-the-context-window", "encode-lessons-in-structure"])
+    test(`principle-${p} says when it applies and gives a test`, () => {
+      const body = fs.readFileSync(path.join(skills, `principle-${p}`, "SKILL.md"), "utf8").split(/^---$/m)[2];
+      assert.match(body, /^\*\*When (it|this) applies:\*\*/m);
+      assert.match(body, /^The test: .+\?/m);
+      assert.ok(body.split(/\n\s*\n/).length >= 5, "still thin");
+    });
+  for (const [agent, groups] of Object.entries(AGENT_GROUPS))
+    test(`the ${agent} prompt names its principles groups and the index skill`, () => {
+      const text = fs.readFileSync(path.join(plugin, "agents", `${agent}.md`), "utf8");
+      const section = /^## Principles\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text)?.[1];
+      assert.ok(section, "no ## Principles section");
+      assert.match(section, /`orchestrator-kit:principles`/);
+      for (const g of Object.keys(PRINCIPLE_GROUPS))
+        if (groups.includes(g)) assert.match(section, new RegExp(`\\*\\*${g}\\*\\*`), g);
+        else assert.doesNotMatch(section, new RegExp(`\\*\\*${g}\\*\\*`), `${g} isn't the ${agent}'s`);
+    });
+  test("the orchestrator and the reviewer carry the naming rule; the orchestrator logs with the kit's command", () => {
+    const read = (a) => fs.readFileSync(path.join(plugin, "agents", `${a}.md`), "utf8");
+    for (const a of ["orchestrator", "reviewer"])
+      assert.match(read(a), /Name each principle that shaped a decision and the specific choice it changed; cite only principles read in full this session\./, a);
+    const m = /`(orchestrator-kit-log-decision) <[^`]*decisions\.tsv> <phase> <decision> <why> <principle> <evidence> <result>`/.exec(read("orchestrator"));
+    assert.ok(m, "no decision log command line");
+    assert.ok(fs.existsSync(path.join(plugin, "bin", m[1])));
+  });
+});
+
 // Claude Code puts the plugin's bin/ on the Bash and PowerShell tools' PATH:
 // the sh form for Bash (and macOS/Linux), the .cmd form for Windows.
 describe("bin/", () => {

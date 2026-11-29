@@ -5,6 +5,8 @@ A drop-in workflow for Claude Code: one **orchestrator** session (Fable) takes t
 > **In progress: the kit as a Claude Code plugin.** This repo is becoming a plugin marketplace, with the plugin in [`plugins/orchestrator-kit/`](plugins/orchestrator-kit/) (config in `.claude/orchestrator-kit.json`; its hooks do nothing in a repo without that file). **The plugin requires Node on PATH** (the hooks need Node 16.9 or later; `npm test` needs Node 21 or later): its guards fail closed, so without Node every Bash, PowerShell, Edit and Write call is blocked in every repo while the plugin is enabled, not only in kit repos. It isn't ready for use yet. Until it is, `template/` and `install.mjs`, described below, are the stable install.
 >
 > Setting up with the plugin: `/kit-machine-setup` once per device (the Fable effort level and `.env` deny rules in `~/.claude/settings.json`, shown before it writes), then `/kit-init` in each repo (just for you, the default, or the whole repo; it never edits CLAUDE.md, and puts the agents' workflow facts in `.claude/orchestrator-kit/project.md`). `orchestrator-kit-doctor` checks a repo's setup. The skills also answer to `/orchestrator-kit:kit-init` and `/orchestrator-kit:kit-machine-setup`.
+>
+> Skills for understanding code and writing about it: `/how`, `/why`, `/teach`, `/blast-radius`, `/technical-writing` and `/unslop`, plus `/principles`, an index of 24 engineering principles that the agents carry (each is also a `principle-*` skill). `orchestrator-kit-log-decision` appends a row to a ticket's decision log. These are adapted from Cursor's pstack plugin (MIT); see [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES).
 
 ```
 you ──tickets──▶ orchestrator (Fable, never writes code; main checkout, stays on main)
