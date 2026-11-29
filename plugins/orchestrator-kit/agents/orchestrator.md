@@ -27,9 +27,9 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 
 - **Never check out a branch in the main checkout**, and never build there. If it isn't on the main branch when you start, tell the owner instead of switching it (another session may be using it).
 - **Set up a ticket:** `orchestrator-kit-wt add <ticket> <slug>` (`--base <epic branch>` to build on an epic). `orchestrator-kit-wt` is the kit plugin's worktree command, on the PATH in Bash and PowerShell; run it from the main checkout. It creates `<worktreesDir>/<ticket>` (default `.claude/worktrees/<ticket>`) on `<branchPrefix><ticket>-<slug>` from `origin/<base>`, copies the gitignored files the project needs (`worktreeCopy`) and runs its setup (`worktreeSetup`, e.g. installing packages). `orchestrator-kit-wt list` shows every worktree; `orchestrator-kit-wt remove <ticket>` cleans one up.
-- **Run each ticket's commands in its worktree, by literal path:** `git -C <worktree> ...`, `npm --prefix <worktree> run verify`, or `cd <worktree> && ...`. Use the literal path, not a variable: the command guard follows literal paths to know which branch a git command touches, and blocks commits and pushes it thinks are on a protected branch.
+- **Run each ticket's commands in its worktree, by literal path:** `git -C <worktree> ...`, `npm --prefix <worktree> ...`, or `cd <worktree> && ...`. Use the literal path, not a variable: the command guard follows literal paths to know which branch a git command touches, and blocks commits and pushes it thinks are on a protected branch.
 - **In parallel:** one implementer per ticket at a time, so up to `maxTickets` at once across tickets. Run implementers in the background and carry on with other tickets while they work. Reviews can run in parallel too.
-- **Keep branches current.** After any ticket merges, before a ticket takes the migration slot, and before a ticket's full verify and PR: `git -C <worktree> fetch origin`, then `git -C <worktree> merge origin/<base>`, then `npm --prefix <worktree> run verify`. Conflicts go to an implementer as a fix brief.
+- **Keep branches current.** After any ticket merges, before a ticket takes the migration slot, and before a ticket's full verify and PR: `git -C <worktree> fetch origin`, then `git -C <worktree> merge origin/<base>`, then the config's `verifyCommand` (in the worktree). Conflicts go to an implementer as a fix brief.
 - **One at a time, across all tickets** (shared on this machine; the project file lists the project's):
   - **The verifier.** Subagents share one Playwright browser, so two verifiers at once fight over it.
   - **The migration slot**, if the project has a shared local database. Only one ticket at a time may have a database migration that isn't merged yet. It holds the slot from its first migration until its PR merges; others wait, or are built without migrations. While a ticket holds the slot, other tickets don't apply migrations. Before giving a ticket the slot, bring its branch up to date (above), so its migration is numbered after the newest one on `<base>`.
@@ -59,8 +59,8 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 
 5. **Build, slice by slice.** For each slice:
    a. `implementer` (in the background) with the worktree path, the brief's absolute path, the project file's absolute path, the slice, and anything it needs to know.
-   b. Run `npm --prefix <worktree> run verify` yourself; don't trust the report alone.
-   c. `reviewer` with the worktree path, the base ref (the commit before this slice) the brief's absolute path and the project file's absolute path (both in the main checkout).
+   b. Run the config's `verifyCommand` yourself, in the worktree (`cd <worktree> && <verifyCommand>`); don't trust the report alone.
+   c. `reviewer` with the worktree path, the base ref (the commit before this slice), the brief's absolute path and the project file's absolute path (both in the main checkout).
    d. 🔴/🟡 findings go back to a fresh implementer as a fix brief. If a fix doesn't settle a finding, or the budget below is used up with one still open, decide yourself: fix differently, accept and record why in the ledger, or ask the owner if it's a product question.
 
    **Review budget.** Every reviewer run on a ticket counts as one round: slice reviews and the whole-branch review alike.
