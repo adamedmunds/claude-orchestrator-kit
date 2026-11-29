@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+// Machine setup for the orchestrator kit: what a plugin can't set, merged
+// into Claude Code's user settings (~/.claude/settings.json, or
+// $CLAUDE_CONFIG_DIR/settings.json):
+//   - modelSettings["claude-fable-5-2"].effortLevel = "high": the orchestrator
+//     session's effort (`claude --agent` ignores an agent's `effort:` line);
+//   - permissions.deny: the .env read rules, as Read(**/.env) and so on, so
+//     the file tools can't open real .env files in any project.
+// It also checks that `node` on PATH is new enough for the hooks.
+//
+//   orchestrator-kit-machine-setup             show what would change (dry run)
+//   orchestrator-kit-machine-setup --apply     make the change
+//   orchestrator-kit-machine-setup --apply --force
+//                                              also replace an effortLevel you set yourself
+//
+// Other keys are left alone, the deny list keeps its order (rules already
+// there aren't added twice), and running it again changes nothing. A missing
+// settings file is created; one that isn't valid JSON is refused, untouched.
+import fs from "node:fs";
+import path from "node:path";
+import {
+  ENV_DENY_RULES,
+  FABLE_EFFORT,
+  FABLE_MODEL,
+  isObject,
+  lineDiff,
+  MIN_NODE_TEXT,
+  nodeOnPath,
+  readJsonFile,
+  toJson,
+  userSettingsFile,
+} from "./kit-lib.mjs";
+
+const USAGE = "Usage: orchestrator-kit-machine-setup [--dry-run | --apply] [--force]";
+const args = process.argv.slice(2);
+for (const a of args)
+  if (!["--dry-run", "--apply", "--force"].includes(a)) {
+    console.error(`Unknown option: ${a}\n${USAGE}`);
+    process.exit(1);
+  }
+if (args.includes("--dry-run") && args.includes("--apply")) {
+  console.error(`Pick one of --dry-run and --apply.\n${USAGE}`);
+  process.exit(1);
+}
+const apply = args.includes("--apply");
+const force = args.includes("--force");
+
+let failed = false;
+
+// --- Node -------------------------------------------------------------------
+const node = nodeOnPath();
+if (node.ok) console.log(`PASS  Node on PATH: ${node.version} (the hooks need ${MIN_NODE_TEXT} or later)`);
+else {
+  failed = true;
+  console.log(
+    node.version
+      ? `FAIL  Node on PATH: ${node.version} is older than ${MIN_NODE_TEXT}, which the hooks need. Install a newer Node.`
+      : `FAIL  Node on PATH: no \`node\` found. The kit's hooks need Node ${MIN_NODE_TEXT} or later on PATH; without it they block every tool call.`,
+  );
+}
+
+// --- settings ----------------------------------------------------------------
+const file = userSettingsFile();
+console.log(`\nSettings file: ${file}`);
+const read = readJsonFile(file);
+if (read.error) {
+  console.error(
+    `Refusing to change ${file}: it ${read.error}. Fix it by hand (or move it aside) and run this again; nothing was written.`,
+  );
+  process.exit(1);
+}
+const before = read.exists ? read.data : {};
+const next = structuredClone(before);
+const changes = [];
+const notes = [];
+
+// modelSettings["claude-fable-5-2"].effortLevel
+if (next.modelSettings !== undefined && !isObject(next.modelSettings)) refuse("`modelSettings` isn't an object");
+next.modelSettings ??= {};
+if (next.modelSettings[FABLE_MODEL] !== undefined && !isObject(next.modelSettings[FABLE_MODEL]))
+  refuse(`\`modelSettings["${FABLE_MODEL}"]\` isn't an object`);
+next.modelSettings[FABLE_MODEL] ??= {};
+const fable = next.modelSettings[FABLE_MODEL];
+const where = `modelSettings["${FABLE_MODEL}"].effortLevel`;
+if (fable.effortLevel === undefined) {
+  fable.effortLevel = FABLE_EFFORT;
+  changes.push(`set ${where} to "${FABLE_EFFORT}"`);
+} else if (fable.effortLevel === FABLE_EFFORT) {
+  notes.push(`${where} is already "${FABLE_EFFORT}"`);
+} else if (force) {
+  changes.push(`set ${where} to "${FABLE_EFFORT}" (was ${JSON.stringify(fable.effortLevel)}; --force)`);
+  fable.effortLevel = FABLE_EFFORT;
+} else {
+  notes.push(
+    `${where} is ${JSON.stringify(fable.effortLevel)}, which you set; kept. The kit recommends "${FABLE_EFFORT}" (--force sets it).`,
+  );
+}
+
+// permissions.deny
+if (next.permissions !== undefined && !isObject(next.permissions)) refuse("`permissions` isn't an object");
+next.permissions ??= {};
+if (next.permissions.deny !== undefined && !Array.isArray(next.permissions.deny))
+  refuse("`permissions.deny` isn't a list");
+next.permissions.deny ??= [];
+const added = ENV_DENY_RULES.filter((r) => !next.permissions.deny.includes(r));
+next.permissions.deny.push(...added);
+if (added.length) changes.push(`add to permissions.deny: ${added.join(", ")}`);
+else notes.push("permissions.deny already has the .env read rules");
+
+// --- report and write ----------------------------------------------------------
+for (const n of notes) console.log(`  ok: ${n}`);
+if (!changes.length) {
+  console.log("\nNothing to change.");
+  process.exit(failed ? 1 : 0);
+}
+const indent = read.exists ? read.indent : 2;
+const afterText = toJson(next, indent);
+// The file as it is now, so the diff shows exactly what writing changes
+// (including any reformatting: the file is written back as plain JSON).
+const beforeText = read.exists && !read.empty ? read.text.replace(/^﻿/, "") : "";
+console.log(read.exists ? "\nChanges:" : "\nChanges (the file doesn't exist yet; it will be created):");
+for (const c of changes) console.log(`  - ${c}`);
+console.log(`\n${lineDiff(beforeText, afterText)}`);
+if (!apply) {
+  console.log("\nDry run: nothing was written. Run with --apply to make these changes.");
+  process.exit(failed ? 1 : 0);
+}
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, afterText);
+console.log(`\nWrote ${file}.`);
+process.exit(failed ? 1 : 0);
+
+function refuse(why) {
+  console.error(`Refusing to change ${file}: ${why}. Fix it by hand and run this again; nothing was written.`);
+  process.exit(1);
+}

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Machine setup for the orchestrator kit (scripts/machine-setup.mjs):
+#   orchestrator-kit-machine-setup [--dry-run | --apply] [--force]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-machine-setup.cmd instead.
+exec node "$(dirname "$0")/../scripts/machine-setup.mjs" "$@"
