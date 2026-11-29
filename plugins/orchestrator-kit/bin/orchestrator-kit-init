@@ -1,0 +1,6 @@
+#!/bin/sh
+# Repo setup for the orchestrator kit (scripts/kit-init.mjs), run inside the repo:
+#   orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-init.cmd instead.
+exec node "$(dirname "$0")/../scripts/kit-init.mjs" "$@"
