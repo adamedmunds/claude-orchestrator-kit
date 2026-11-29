@@ -16,6 +16,10 @@
 //   - the implementer stop gate is wired in the plugin's hooks.json
 //   - the config's verifyCommand passes and ran at least one step
 //     (--skip-verify skips it: WARN), and what it needs is on the base branch
+//   - the acceptance library's config, helper and npm script are there, and
+//     `npx playwright --version` resolves (FAIL when the config has
+//     "acceptance": true, WARN when the library isn't set up yet); the
+//     library itself isn't run (it needs the app running)
 //   - the config's conflictingPlugins are switched off for this repo (WARN)
 //   - machine setup is done (WARN)
 //
@@ -405,6 +409,45 @@ else {
     if (!ref) failed(label, `the base branch ${base} has no commits here or on origin`, FIX);
     else if (lacking.length) failed(label, `${ref} doesn't have ${lacking.join(" and ")}, which \`${config.verifyCommand}\` needs`, FIX);
     else pass(label, `${ref} has what \`${config.verifyCommand}\` needs`);
+  }
+}
+
+// --- acceptance library -------------------------------------------------------------
+// Set up, not run: the library needs the app running, so the doctor only
+// checks its files and npm script are there and that Playwright resolves.
+// A config with "acceptance": true (what kit-init writes) makes a missing
+// piece a FAIL; an older config without it only warns.
+{
+  const LIB = "Acceptance library";
+  const PW = "Playwright";
+  const INSTALL = "npm i -D @playwright/test, then npx playwright install chromium";
+  if (!config) for (const label of [LIB, PW]) warn(label, ...NEEDS_CONFIG);
+  else {
+    const required = config.acceptance === true;
+    const missing = [];
+    const configs = fs.statSync(path.join(root, "acceptance"), { throwIfNoEntry: false })?.isDirectory()
+      ? fs.readdirSync(path.join(root, "acceptance")).filter((f) => /^playwright\.config\.[cm]?[jt]s$/.test(f))
+      : [];
+    if (!configs.length) missing.push("acceptance/playwright.config.ts");
+    if (!["ac.ts", "ac.mjs", "ac.js"].some((f) => fs.existsSync(path.join(root, "acceptance", "_kit", f)))) missing.push("the helper acceptance/_kit/ac.ts");
+    if (typeof readJsonFile(path.join(root, "package.json")).data?.scripts?.acceptance !== "string") missing.push('the "acceptance" npm script');
+    const FIX = "run orchestrator-kit-init: it adds what's missing and keeps what's there";
+    if (!missing.length) pass(LIB, `acceptance/${configs[0]}, the helper and the "acceptance" npm script are there`);
+    else if (required) failed(LIB, `the config says this repo has the acceptance library ("acceptance": true), but it's missing ${missing.join(", ")}`, FIX);
+    else if (missing.length === 3) warn(LIB, "not set up yet: no acceptance/ library", `${FIX}, then set "acceptance": true in .claude/orchestrator-kit.json`);
+    else warn(LIB, `partly set up: missing ${missing.join(", ")}`, FIX);
+
+    if (!required && missing.length === 3) warn(PW, "not checked: no acceptance library yet", `set up the library first, then ${INSTALL}`);
+    else {
+      // --no: never download Playwright just to answer; only the repo's own counts.
+      const r = spawnSync("npx --no -- playwright --version", { cwd: root, shell: true, encoding: "utf8", timeout: 120 * 1000 });
+      const version = r.status === 0 ? /\d+\.\d+\.\d+\S*/.exec(r.stdout ?? "")?.[0] : null;
+      if (version) pass(PW, `npx playwright --version answers ${version}`);
+      else {
+        const why = r.error ? r.error.code ?? r.error.message : (`${r.stderr ?? ""}\n${r.stdout ?? ""}`.trim().split(/\r?\n/)[0] || `exit ${r.status}`);
+        (required ? failed : warn)(PW, `npx playwright --version doesn't resolve in ${root} (${why.slice(0, 200)})`, INSTALL);
+      }
+    }
   }
 }
 
