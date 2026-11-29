@@ -37,6 +37,11 @@ const CHECKS = [
 const machine = path.join(tmp, "claude-config");
 fs.mkdirSync(machine);
 assert.equal(runScript("machine-setup.mjs", ["--apply"], tmp, { CLAUDE_CONFIG_DIR: machine }).status, 0);
+// As a marketplace install leaves it: the plugin listed in enabledPlugins.
+{
+  const f = path.join(machine, "settings.json");
+  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, "utf8")), enabledPlugins: { "orchestrator-kit@orchestrator-kit": true } }));
+}
 // A copy of it, with `change` applied to its settings.json.
 function machineWith(change) {
   const dir = path.join(tmp, `config-${n++}`);
@@ -154,6 +159,22 @@ describe("doctor: the environment", () => {
     assert.match(r.out, /a lower settings layer switches orchestrator-kit@mine off, but a higher one switches it on/);
   });
 
+  test("the plugin in no settings layer warns that it can't confirm it's installed", () => {
+    const r = doctor(setUp(), [], { CLAUDE_CONFIG_DIR: machineWith(({ enabledPlugins, ...s }) => s) });
+    only(r, { "Plugin enabled": "WARN" });
+    assert.match(r.out, /isn't in enabledPlugins in any settings layer, so the doctor can't confirm it's installed[\s\S]*fix: check \/plugin/);
+  });
+
+  test("machine settings that can't be read warn where it matters", () => {
+    const config = path.join(tmp, `config-${n++}`);
+    fs.mkdirSync(config);
+    fs.writeFileSync(path.join(config, "settings.json"), "{ nope");
+    const r = doctor(setUp(), [], { CLAUDE_CONFIG_DIR: config });
+    only(r, { "Machine setup": "WARN", "Hooks enabled": "WARN", "Plugin enabled": "WARN" });
+    assert.match(r.out, /^WARN {2}Machine setup: .*settings\.json isn't valid JSON/m);
+    assert.match(r.out, /fix: fix it by hand, then run \/kit-machine-setup/);
+  });
+
   test("a project agent named like a kit agent fails, whatever its file is called", () => {
     const dir = setUp();
     fs.mkdirSync(file(dir, ".claude/agents"));
@@ -198,7 +219,7 @@ describe("doctor: the environment", () => {
     const empty = path.join(tmp, `config-${n++}`);
     fs.mkdirSync(empty);
     const r = doctor(setUp(), [], { CLAUDE_CONFIG_DIR: empty });
-    only(r, { "Machine setup": "WARN" });
+    only(r, { "Machine setup": "WARN", "Plugin enabled": "WARN" }); // an empty config lists no plugin either
     assert.match(r.out, /fix: run \/kit-machine-setup/);
   });
 
@@ -238,10 +259,31 @@ describe("doctor: the config and project file", () => {
 
   test("a default branch that isn't protected warns", () => {
     const dir = setUp();
-    git(dir, "checkout", "-q", "-b", "develop");
+    git(dir, "update-ref", "refs/remotes/origin/develop", "HEAD");
+    git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
     const r = doctor(dir);
     only(r, { "Protected branches": "WARN" });
-    assert.match(r.out, /the default branch develop .* isn't in protectedBranches[\s\S]*fix: add "develop" to protectedBranches/);
+    assert.match(r.out, /the default branch develop \(from origin\/HEAD\) isn't in protectedBranches[\s\S]*fix: add "develop" to protectedBranches/);
+  });
+
+  test("with no origin/HEAD, main or master, the current branch is only a guess: a warning, never a pass", () => {
+    const dir = fixtureRepo(path.join(tmp, `r${n++}`), { branch: "feat/abc-1" });
+    assert.equal(runScript("kit-init.mjs", [], dir).status, 0);
+    const f = file(dir, ".claude/orchestrator-kit/project.md");
+    fs.writeFileSync(f, fs.readFileSync(f, "utf8").replaceAll("<fill in>", "none"));
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Protected branches": "WARN" });
+    assert.match(r.out, /couldn't find the default branch .*the current branch is feat\/abc-1[\s\S]*fix: check protectedBranches .* by hand/);
+  });
+
+  test("a heading that appears twice warns, and every copy must be filled in", () => {
+    const dir = setUp();
+    const f = file(dir, ".claude/orchestrator-kit/project.md");
+    fs.appendFileSync(f, "\n## Tracker\n\n<fill in>\n\n## Merge style\n\n`gh pr merge --merge`\n");
+    const r = doctor(dir);
+    only(r, { "Project file": "WARN" });
+    assert.match(r.out, /not filled in: Tracker; headings more than once: Tracker, Merge style \(keep each fact in one place\)/);
   });
 
   test("placeholders left in the project file warn, listing the headings", () => {
