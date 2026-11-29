@@ -1,6 +1,6 @@
 ---
 name: kit-init
-description: Sets up the current git repo for the orchestrator kit. Asks whether it's just for this developer or the whole repo, writes the kit config, the kit's project file, scripts/verify.mjs and the npm scripts, switches off conflicting plugins, fills in the project file from the repo, then runs the kit doctor. Never edits CLAUDE.md. Use when the user asks to set up, initialise or install the orchestrator kit in a repo.
+description: Sets up the current git repo for the orchestrator kit. Asks whether it's just for this developer or the whole repo, writes the kit config, the kit's project file, the verification guide template, scripts/verify.mjs and the npm scripts, switches off conflicting plugins, fills in the project file from the repo, writes and proves the verification guide, then runs the kit doctor. Never edits CLAUDE.md. Use when the user asks to set up, initialise or install the orchestrator kit in a repo.
 ---
 
 # Orchestrator kit: repo setup
@@ -12,7 +12,7 @@ Set up the repo the session is in for the orchestrator kit. The kit's commands a
 ## Steps
 
 1. **Ask the mode**, in one question:
-   - **Just for me** (recommended for a shared repo, and the default): the kit config and the project file stay on this machine (in `.git/info/exclude`), and conflicting plugins are switched off in `.claude/settings.local.json`. Teammates are unaffected. `scripts/verify.mjs` and the npm scripts are still meant to be committed.
+   - **Just for me** (recommended for a shared repo, and the default): the kit config and the project file stay on this machine (in `.git/info/exclude`), and conflicting plugins are switched off in `.claude/settings.local.json`. Teammates are unaffected. `scripts/verify.mjs`, the npm scripts and the verification guide (`.claude/skills/verify-app/`) are still meant to be committed.
    - **Whole repo**: everything is committed and conflicting plugins are switched off in `.claude/settings.json`, for a team that has adopted the kit.
 
    If the user already said which, don't ask again.
@@ -25,8 +25,10 @@ Set up the repo the session is in for the orchestrator kit. The kit's commands a
    - If `scripts/verify.mjs` was written with example steps (the script says so), set its steps to the repo's real test, type and lint commands (slow ones `full: true`).
    - If the project file names never-run commands that `blockedCommands` in `.claude/orchestrator-kit.json` doesn't block yet, add them there too (the example config blocks `supabase db push` and `supabase db reset`; remove those if the repo doesn't use Supabase).
 
-4. **Ask the owner once** for everything the repo didn't show, as one batched question with your best guess for each (for example: the tracker, owner-only checks, release-note needs, merge style, the test account env var names). Fill in their answers. Anything they leave open stays `<fill in>` and the doctor will warn about it.
+4. **Ask the owner once** for everything the repo didn't show, as one batched question with your best guess for each (for example: the tracker, owner-only checks, release-note needs, merge style). Fill in their answers. Anything they leave open stays `<fill in>` and the doctor will warn about it.
 
-5. **Run the doctor**: `orchestrator-kit-doctor`. Report its PASS / WARN / FAIL lines as they are, then the manual steps left for the owner from step 2 (test account env vars in the OS, the linter ignore for `.claude/worktrees/**`, `.dockerignore`). If machine setup is missing, suggest `/kit-machine-setup`.
+5. **Write and prove the verification guide**, once the project file is filled in: follow the `kit-verify-guide` skill (load it with the Skill tool as `orchestrator-kit:kit-verify-guide`). The script copied its template to `.claude/skills/verify-app/` (an existing guide is kept); the skill fills it in from the repo, including the verification facts the project file no longer holds (ports, dev server and stack commands, test account env var names, read-only DB command, single-test command in JSON mode), and proves it with a real run. Report its proof run as it is; a guide whose proof run failed is a draft, so say so.
 
-   Say what must be committed for the chosen mode: in both modes `scripts/verify.mjs` and the `package.json` change, to the base branch and pushed, because ticket worktrees are made from `origin/<base>` and have no verify until then (the doctor's "Verify on base branch" check fails until it's done). In whole-repo mode, also the config, the project file, `.gitignore` and `.claude/settings.json`, with `git add -f` for any the script says `.gitignore` hides. Don't commit unless the user asks.
+6. **Run the doctor**: `orchestrator-kit-doctor`. Report its PASS / WARN / FAIL lines as they are, then the manual steps left for the owner from step 2 (test account env vars in the OS, the linter ignore for `.claude/worktrees/**`, `.dockerignore`). If machine setup is missing, suggest `/kit-machine-setup`.
+
+   Say what must be committed for the chosen mode: in both modes `scripts/verify.mjs`, the `package.json` change and the verification guide (`.claude/skills/verify-app/`), to the base branch and pushed, because ticket worktrees are made from `origin/<base>` and have no verify until then (the doctor's "Verify on base branch" and "Verification guide on base branch" checks fail until it's done). In whole-repo mode, also the config, the project file, `.gitignore` and `.claude/settings.json`, with `git add -f` for any the script says `.gitignore` hides. Don't commit unless the user asks.
