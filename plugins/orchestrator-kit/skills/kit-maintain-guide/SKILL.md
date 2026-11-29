@@ -39,7 +39,7 @@ When the guide and the app disagree, decide which is wrong:
    2. **Evidence survives cleanup.** After every cleanup, list the evidence folder and confirm what you captured is still there. Don't assume it.
    3. **Nothing a drive started outlives it.** After each failed attempt and at the end: close the browser (the Playwright browser tools' `browser_close`) and check no browser this run opened is left, stop what you started (by process id or the port you own, never by process name), and check the port is free.
 
-   Launch as the guide says; health check; drive every feature in the map at least once, capturing evidence in a new dated folder in the guide's evidence location. A feature that can't be reached goes on the Unreachable list (above), with the exact prerequisite.
+   Launch as the guide says; health check; drive every feature in the map at least once, capturing evidence in the guide's evidence location, in a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder. A feature that can't be reached goes on the Unreachable list (above), with the exact prerequisite.
 
    When something fails: if it's guide drift or a harness gap (step 4), fix the guide, then stop what the fix invalidated and retry **once** from the health check. If it fails again, or it's a product regression, the outcome is `blocked`.
 

@@ -69,7 +69,7 @@ How to run a read-only query against the local database. Example: `docker exec m
 
 ## Evidence
 
-Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it. Save screenshots straight into the evidence folder: give the Playwright browser tools' screenshot the full path as its filename, not their default `.playwright-mcp/` folder.
+Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it. Save screenshots straight into the evidence folder: give the Playwright browser tools' screenshot the full path as its filename, not their default `.playwright-mcp/` folder. Each run without a ticket (a proof run, a maintenance pass) gets a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder. Each run without a ticket (a proof run, a maintenance pass) gets a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder.
 
 ### Where evidence goes
 

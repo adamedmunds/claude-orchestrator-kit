@@ -152,6 +152,20 @@ describe("templates/verify-app (the verification guide)", () => {
     assert.match(cleanup.split("<fill in>")[0], /Every run ends with these, whatever happened: close the browser \(the Playwright browser tools' `browser_close`\), and check no browser this run opened is left/);
     assert.match(guideText, /give the Playwright browser tools' screenshot the full path as its filename, not their default `\.playwright-mcp\/` folder/);
   });
+  test("each run without a ticket gets its own <yyyy-mm-dd-hhmm> evidence folder, never an existing one", () => {
+    for (const [name, text] of [
+      ["template", guideText],
+      ["kit-verify-guide", fs.readFileSync(path.join(plugin, "skills", "kit-verify-guide", "SKILL.md"), "utf8")],
+      ["kit-maintain-guide", fs.readFileSync(path.join(plugin, "skills", "kit-maintain-guide", "SKILL.md"), "utf8")],
+    ]) {
+      assert.match(
+        text,
+        /a new folder named `<yyyy-mm-dd-hhmm>` \(24-hour, local time\); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder/,
+        name,
+      );
+      assert.doesNotMatch(text, /dated folder|a new folder for this run/, name);
+    }
+  });
   test("Launch guards the shared database and points at the project file for migrations", () => {
     const launch = sectionsOf(guideText).Launch;
     assert.match(launch, /never-run list/);
