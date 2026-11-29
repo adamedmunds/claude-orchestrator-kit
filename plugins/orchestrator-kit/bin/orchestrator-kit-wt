@@ -1,0 +1,6 @@
+#!/bin/sh
+# The orchestrator's ticket worktree command (scripts/worktree.mjs):
+#   orchestrator-kit-wt add <ticket> <slug> [--base <ref>] | list | remove <ticket>
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-wt.cmd instead.
+exec node "$(dirname "$0")/../scripts/worktree.mjs" "$@"

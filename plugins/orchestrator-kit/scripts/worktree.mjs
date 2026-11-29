@@ -4,12 +4,17 @@
 // tickets can be built at once while the main checkout stays on its
 // protected branch.
 //
-//   npm run wt -- add <ticket> <slug> [--base <ref>]   e.g. add abc-123 login-copy
-//   npm run wt -- list
-//   npm run wt -- remove <ticket>
+//   orchestrator-kit-wt add <ticket> <slug> [--base <ref>]   e.g. add abc-123 login-copy
+//   orchestrator-kit-wt list
+//   orchestrator-kit-wt remove <ticket>
 //
-// Settings come from .claude/hooks/guard-config.json in the main checkout
-// (found through git, so this works from inside a worktree too):
+// orchestrator-kit-wt is the plugin's bin/ command (Claude Code puts bin/ on
+// the Bash and PowerShell tools' PATH); `node <plugin>/scripts/worktree.mjs`
+// is the same thing. It works on the git repo it is run in.
+//
+// Settings come from .claude/orchestrator-kit.json in the main checkout
+// (found through git, so this works from inside a worktree too); a repo
+// without that file isn't set up for the kit, and this refuses to run:
 //   worktreesDir, worktreeCopy, worktreeSetup, ticketPattern, branchPrefix,
 //   protectedBranches (the first is the default base), notesDir.
 //
@@ -21,7 +26,8 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { ConfigError, configPath, loadConfig } from "../hooks/config.mjs";
+import { branchOf, GitUnknown, inside, samePath, worktrees } from "../hooks/worktrees.mjs";
 
 function fail(msg) {
   console.error(msg);
@@ -47,26 +53,19 @@ const tail = (r) =>
 const common = out(["rev-parse", "--path-format=absolute", "--git-common-dir"], process.cwd());
 if (!common) fail("Not inside a git repo.");
 const main = path.dirname(path.resolve(common));
-const hooks = path.join(main, ".claude", "hooks");
-let loadConfig, helpers;
-try {
-  ({ loadConfig } = await import(pathToFileURL(path.join(hooks, "config.mjs")).href));
-  helpers = await import(pathToFileURL(path.join(hooks, "worktrees.mjs")).href);
-} catch (e) {
-  fail(`Couldn't load ${hooks}/config.mjs and worktrees.mjs (${e.message}). Install the orchestrator kit first.`);
-}
-const { branchOf, GitUnknown, inside, samePath, worktrees } = helpers;
 let config;
 try {
   config = loadConfig(main);
 } catch (e) {
-  fail(e.message);
+  fail(e instanceof ConfigError ? e.message : `Couldn't read ${configPath(main)}: ${e.message}`);
 }
+if (!config)
+  fail(`This repo isn't set up for the orchestrator kit: there's no ${configPath(main)}.`);
 let TICKET;
 try {
   TICKET = new RegExp(config.ticketPattern);
 } catch {
-  fail(`ticketPattern in guard-config.json isn't a valid regular expression: ${config.ticketPattern}`);
+  fail(`ticketPattern in orchestrator-kit.json isn't a valid regular expression: ${config.ticketPattern}`);
 }
 const wtRoot = path.resolve(main, config.worktreesDir);
 const defaultBase = config.protectedBranches?.[0] ? `origin/${config.protectedBranches[0]}` : null;
@@ -100,13 +99,13 @@ const opt = (name) => {
 if (verb === "add") add();
 else if (verb === "remove") remove();
 else if (verb === "list") list();
-else fail("Usage: npm run wt -- add <ticket> <slug> [--base <ref>] | list | remove <ticket>");
+else fail("Usage: orchestrator-kit-wt add <ticket> <slug> [--base <ref>] | list | remove <ticket>");
 
 function add() {
   let base = opt("--base") ?? defaultBase;
   const [ticketArg, slug] = rest;
-  if (!ticketArg || !slug) fail("Usage: npm run wt -- add <ticket> <slug> [--base <ref>]");
-  if (!base) fail("No protectedBranches in guard-config.json to branch from: pass --base <ref>.");
+  if (!ticketArg || !slug) fail("Usage: orchestrator-kit-wt add <ticket> <slug> [--base <ref>]");
+  if (!base) fail("No protectedBranches in orchestrator-kit.json to branch from: pass --base <ref>.");
   const { ticket, dir } = ticketDir(ticketArg);
   if (!/^[a-z0-9][a-z0-9-]*$/.test(slug))
     fail(`Slug must be lowercase words joined by dashes: ${slug}`);
@@ -146,7 +145,7 @@ function add() {
       continue;
     }
     console.log(`setup:    ${sub}: ${command} ...`);
-    // Commands come from guard-config.json; a shell finds npm.cmd on Windows.
+    // Commands come from orchestrator-kit.json; a shell finds npm.cmd on Windows.
     const r = spawnSync(command, {
       cwd: at,
       shell: true,
@@ -161,7 +160,7 @@ function add() {
 
 function remove() {
   const [ticketArg] = rest;
-  if (!ticketArg) fail("Usage: npm run wt -- remove <ticket>");
+  if (!ticketArg) fail("Usage: orchestrator-kit-wt remove <ticket>");
   const { dir } = ticketDir(ticketArg);
   // The shared helpers throw GitUnknown when git gives no answer: say so in
   // one line and don't remove, rather than print a stack trace.
@@ -174,7 +173,7 @@ function remove() {
     }
   };
   if (!known(() => worktrees(main)).some((d) => samePath(d, dir)))
-    fail(`${dir} isn't one of this repo's ticket worktrees (see npm run wt -- list).`);
+    fail(`${dir} isn't one of this repo's ticket worktrees (see orchestrator-kit-wt list).`);
   const cwd = path.resolve(process.cwd());
   if (samePath(cwd, dir) || inside(dir, cwd)) fail(`Run this from the main checkout (${main}), not from inside ${dir}.`);
   const branch = known(() => branchOf(dir));
