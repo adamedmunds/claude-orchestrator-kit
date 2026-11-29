@@ -63,11 +63,11 @@ One document, one mode. Don't mix modes. Split and link instead.
 
 ## Emoji
 
-Emoji are allowed only as fixed status markers with a defined meaning: 🔴 🟡 🟢 for finding severity and ✅ ❌ for a check that passed or failed. They are banned everywhere else, including headings, bullets and sign-offs. The **unslop** skill's rule 18 has the details.
+Emoji are allowed only as fixed status markers with a defined meaning: 🔴 🟡 🟢 for finding severity and ✅ ❌ for a check that passed or failed. They are banned everywhere else, including headings, bullets and sign-offs. An attribution line that the session's or the repo's instructions require is kept exactly as given. The `orchestrator-kit:unslop` skill's rule 18 has the details.
 
 ## Voice and repo specifics
 
-- Apply the **unslop** skill to every doc this skill touches. That skill owns the slop-pattern catalog: AI vocabulary, filler, hedging, formatting tells.
+- Apply the `orchestrator-kit:unslop` skill to every doc this skill touches. That skill owns the slop-pattern catalog: AI vocabulary, filler, hedging, formatting tells.
 - PR descriptions and commit messages are writing too. Every layer except Diátaxis applies to them. A PR body is a briefing that a reviewer can read in under a minute. Do not paste agent logs, SHA lists, or metric tables. Link them.
 - Product UI strings are not documentation. Use the product's copy guidelines for those.
 - Indent code snippets the way the repo does. Write real paths. Make every count or tree claim true at the commit that lands it, and include the command that regenerates it.

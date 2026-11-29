@@ -1,6 +1,6 @@
 ---
 name: why
-description: Explains why code works the way it does, from the record (commits, PRs, design docs), with citations. Use for "why does X work this way", "why did we pick Y", design rationale, regressions, postmortems, thresholds, and before changing code another team owns. Use how for runtime behaviour.
+description: Explains why code works the way it does, from the record (commits, PRs, design docs), with citations. Use for "why does X work this way", "why did we pick Y", design rationale, regressions, postmortems, thresholds, and before changing code another team owns. Use orchestrator-kit:how for runtime behaviour.
 ---
 
 # Why

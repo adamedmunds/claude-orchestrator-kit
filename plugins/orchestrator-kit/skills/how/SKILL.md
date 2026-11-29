@@ -1,6 +1,6 @@
 ---
 name: how
-description: Explains how part of the codebase works, with file:line citations. Use for "how does X work", walking through code before changing it, and placement questions ("where should this live", "which module owns this", "is this the right layer"). Covers subsystem architecture, runtime flow and the mental model a newcomer needs. Use why for the reasons behind it.
+description: Explains how part of the codebase works, with file:line citations. Use for "how does X work", walking through code before changing it, and placement questions ("where should this live", "which module owns this", "is this the right layer"). Covers subsystem architecture, runtime flow and the mental model a newcomer needs. Use orchestrator-kit:why for the reasons behind it.
 ---
 
 # How

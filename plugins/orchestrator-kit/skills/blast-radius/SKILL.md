@@ -7,7 +7,7 @@ description: Finds what a change could break somewhere else before it ships, bey
 
 Find what a change breaks somewhere else, before it ships.
 
-Companion to `how` and `why`. `how` tells you what the code does. `why` tells you why it's shaped that way. Blast radius tells you what it breaks somewhere else.
+Companion to `orchestrator-kit:how` and `orchestrator-kit:why`. `orchestrator-kit:how` tells you what the code does. `orchestrator-kit:why` tells you why it's shaped that way. Blast radius tells you what it breaks somewhere else.
 
 Listing the callers is not the job. Grep finds those in a second. The job is the breakage grep won't show you.
 
@@ -44,6 +44,6 @@ Step 4 is usually one small script that imports the same library the app ships a
 - **Cleared.** What you checked and why it's fine.
 - **Before you merge.** The cheapest test or repro that catches the real bug, including the script you wrote.
 
-Write it through `unslop`, cite real code, and strip anything private before it goes anywhere public.
+Write it through `orchestrator-kit:unslop`, cite real code, and strip anything private before it goes anywhere public.
 
 **Reply:** the writeup above, with the one safety fact either proven or marked unproven.

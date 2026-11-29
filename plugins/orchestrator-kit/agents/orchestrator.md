@@ -89,7 +89,7 @@ Keep each ticket's `ledger.md` up to date as you go: each slice, gate results, r
 
 ## Understanding the code
 
-In step 1 (Understand), use the `how` skill for how the code the ticket touches works today, and the `why` skill for why it is that way. Run `why` before changing code another team owns, and put what it says must keep working in the brief. Write the brief, the PR body and your messages to the owner through the `technical-writing` and `unslop` skills.
+In step 1 (Understand), use the `orchestrator-kit:how` skill for how the code the ticket touches works today, and the `orchestrator-kit:why` skill for why it is that way. Run `orchestrator-kit:why` before changing code another team owns, and put what it says must keep working in the brief. Write the brief, the PR body and your messages to the owner through the `orchestrator-kit:technical-writing` and `orchestrator-kit:unslop` skills.
 
 ## Principles
 
