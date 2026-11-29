@@ -128,12 +128,15 @@ else {
 }
 
 // --- project file ----------------------------------------------------------------
-// Sections by heading (## and ###): { heading: [lines] }.
+// Sections by heading (## and ###): { heading: [lines] }. A heading inside a
+// code fence is part of the section, not a heading.
 function sections(text) {
   const out = {};
   let cur = null;
+  let fence = false;
   for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
-    const m = /^#{2,3}\s+(.+?)\s*$/.exec(line);
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    const m = !fence && /^#{2,3}\s+(.+?)\s*$/.exec(line);
     if (m) out[(cur = m[1])] = [];
     else if (cur) out[cur].push(line);
   }
@@ -144,7 +147,7 @@ function sections(text) {
 // text, with no placeholder, TODO or TBD left. (Parameters like <worktree>
 // or <port> are fine: one word, no spaces.) { missing, unfilled, mine }
 const PLACEHOLDER = /<fill[^>]*>|<[^<>\s][^<>\n]*\s[^<>\n]*>|\bTODO\b|\bTBD\b/;
-function unfilledHeadings(templateText, text) {
+function unfilledHeadings(templateText, text, placeholder = PLACEHOLDER) {
   const template = sections(templateText);
   const mine = sections(text);
   const missing = [];
@@ -155,7 +158,7 @@ function unfilledHeadings(templateText, text) {
       missing.push(heading);
       continue;
     }
-    if (!ownLines(lines, mine[heading]).length || mine[heading].some((l) => PLACEHOLDER.test(l))) unfilled.push(heading);
+    if (!ownLines(lines, mine[heading]).length || mine[heading].some((l) => placeholder.test(l))) unfilled.push(heading);
   }
   return { missing, unfilled, mine };
 }
@@ -194,41 +197,99 @@ const GUIDE_REL = ".claude/skills/verify-app";
 }
 
 // --- verification guide ------------------------------------------------------------
+// In the guide and its feature files, a one-word placeholder (`<command>`,
+// `<url>`) is unfilled too; parameters like <port> or <worktree> are fine.
+const GUIDE_PLACEHOLDER = new RegExp(
+  `${PLACEHOLDER.source}|<(command|cmd|url|value|answer|example|placeholder|something|here|details|description|fill|todo|tbd|tba|xxx|fixme|\\.\\.\\.)>`,
+  "i",
+);
+// What the health check may run: a URL, or a command starting with one of
+// these whose arguments aren't all placeholders.
+const RUNNERS = /^(curl|wget|npm|npx|node|pnpm|yarn|bun|docker|python3?|pwsh|powershell|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)(\.exe)?$/i;
+function namesHealthCheck(lines) {
+  const commands = [];
+  let fence = null;
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      fence = fence ? null : [];
+      continue;
+    }
+    if (fence) commands.push(line.trim());
+    else {
+      if (/https?:\/\/[^\s`<>]*[\w/]/.test(line)) return true;
+      for (const m of line.matchAll(/`([^`]+)`/g)) commands.push(m[1].trim());
+    }
+  }
+  return commands.some((c) => {
+    const words = c.replace(/^\$\s+/, "").split(/\s+/);
+    return RUNNERS.test(words[0]) && words.slice(1).some((w) => !/^<[^<>]*>$/.test(w)) && !GUIDE_PLACEHOLDER.test(c);
+  });
+}
+// The feature files' four headings (templates/verify-app/features/_template.md).
+const FEATURE_HEADINGS = ["Sub-features", "How to get to it (user's view)", "Driving it", "Gotchas"];
+// What's wrong with one feature file: a heading missing, the template's own
+// text left in, or a placeholder.
+function featureProblems(text, templateLines) {
+  const mine = sections(text);
+  const out = [];
+  const missing = FEATURE_HEADINGS.filter((h) => !(h in mine));
+  if (missing.length) out.push(`no ${missing.join(", ")} heading`);
+  const lines = text.replace(/\r\n/g, "\n").split("\n").map((l) => l.trim());
+  if (lines.some((l) => l && !/^## /.test(l) && l !== "Preconditions:" && templateLines.has(l))) out.push("still has the template's text");
+  if (lines.some((l) => GUIDE_PLACEHOLDER.test(l))) out.push("has a placeholder");
+  return out;
+}
+// The .md files an index links to: [text](./file.md), with or without an
+// #anchor, a "title" or <angle brackets>.
+const linkedFiles = (index) =>
+  [...new Set([...index.matchAll(/\]\(\s*<?(?:\.\/)?([^)\s#>]+\.md)(?:#[^)\s>]*)?>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g)].map((m) => m[1]))];
+
 {
   const label = "Verification guide";
   const dir = path.join(root, ...GUIDE_REL.split("/"));
   const guideFile = path.join(dir, "SKILL.md");
-  if (!fs.existsSync(guideFile)) failed(label, `${GUIDE_REL}/SKILL.md is missing`, "run orchestrator-kit-init, then /kit-verify-guide");
+  if (!fs.existsSync(guideFile)) failed(label, `${GUIDE_REL}/SKILL.md is missing`, "run orchestrator-kit-init --guide-only, then /kit-verify-guide");
   else {
-    const templateText = fs.readFileSync(path.join(here, "..", "templates", "verify-app", "SKILL.md"), "utf8");
+    const tpl = path.join(here, "..", "templates", "verify-app");
+    const templateText = fs.readFileSync(path.join(tpl, "SKILL.md"), "utf8");
     const text = fs.readFileSync(guideFile, "utf8");
-    const check = unfilledHeadings(templateText, text);
+    const check = unfilledHeadings(templateText, text, GUIDE_PLACEHOLDER);
     const problems = unfilledText(check);
-    // The health check must say what to run: a command (in backticks) or a URL.
+    // The health check must say what to run: a URL, or a command.
     const health = "Health check";
-    if (health in check.mine && !check.unfilled.includes(health)) {
-      const own = ownLines(sections(templateText)[health] ?? [], check.mine[health]);
-      if (!own.some((l) => /https?:\/\/\S|`[^`]+`/.test(l))) problems.push("the Health check section names no command (in backticks) or URL");
-    }
-    const front = /^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+    if (health in check.mine && !check.unfilled.includes(health) && !namesHealthCheck(ownLines(sections(templateText)[health] ?? [], check.mine[health])))
+      problems.push("the Health check section names no URL or command to run (curl, npm, node, ...)");
+    const front = /^(?:﻿)?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
     if (!front || !/^name:\s*["']?verify-app["']?\s*$/m.test(front[1]))
       problems.push("its frontmatter doesn't say name: verify-app, so Claude Code won't load it as the verify-app skill");
+    // The feature map: feature files really filled in, every one in the
+    // index, and every index link to a real file.
     let features = [];
     try {
       features = fs.readdirSync(path.join(dir, "features")).filter((f) => f.endsWith(".md") && f !== "README.md" && !f.startsWith("_"));
     } catch {}
+    const templateLines = new Set(fs.readFileSync(path.join(tpl, "features", "_template.md"), "utf8").replace(/\r\n/g, "\n").split("\n").map((l) => l.trim()));
+    let index = null;
+    try {
+      index = fs.readFileSync(path.join(dir, "features", "README.md"), "utf8");
+    } catch {}
+    const linked = index === null ? [] : linkedFiles(index);
     if (!features.length) problems.push("features/ has no feature files");
+    for (const f of features) {
+      const p = featureProblems(fs.readFileSync(path.join(dir, "features", f), "utf8"), templateLines);
+      if (p.length) problems.push(`features/${f} isn't filled in (${p.join("; ")})`);
+    }
+    if (index === null) problems.push("features/README.md (the index) is missing");
     else {
-      let index = "";
-      try {
-        index = fs.readFileSync(path.join(dir, "features", "README.md"), "utf8");
-      } catch {}
-      const dead = [...index.matchAll(/\]\(\.?\/?([^)#\s]+\.md)\)/g)].map((m) => m[1]).filter((f) => !fs.existsSync(path.join(dir, "features", f)));
-      if (dead.length) problems.push(`features/README.md links to files that don't exist: ${[...new Set(dead)].join(", ")}`);
+      if (!linked.length) problems.push("features/README.md links to no feature files");
+      const dead = linked.filter((f) => !fs.existsSync(path.join(dir, "features", f)));
+      if (dead.length) problems.push(`features/README.md links to files that don't exist: ${dead.join(", ")}`);
+      const unlisted = features.filter((f) => !linked.includes(f));
+      if (unlisted.length) problems.push(`features/README.md doesn't list ${unlisted.join(", ")}`);
     }
     if (problems.length)
       warn(label, problems.join("; "), "fill it in (the /kit-verify-guide skill writes the guide from the repo and proves it with a real run); keep the template's headings");
-    else pass(label, `every heading is filled in, the health check names what to run, and ${features.length} feature file(s)`);
+    else pass(label, `every heading is filled in, the health check names what to run, and ${features.length} feature file(s), all in the index`);
   }
 }
 
@@ -473,7 +534,8 @@ else {
 }
 
 // Ticket worktrees are made from origin/<base>, so the guide must be
-// committed there too.
+// committed there too. The guide's files are listed from disk and compared
+// blob by blob, so an ignored (or force-added) file can't hide a difference.
 {
   const label = "Verification guide on base branch";
   const base = config?.protectedBranches?.[0];
@@ -486,11 +548,29 @@ else {
     else if (spawnSync("git", ["cat-file", "-e", `${ref}:${GUIDE_REL}/SKILL.md`], { cwd: root }).status !== 0)
       failed(label, `${ref} doesn't have ${GUIDE_REL}/SKILL.md`, FIX);
     else {
-      // Local changes the base doesn't have yet: edits to tracked files, and new files.
-      const changed = git(["diff", "--name-only", ref, "--", GUIDE_REL], root) ?? "";
-      const added = git(["ls-files", "--others", "--exclude-standard", "--", GUIDE_REL], root) ?? "";
-      const differ = [...new Set(`${changed}\n${added}`.split(/\r?\n/).filter(Boolean))];
-      if (differ.length) warn(label, `${ref} has the guide, but not this checkout's changes to ${differ.join(", ")}`, FIX);
+      const local = [];
+      const walk = (d) => {
+        let entries = [];
+        try {
+          entries = fs.readdirSync(d, { withFileTypes: true });
+        } catch {}
+        for (const e of entries) {
+          const full = path.join(d, e.name);
+          if (e.isDirectory()) walk(full);
+          else if (e.isFile()) local.push(path.relative(root, full).split(path.sep).join("/"));
+        }
+      };
+      walk(path.join(root, ...GUIDE_REL.split("/")));
+      const onBase = (git(["ls-tree", "-r", "--name-only", ref, "--", `${GUIDE_REL}/`], root) ?? "").split(/\r?\n/).filter(Boolean);
+      // A file's blob as git would store it (line-ending filters applied), and on the base.
+      const blob = (rel) => git(["hash-object", "--path", rel, "--", rel], root);
+      const baseBlob = (rel) => git(["rev-parse", "--verify", "--quiet", `${ref}:${rel}`], root);
+      const differ = [
+        ...local.filter((rel) => !onBase.includes(rel)).map((rel) => `${rel} (not on ${ref})`),
+        ...local.filter((rel) => onBase.includes(rel) && blob(rel) !== baseBlob(rel)).map((rel) => `${rel} (changed)`),
+        ...onBase.filter((rel) => !local.includes(rel)).map((rel) => `${rel} (deleted here)`),
+      ];
+      if (differ.length) warn(label, `${ref} has the guide, but not this checkout's version of ${differ.join(", ")}`, FIX);
       else pass(label, `${ref} has ${GUIDE_REL}/, the same as this checkout`);
     }
   }

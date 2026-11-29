@@ -62,7 +62,33 @@ function setUp({ mode = "just-me", fill = true, guide = true, commit = true } = 
   return dir;
 }
 // The guide template filled in: "none" for each fact, a health check URL,
-// and one feature file listed in the index.
+// and one real feature file listed in the index.
+const GREETING = [
+  "# Greeting",
+  "",
+  "The app greets a person by name.",
+  "",
+  "## Sub-features",
+  "",
+  "- `greet-name`: greet(\"Ada\") returns \"Hello, Ada!\".",
+  "",
+  "## How to get to it (user's view)",
+  "",
+  "- Call `greet` from `src/greet.mjs`.",
+  "",
+  "## Driving it",
+  "",
+  "Preconditions:",
+  "",
+  "- Nothing; it has no state.",
+  "",
+  "- **Greet.** Run `node -e \"import('./src/greet.mjs').then(m => console.log(m.greet('Ada')))\"`. It prints `Hello, Ada!`.",
+  "",
+  "## Gotchas",
+  "",
+  "- None.",
+  "",
+].join("\n");
 const GUIDE = ".claude/skills/verify-app";
 const HEALTH = "`curl -fsS http://localhost:3000/health` returns `ok`";
 function fillGuide(dir) {
@@ -71,7 +97,7 @@ function fillGuide(dir) {
   const text = fs.readFileSync(skill, "utf8").replaceAll("<fill in>", "none").replace("## Health check\n\nnone", `## Health check\n\n${HEALTH}`);
   assert.match(text, /## Health check\n\n`curl/);
   fs.writeFileSync(skill, text);
-  fs.copyFileSync(path.join(g, "features", "_template.md"), path.join(g, "features", "greeting.md"));
+  fs.writeFileSync(path.join(g, "features", "greeting.md"), GREETING);
   const index = path.join(g, "features", "README.md");
   fs.writeFileSync(index, fs.readFileSync(index, "utf8").replace(/^- \[Example feature\].*$/m, "- [Greeting](./greeting.md): the greeting."));
 }
@@ -317,7 +343,7 @@ describe("doctor: the verification guide", () => {
   test("a filled-in guide on the base branch passes, saying what it checked", () => {
     const r = doctor(setUp());
     only(r, {});
-    assert.match(r.out, /^PASS {2}Verification guide: every heading is filled in, the health check names what to run, and 1 feature file\(s\)$/m);
+    assert.match(r.out, /^PASS {2}Verification guide: every heading is filled in, the health check names what to run, and 1 feature file\(s\), all in the index$/m);
     assert.match(r.out, /^PASS {2}Verification guide on base branch: main has \.claude\/skills\/verify-app\/, the same as this checkout$/m);
   });
 
@@ -326,7 +352,7 @@ describe("doctor: the verification guide", () => {
     only(r, { "Verification guide": "WARN" });
     assert.match(
       r.out,
-      /^WARN {2}Verification guide: not filled in: Local stack start, Dev server per port, Health check, Default port and other ports, Sign-in, Test data, Where data-testids exist, Read-only DB command, Where evidence goes, Video settings, Single-test command \(JSON report\), Cleanup; features\/ has no feature files$/m,
+      /^WARN {2}Verification guide: not filled in: Local stack start, Dev server per port, Health check, Default port and other ports, Sign-in, Test data, Where data-testids exist, Read-only DB command, Where evidence goes, Video settings, Single-test command \(JSON report\), Cleanup; features\/ has no feature files; features\/README\.md links to files that don't exist: example-feature\.md$/m,
     );
     assert.match(r.out, /fix: fill it in \(the \/kit-verify-guide skill writes the guide from the repo and proves it with a real run\)/);
   });
@@ -353,12 +379,91 @@ describe("doctor: the verification guide", () => {
     commitAll(dir);
     const r = doctor(dir);
     only(r, { "Verification guide": "WARN" });
-    assert.match(r.out, /the Health check section names no command \(in backticks\) or URL/);
+    assert.match(r.out, /the Health check section names no URL or command to run/);
   });
 
-  test("a bare URL counts as naming one", () => {
+  // The health check names a URL, or a command whose first word is a known
+  // runner and whose arguments aren't all placeholders; in backticks or a fence.
+  for (const [what, health, expected] of [
+    ["a bare URL", "GET http://localhost:3000/health answers ok", "PASS"],
+    ["a fenced command", "Run:\n\n```\nnpm run health -- --port <port>\n```\n\nIt prints ok.", "PASS"],
+    ["a fenced command whose body looks like a heading", "```\n## not a heading\ncurl -fsS localhost:<port>/health\n```", "PASS"],
+    ["a PowerShell command", "`Invoke-WebRequest -UseBasicParsing localhost:<port>/health`", "PASS"],
+    ["any backticked word", "There is no health check for `sample-app`.", "WARN"],
+    ["a runner with only a placeholder", "Run `npm <script>`.", "WARN"],
+    ["a URL with only a placeholder", "`curl <url>`", "WARN"],
+  ])
+    test(`health check: ${what} ${expected === "PASS" ? "counts" : "doesn't count"}`, () => {
+      const dir = setUp({ commit: false });
+      fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace(HEALTH, health));
+      commitAll(dir);
+      const r = doctor(dir);
+      only(r, expected === "PASS" ? {} : { "Verification guide": "WARN" });
+    });
+
+  test("one-word placeholders like <command> or <url> are unfilled in the guide; parameters like <port> aren't", () => {
     const dir = setUp({ commit: false });
-    fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace(HEALTH, "GET http://localhost:3000/health answers ok"));
+    let text = fs.readFileSync(guideFile(dir), "utf8");
+    text = text.replace("### Local stack start\n\nnone", "### Local stack start\n\n`<command>`");
+    text = text.replace("### Test data\n\nnone", "### Test data\n\nSee <url>.");
+    text = text.replace("### Dev server per port\n\nnone", "### Dev server per port\n\n`node src/server.mjs --port <port>` in <worktree>");
+    fs.writeFileSync(guideFile(dir), text);
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /not filled in: Local stack start, Test data$/m);
+  });
+
+  test("a heading inside a code fence doesn't split a section", () => {
+    const dir = setUp({ commit: false });
+    const text = fs.readFileSync(guideFile(dir), "utf8").replace("### Cleanup", "### Cleanup").replace("## Cleanup\n", "## Cleanup\n\n```\n## Features\n```\n");
+    fs.writeFileSync(guideFile(dir), text);
+    commitAll(dir);
+    only(doctor(dir), {});
+  });
+
+  test("an untouched copy of the feature template warns", () => {
+    const dir = setUp({ commit: false });
+    fs.copyFileSync(guideFile(dir, "features/_template.md"), guideFile(dir, "features/greeting.md"));
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /features\/greeting\.md isn't filled in \(still has the template's text\)/);
+  });
+
+  test("a feature file with a placeholder, or a missing heading, warns", () => {
+    const dir = setUp({ commit: false });
+    fs.writeFileSync(guideFile(dir, "features/greeting.md"), GREETING.replace("- None.", "- <fill in>").replace("## Gotchas", "## Traps"));
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /features\/greeting\.md isn't filled in \(no Gotchas heading; has a placeholder\)/);
+  });
+
+  test("a feature file the index doesn't list warns", () => {
+    const dir = setUp({ commit: false });
+    fs.writeFileSync(guideFile(dir, "features/farewell.md"), GREETING.replace("# Greeting", "# Farewell"));
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /features\/README\.md doesn't list farewell\.md/);
+  });
+
+  test("an index that links no feature files warns", () => {
+    const dir = setUp({ commit: false });
+    const f = guideFile(dir, "features/README.md");
+    fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace(/^- \[Greeting\].*$/m, "- Greeting: the greeting."));
+    commitAll(dir);
+    const r = doctor(dir);
+    only(r, { "Verification guide": "WARN" });
+    assert.match(r.out, /features\/README\.md links to no feature files; features\/README\.md doesn't list greeting\.md/);
+  });
+
+  test("index links with an #anchor, a title or angle brackets count", () => {
+    const dir = setUp({ commit: false });
+    fs.writeFileSync(guideFile(dir, "features/farewell.md"), GREETING.replace("# Greeting", "# Farewell"));
+    fs.writeFileSync(guideFile(dir, "features/leaving.md"), GREETING.replace("# Greeting", "# Leaving"));
+    fs.appendFileSync(guideFile(dir, "features/README.md"), '- [Farewell](./farewell.md#driving-it "Farewell") and [Leaving](<leaving.md>).\n');
     commitAll(dir);
     only(doctor(dir), {});
   });
@@ -386,7 +491,7 @@ describe("doctor: the verification guide", () => {
     fs.rmSync(file(dir, GUIDE), { recursive: true });
     const r = doctor(dir);
     only(r, { "Verification guide": "FAIL", "Verification guide on base branch": "WARN" });
-    assert.match(r.out, /\.claude\/skills\/verify-app\/SKILL\.md is missing[\s\S]*fix: run orchestrator-kit-init, then \/kit-verify-guide/);
+    assert.match(r.out, /\.claude\/skills\/verify-app\/SKILL\.md is missing[\s\S]*fix: run orchestrator-kit-init --guide-only, then \/kit-verify-guide/);
   });
 
   test("a guide not committed to the base branch fails, saying to commit it", () => {
@@ -403,9 +508,36 @@ describe("doctor: the verification guide", () => {
     const dir = setUp();
     fs.appendFileSync(guideFile(dir), "\nA new note.\n");
     fs.copyFileSync(guideFile(dir, "features/greeting.md"), guideFile(dir, "features/farewell.md"));
+    fs.appendFileSync(guideFile(dir, "features/README.md"), "- [Farewell](./farewell.md): leaving.\n");
     const r = doctor(dir);
     only(r, { "Verification guide on base branch": "WARN" });
-    assert.match(r.out, /main has the guide, but not this checkout's changes to \.claude\/skills\/verify-app\/SKILL\.md, \.claude\/skills\/verify-app\/features\/farewell\.md/);
+    assert.match(
+      r.out,
+      /main has the guide, but not this checkout's version of \.claude\/skills\/verify-app\/features\/farewell\.md \(not on main\), \.claude\/skills\/verify-app\/features\/README\.md \(changed\), \.claude\/skills\/verify-app\/SKILL\.md \(changed\)/,
+    );
+  });
+
+  test("a gitignored guide that was force-added still shows a file the base lacks", () => {
+    const dir = setUp({ commit: false });
+    fs.appendFileSync(file(dir, ".gitignore"), ".claude/skills/\n");
+    git(dir, "add", "-A");
+    git(dir, "add", "-f", GUIDE);
+    git(dir, "commit", "-q", "-m", "kit setup, guide force-added");
+    // A new, ignored helper script: git status and git diff don't show it.
+    fs.mkdirSync(guideFile(dir, "scripts"));
+    fs.writeFileSync(guideFile(dir, "scripts/start.mjs"), "console.log('start');\n");
+    assert.equal(spawnSync("git", ["status", "--porcelain"], { cwd: dir, encoding: "utf8" }).stdout, "");
+    const r = doctor(dir);
+    only(r, { "Verification guide on base branch": "WARN" });
+    assert.match(r.out, /not this checkout's version of \.claude\/skills\/verify-app\/scripts\/start\.mjs \(not on main\)$/m);
+  });
+
+  test("a guide file deleted here but still on the base warns", () => {
+    const dir = setUp();
+    fs.rmSync(guideFile(dir, "features/_template.md"));
+    const r = doctor(dir);
+    only(r, { "Verification guide on base branch": "WARN" });
+    assert.match(r.out, /features\/_template\.md \(deleted here\)/);
   });
 
   test("a project file that still holds the verification facts warns, saying to move them to the guide", () => {
