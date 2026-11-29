@@ -1,6 +1,6 @@
 // Shared config loader for the orchestrator-kit hooks.
-// Reads .claude/orchestrator-kit.json, found in the project folder or the
-// nearest folder above it that has one (see findConfigRoot). Its presence is
+// Reads .claude/orchestrator-kit.json from the repo the project folder is in
+// (see findConfigRoot). Its presence is
 // what switches the kit on: with none, the folder isn't in a kit repo, and
 // every hook allows or does nothing (the plugin's hooks run in every repo).
 // In a file that exists, missing keys fall back to the defaults below, so a
@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { samePath } from "./worktrees.mjs";
 
 // The kit's agents as hooks see them: plugin agents are namespaced
 // (<plugin>:<agent>) in agent_type, for the main session and subagents alike.
@@ -22,30 +23,79 @@ export const IMPLEMENTER = `${PLUGIN}:implementer`;
 export const CONFIG_FILE = path.join(".claude", "orchestrator-kit.json");
 export const configPath = (root) => path.join(root, CONFIG_FILE);
 
-// The folder whose .claude/orchestrator-kit.json applies to `start`: `start`
-// itself or the nearest folder above it that has one, or null when none does
-// (not a kit repo). Walking up matters: a session can start in a ticket
-// worktree (they live inside the main checkout, under worktreesDir) or in a
-// subfolder, and a gitignored config, or one not yet on the base branch,
-// exists only in the main checkout. No git call, so a broken git can't sway
-// it. Anything but "not there" (a permissions error, say) counts as there, so
-// loadConfig then fails closed on it instead of the hooks going quiet. The
-// home folder is skipped: ~/.claude is Claude Code's user folder, not a
-// project's.
+// The folder whose .claude/orchestrator-kit.json applies to `start`, or null
+// when none does (not a kit repo). A session can start in a subfolder, in a
+// ticket worktree (inside the main checkout or anywhere else), or through a
+// junction or symlink, and a gitignored config, or one not yet on the base
+// branch, exists only in the main checkout. So, without calling git (a broken
+// git can't sway it):
+//   1. `start` with links resolved (as given if that fails);
+//   2. then each folder up from it, in turn:
+//      - it has the config: that folder;
+//      - it has a .git folder: a repo root with no config, so null (a repo
+//        nested in a kit repo isn't the kit's);
+//      - it has a .git file: a linked worktree's (gitdir <X>/.git/worktrees/
+//        <name>) means its main checkout is <X>, which is the answer if it has
+//        the config, else null; any other gitdir (a submodule's) is a repo
+//        root with no config, so null.
+// The home folder's own .claude is skipped: it's Claude Code's user folder,
+// not a project's. Anything but "not there" when checking for the config (a
+// permissions error, say) counts as there, so loadConfig then fails closed on
+// it; a .git file that can't be read or understood throws ConfigError, so the
+// hooks deny instead of going quiet.
 export function findConfigRoot(start) {
-  const home = path.resolve(os.homedir());
-  for (let dir = path.resolve(start); ; dir = path.dirname(dir)) {
-    if (dir !== home) {
+  const home = os.homedir();
+  const hasConfig = (dir) => {
+    if (samePath(dir, home)) return false;
+    try {
+      fs.statSync(configPath(dir));
+      return true;
+    } catch (e) {
+      return !(e.code === "ENOENT" || e.code === "ENOTDIR");
+    }
+  };
+  let dir = path.resolve(start);
+  try {
+    dir = fs.realpathSync(dir);
+  } catch {}
+  for (;; dir = path.dirname(dir)) {
+    if (hasConfig(dir)) return dir;
+    const dotGit = path.join(dir, ".git");
+    let st = null;
+    try {
+      st = fs.statSync(dotGit);
+    } catch (e) {
+      if (!(e.code === "ENOENT" || e.code === "ENOTDIR")) throw gitfileError(dotGit, e.code ?? e.message);
+    }
+    if (st?.isDirectory()) return null;
+    if (st) {
+      let text;
       try {
-        fs.statSync(configPath(dir));
-        return dir;
+        text = fs.readFileSync(dotGit, "utf8");
       } catch (e) {
-        if (!(e.code === "ENOENT" || e.code === "ENOTDIR")) return dir;
+        throw gitfileError(dotGit, e.code ?? e.message);
       }
+      const m = /^gitdir:[ \t]*(.+?)[ \t]*$/m.exec(text.replace(/^\uFEFF/, ""));
+      if (!m) throw gitfileError(dotGit, "no gitdir line");
+      const gitdir = path.resolve(dir, m[1]);
+      const worktreesDir = path.dirname(gitdir);
+      const gitDir = path.dirname(worktreesDir);
+      const isLinkedWorktree =
+        path.basename(worktreesDir).toLowerCase() === "worktrees" && path.basename(gitDir).toLowerCase() === ".git";
+      if (!isLinkedWorktree) return null; // a submodule or other repo root
+      const main = path.dirname(gitDir);
+      return hasConfig(main) ? main : null;
     }
     if (path.dirname(dir) === dir) return null;
   }
 }
+
+const gitfileError = (file, reason) =>
+  new ConfigError(
+    file,
+    reason,
+    `${file} can't be read (${reason}), so the hooks can't tell whether this folder is in an orchestrator-kit repo. Fix or remove it.`,
+  );
 
 export const DEFAULTS = {
   notesDir: "docs/agents/",
@@ -72,9 +122,10 @@ export function projectRoot(input) {
 // deny on it: falling back to the defaults, or reading `null` as "no protected
 // branches", would quietly drop the project's own rules.
 export class ConfigError extends Error {
-  constructor(file, reason) {
+  constructor(file, reason, message) {
     super(
-      `orchestrator-kit.json can't be used (${reason}), so the hooks can't tell what's allowed. Fix ${file} (it must be a plain JSON object, no comments); a missing key uses its default.`,
+      message ??
+        `orchestrator-kit.json can't be used (${reason}), so the hooks can't tell what's allowed. Fix ${file} (it must be a plain JSON object, no comments); a missing key uses its default.`,
     );
     this.file = file;
     this.reason = reason;

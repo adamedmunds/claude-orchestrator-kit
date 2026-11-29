@@ -13,9 +13,9 @@
 // is the same thing. It works on the git repo it is run in.
 //
 // Settings come from .claude/orchestrator-kit.json in the main checkout
-// (found through git, so this works from inside a worktree too), or else the
-// nearest folder above it that has one, as the hooks find it; a repo with
-// neither isn't set up for the kit, and this refuses to run:
+// (found through git, so this works from inside a worktree too); whether the
+// folder it runs in is in a kit repo at all is decided the way the hooks
+// decide it (findConfigRoot), and outside one this refuses to run:
 //   worktreesDir, worktreeCopy, worktreeSetup, ticketPattern, branchPrefix,
 //   protectedBranches (the first is the default base), notesDir.
 //
@@ -56,8 +56,8 @@ if (!common) fail("Not inside a git repo.");
 const main = path.dirname(path.resolve(common));
 let config;
 try {
-  const kitRoot = findConfigRoot(main);
-  config = kitRoot ? loadConfig(kitRoot) : null;
+  const kitRoot = findConfigRoot(process.cwd());
+  config = kitRoot ? (loadConfig(main) ?? loadConfig(kitRoot)) : null;
 } catch (e) {
   fail(e instanceof ConfigError ? e.message : `Couldn't read ${configPath(main)}: ${e.message}`);
 }

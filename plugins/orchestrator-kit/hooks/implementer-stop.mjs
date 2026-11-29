@@ -44,7 +44,16 @@ try {
 // continuing. CLAUDE_PROJECT_DIR is the main checkout, even for agents working
 // in a worktree.
 const root = projectRoot(input);
-const kitRoot = findConfigRoot(root);
+// A .git file that can't be read throws; the gate then sends the implementer
+// back with the reason (see failed), as for any error in the gate.
+let kitRoot;
+let kitError = null;
+try {
+  kitRoot = findConfigRoot(root);
+} catch (e) {
+  kitError = e;
+  kitRoot = root;
+}
 if (!kitRoot) process.exit(0); // not a kit repo: let it stop
 // The matcher only sends the kit's implementer here; a hook input naming some
 // other agent (a bare "implementer" from a project's own copy, say) isn't
@@ -60,6 +69,7 @@ const folderFile = id ? path.join(os.tmpdir(), `orch-kit-worktree-${slug}-${id}`
 let maxBounces = DEFAULTS.maxVerifyBounces;
 
 try {
+  if (kitError) throw kitError;
   gate();
 } catch (e) {
   failed(e);

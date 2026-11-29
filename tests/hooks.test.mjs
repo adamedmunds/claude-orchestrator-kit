@@ -867,19 +867,140 @@ describe("config found above the project folder (worktree or subfolder sessions)
   });
   // ~/.claude is Claude Code's user folder, not a project's: a config there
   // doesn't make every folder under home a kit repo.
-  test("a config in the home folder's .claude is ignored", () => {
-    const home = path.join(tmp, "fake-home");
-    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
-    fs.copyFileSync(exampleConfig, cfgFile(home));
-    const project = path.join(home, "code", "some-repo");
-    fs.mkdirSync(project, { recursive: true });
-    g(["init", "-q", "-b", "main"], project);
-    const r = runHook(
+  // The project is a plain folder (no .git), so only the home skip stops the
+  // walk from taking the home folder's config; the command is one that config
+  // blocks.
+  const fakeHome = path.join(tmp, "fake-home");
+  fs.mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
+  fs.copyFileSync(exampleConfig, cfgFile(fakeHome));
+  const underHome = path.join(fakeHome, "code", "some-folder");
+  fs.mkdirSync(underHome, { recursive: true });
+  const fromHome = (home) =>
+    runHook(
       "command-guard.mjs",
-      { tool_name: "Bash", tool_input: { command: "git commit -m x" }, cwd: project },
-      { CLAUDE_PROJECT_DIR: project, HOME: home, USERPROFILE: home },
+      { tool_name: "Bash", tool_input: { command: "npx supabase db push" }, cwd: underHome },
+      { CLAUDE_PROJECT_DIR: underHome, HOME: home, USERPROFILE: home },
     );
-    silent(r);
+  test("a config in the home folder's .claude is ignored", () => silent(fromHome(fakeHome)));
+  test("the home folder is matched whatever the drive letter's case", { skip: process.platform !== "win32" && "Windows only" }, () =>
+    silent(fromHome(fakeHome.replace(/^[A-Z]:/, (d) => d.toLowerCase()))));
+});
+
+// The config is found by repo, not just by folder: a worktree outside the main
+// checkout (or reached through a junction or symlink) finds the main
+// checkout's config from its .git file, and a repo nested inside a kit repo
+// (its own .git folder, or a submodule's .git file) isn't the kit's.
+describe("config found by repo: outside worktrees, links, nested repos", () => {
+  const kitMain = mkrepo("boundary-kit", { config: false });
+  fs.writeFileSync(path.join(kitMain, ".gitignore"), [".claude/orchestrator-kit.json", ".claude/worktrees/", "vendor/", "libs/", "odd/", ""].join(NL));
+  g(["add", ".gitignore"], kitMain);
+  g(["commit", "-qm", "ignore"], kitMain);
+  const c = JSON.parse(fs.readFileSync(exampleConfig, "utf8"));
+  fs.writeFileSync(cfgFile(kitMain), JSON.stringify({ ...c, verifyCommand: "node scripts/verify.mjs" }));
+  // A sibling worktree: `git worktree add ../boundary-kit-x`.
+  const sibling = path.join(tmp, "boundary-kit-x");
+  g(["worktree", "add", "-q", sibling, "-b", "feat/abc-8-x"], kitMain);
+  // A worktree inside the checkout, and a junction / symlink to it elsewhere.
+  const inner = path.join(kitMain, ".claude", "worktrees", "abc-9");
+  g(["worktree", "add", "-q", inner, "-b", "feat/abc-9-x"], kitMain);
+  const link = path.join(tmp, "link-to-abc-9");
+  let linkError = null;
+  try {
+    fs.symlinkSync(inner, link, process.platform === "win32" ? "junction" : "dir");
+  } catch (e) {
+    linkError = `can't create a ${process.platform === "win32" ? "junction" : "symlink"} here: ${e.code ?? e.message}`;
+  }
+
+  const enforces = (project, worktree) => {
+    const env = { CLAUDE_PROJECT_DIR: project };
+    const at = { cwd: project };
+    const cmd = (command) => decision(runHook("command-guard.mjs", { ...at, tool_name: "Bash", tool_input: { command } }, env));
+    assert.equal(cmd("npx supabase db push"), "deny");
+    assert.equal(cmd(`git -C ${fwd(kitMain)} commit -m x`), "deny");
+    assert.equal(cmd("gh pr merge 1 --squash"), "deny");
+    const code = path.join(kitMain, "src", "a.ts");
+    const edit = (file, agent_type) =>
+      decision(runHook(file, { ...at, agent_type, tool_name: "Edit", tool_input: { file_path: code } }, env));
+    assert.equal(edit("orchestrator-guard.mjs", ORCHESTRATOR), "deny");
+    assert.equal(edit("implementer-guard.mjs", IMPLEMENTER), "deny");
+    fs.writeFileSync(path.join(worktree, "FAIL"), "boom");
+    try {
+      const r = runHook(
+        "implementer-stop.mjs",
+        { ...at, agent_type: IMPLEMENTER, agent_id: `bnd-${path.basename(project)}-${process.pid}`, last_assistant_message: `WORKTREE: ${worktree}` },
+        env,
+      );
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /failed in [\s\S]*boom/);
+    } finally {
+      fs.rmSync(path.join(worktree, "FAIL"));
+    }
+  };
+  test("a sibling worktree outside the main checkout: every hook enforces", () => {
+    assert.equal(fs.existsSync(cfgFile(sibling)), false);
+    enforces(sibling, sibling);
+  });
+  test("a subfolder of the sibling worktree: enforces too", () => {
+    const sub = path.join(sibling, "scripts");
+    enforces(sub, sibling);
+  });
+  test("a junction or symlink to a worktree: every hook enforces", { skip: linkError ?? false }, () => enforces(link, inner));
+  // A link to a subfolder has no .git file of its own to follow, so only
+  // resolving the link finds the repo.
+  const subLink = path.join(tmp, "link-to-kit-scripts");
+  if (!linkError) fs.symlinkSync(path.join(kitMain, "scripts"), subLink, process.platform === "win32" ? "junction" : "dir");
+  test("a junction or symlink to a subfolder of the main checkout: every hook enforces", { skip: linkError ?? false }, () =>
+    enforces(subLink, inner));
+
+  // Repos nested inside the kit repo.
+  const nested = path.join(kitMain, "vendor", "other");
+  fs.mkdirSync(nested, { recursive: true });
+  g(["init", "-q", "-b", "main"], nested);
+  const submodule = path.join(kitMain, "libs", "sub");
+  fs.mkdirSync(submodule, { recursive: true });
+  fs.writeFileSync(path.join(submodule, ".git"), "gitdir: ../../.git/modules/sub\n");
+  const noOp = (project) => {
+    const env = { CLAUDE_PROJECT_DIR: project };
+    const at = { cwd: project };
+    const code = path.join(project, "a.ts");
+    silent(runHook("orchestrator-guard.mjs", { ...at, agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: code } }, env));
+    silent(runHook("implementer-guard.mjs", { ...at, agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: code } }, env));
+    for (const command of ["npx supabase db push", "git commit -m x", "gh pr merge 1 --squash"])
+      silent(runHook("command-guard.mjs", { ...at, tool_name: "Bash", tool_input: { command } }, env));
+    silent(runHook("implementer-stop.mjs", { ...at, agent_type: IMPLEMENTER, agent_id: `nest-${process.pid}`, last_assistant_message: "Done." }, env));
+  };
+  test("a repo nested inside a kit repo: every hook does nothing", () => noOp(nested));
+  test("a subfolder of the nested repo: every hook does nothing", () => {
+    const sub = path.join(nested, "src");
+    fs.mkdirSync(sub, { recursive: true });
+    noOp(sub);
+  });
+  test("a submodule-style .git file: every hook does nothing", () => noOp(submodule));
+  test("the worktree script refuses to run in the nested repo", () => {
+    const r = spawn(process.execPath, [path.join(plugin, "scripts", "worktree.mjs"), "list"], { cwd: nested, encoding: "utf8" });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /isn't set up for the orchestrator kit/);
+  });
+  test("the worktree script works from the sibling worktree", () => {
+    const r = spawn(process.execPath, [path.join(plugin, "scripts", "worktree.mjs"), "list"], { cwd: sibling, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /boundary-kit-x {2}feat\/abc-8-x/);
+  });
+  // A .git file that can't be understood: can't tell, so deny (and the stop
+  // gate sends back), never allow.
+  test("a .git file without a gitdir line fails closed", () => {
+    const odd = path.join(kitMain, "odd");
+    fs.mkdirSync(odd, { recursive: true });
+    fs.writeFileSync(path.join(odd, ".git"), "not a gitfile\n");
+    const env = { CLAUDE_PROJECT_DIR: odd };
+    const r = runHook("command-guard.mjs", { cwd: odd, tool_name: "Bash", tool_input: { command: "echo hi" } }, env);
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /\.git can't be read \(no gitdir line\)/);
+    const e = runHook("orchestrator-guard.mjs", { cwd: odd, agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: path.join(odd, "a") } }, env);
+    assert.equal(decision(e), "deny");
+    const s = runHook("implementer-stop.mjs", { cwd: odd, agent_type: IMPLEMENTER, agent_id: `odd-${process.pid}`, last_assistant_message: "Done." }, env);
+    assert.equal(gate(s), "block");
+    assert.match(gateReason(s), /The stop check failed \(.*\.git can't be read/);
   });
 });
 
