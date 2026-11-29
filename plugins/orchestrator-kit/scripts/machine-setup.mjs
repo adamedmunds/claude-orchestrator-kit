@@ -33,6 +33,10 @@ import {
 
 const USAGE = "Usage: orchestrator-kit-machine-setup [--dry-run | --apply] [--force]";
 const args = process.argv.slice(2);
+if (args.includes("--help") || args.includes("-h")) {
+  console.log(USAGE);
+  process.exit(0);
+}
 for (const a of args)
   if (!["--dry-run", "--apply", "--force"].includes(a)) {
     console.error(`Unknown option: ${a}\n${USAGE}`);
