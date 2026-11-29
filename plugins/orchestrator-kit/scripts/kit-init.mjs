@@ -8,6 +8,8 @@
 //   .claude/orchestrator-kit.json        the kit config (its presence switches the hooks on),
 //                                        with protectedBranches set from the default branch
 //   .claude/orchestrator-kit/project.md  the kit's project file, to fill in
+//   .claude/skills/verify-app/           the verification guide template (committed in
+//                                        both modes; /kit-verify-guide fills it in)
 //   scripts/verify.mjs                   the verify command, steps taken from package.json's scripts
 //   package.json                         `verify` and `verify:full` scripts, if missing
 // just-me (the default): the config, the project file, .claude/settings.local.json,
@@ -50,6 +52,24 @@ const templates = path.join(here, "..", "templates");
 export const CONFIG_REL = ".claude/orchestrator-kit.json";
 export const PROJECT_REL = ".claude/orchestrator-kit/project.md";
 export const VERIFY_REL = "scripts/verify.mjs";
+// The verification guide: a project skill, committed in both modes.
+export const GUIDE_REL = ".claude/skills/verify-app";
+
+// The guide template's files, relative to templates/verify-app ("SKILL.md",
+// "features/README.md", ...), sorted.
+export function guideFiles() {
+  const dir = path.join(templates, "verify-app");
+  const out = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) walk(full);
+      else out.push(path.relative(dir, full).split(path.sep).join("/"));
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
 
 // The kit never writes the files that shape every Claude session in a repo.
 const FORBIDDEN = /^claude(\.local)?\.md$/i;
@@ -340,7 +360,7 @@ function main() {
     mode === "just-me"
       ? path.relative(root, path.resolve(root, git(["rev-parse", "--git-path", "info/exclude"], root) ?? ".git/info/exclude")).split(path.sep).join("/")
       : ".gitignore";
-  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel]) {
+  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel, ...guideFiles().map((f) => `${GUIDE_REL}/${f}`)]) {
     const link = findLink(abs(rel), root);
     if (link) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
   }
@@ -391,6 +411,17 @@ function main() {
   else {
     put(PROJECT_REL, fs.readFileSync(path.join(templates, "project.md"), "utf8"));
     did("wrote", PROJECT_REL, "fill it in");
+  }
+
+  // The verification guide: the template's files that aren't there yet. An
+  // existing file is never replaced.
+  {
+    const files = guideFiles();
+    const missing = files.filter((f) => !fs.existsSync(abs(`${GUIDE_REL}/${f}`)));
+    for (const f of missing) put(`${GUIDE_REL}/${f}`, fs.readFileSync(path.join(templates, "verify-app", ...f.split("/")), "utf8"));
+    if (!missing.length) did("skipped", `${GUIDE_REL}/`, "exists; kept");
+    else if (missing.length === files.length) did("wrote", `${GUIDE_REL}/`, "the verification guide template; /kit-verify-guide fills it in");
+    else did("updated", `${GUIDE_REL}/`, `added the missing ${missing.join(", ")}; existing files kept`);
   }
 
   // npm scripts and the verify script.
@@ -465,6 +496,12 @@ function main() {
   const toCommit = [CONFIG_REL, PROJECT_REL, ...(ownVerify ? [] : [VERIFY_REL]), ...(mode === "whole-repo" ? [settingsRel] : [])];
   const hidden =
     mode === "whole-repo" ? toCommit.filter((rel) => spawnSync("git", ["check-ignore", "-q", "--no-index", "--", rel], { cwd: root }).status === 0) : [];
+  // The guide is committed in both modes.
+  const guideHidden = spawnSync("git", ["check-ignore", "-q", "--no-index", "--", `${GUIDE_REL}/SKILL.md`], { cwd: root }).status === 0;
+  if (guideHidden)
+    warnings.push(
+      `git ignores ${GUIDE_REL}/, which is meant to be committed in both modes (ticket worktrees need it). Add it anyway with: git add -f ${GUIDE_REL}`,
+    );
   if (hidden.length)
     warnings.push(
       `.gitignore ignores ${hidden.join(", ")}, so a plain \`git add\` won't commit them. Add them anyway with: git add -f ${hidden.join(" ")}`,
@@ -483,7 +520,8 @@ function main() {
   const left = [
     `Fill in ${PROJECT_REL}: every "<fill in>" (the /kit-init skill does this with you, from CLAUDE.md, package.json and the repo).`,
     `Commit ${commitFiles}${mode === "whole-repo" ? `, ${CONFIG_REL}, ${PROJECT_REL}, .gitignore and ${settingsRel}` : ""} to ${base}${mode === "whole-repo" ? "" : " (the config and project file stay on this machine, in " + ignoreRel + ")"}, and push it: ticket worktrees are made from origin/${base}, so they have no verify until then.`,
-    "Test account: set the env vars named in the project file in the OS (Windows: Edit environment variables for your account; macOS/Linux: your shell profile), never in a .env file. Open a new terminal afterwards.",
+    `Write and prove the verification guide, ${GUIDE_REL}/ (the /kit-verify-guide skill), then commit it to ${base} and push it, in both modes: ticket worktrees need it.`,
+    "Test account: set the env vars named in the verification guide in the OS (Windows: Edit environment variables for your account; macOS/Linux: your shell profile), never in a .env file. Open a new terminal afterwards.",
     `Linter: ignore ${config.worktreesDir.replace(/\/*$/, "")}/** (ESLint flat config: globalIgnores([".claude/worktrees/**"])), and the same for any tool that globs the whole repo.`,
     ".dockerignore: add .claude, if the repo has a Docker build.",
   ];

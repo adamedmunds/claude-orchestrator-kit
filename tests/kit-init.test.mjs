@@ -34,6 +34,9 @@ const status = (dir) =>
     .sort();
 const SUPERPOWERS = "superpowers@claude-plugins-official";
 const tpl = (f) => fs.readFileSync(path.join(plugin, "templates", f), "utf8");
+// The verification guide template's files, as kit-init writes them.
+const GUIDE = ".claude/skills/verify-app";
+const GUIDE_FILES = [`${GUIDE}/SKILL.md`, `${GUIDE}/features/README.md`, `${GUIDE}/features/_template.md`];
 const setPkg = (dir, text) => fs.writeFileSync(path.join(dir, "package.json"), text);
 // The lines of `after` that aren't in `before`, when `after` is `before` with
 // lines only inserted (asserts that).
@@ -71,7 +74,7 @@ describe("kit-init: just-me", () => {
   });
   test("writes exactly the config, project file, local settings and verify script, and adds npm scripts", () => {
     assert.deepEqual(changes(before, snapshot(dir)), {
-      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.local.json", "scripts/verify.mjs"],
+      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.local.json", ...GUIDE_FILES, "scripts/verify.mjs"],
       removed: [],
       changed: ["package.json"],
     });
@@ -98,7 +101,8 @@ describe("kit-init: just-me", () => {
     assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/"]);
     assert.ok(before[".gitignore"].equals(fs.readFileSync(path.join(dir, ".gitignore"))));
   });
-  test("git sees only what's meant to be committed", () => assert.deepEqual(status(dir), [" M package.json", "?? scripts/verify.mjs"]));
+  test("git sees only what's meant to be committed: verify, package.json and the verification guide", () =>
+    assert.deepEqual(status(dir), [" M package.json", ...GUIDE_FILES.map((f) => `?? ${f}`), "?? scripts/verify.mjs"]));
   test("conflicting plugins are off in settings.local.json", () =>
     assert.deepEqual(json(dir, ".claude/settings.local.json"), { enabledPlugins: { [SUPERPOWERS]: false } }));
   test("tracked, unchanged files git can restore get no .bak", () =>
@@ -111,7 +115,7 @@ describe("kit-init: just-me", () => {
     const again = init(dir);
     ok(again);
     const lines = again.stdout.split("\n").filter((l) => /^ {2}[a-z]/.test(l));
-    assert.equal(lines.length, 6, again.stdout);
+    assert.equal(lines.length, 7, again.stdout);
     for (const l of lines) assert.match(l, /^ {2}skipped /);
     assert.deepEqual(changes(once, snapshot(dir)), { added: [], removed: [], changed: [] });
     assert.equal(exclude(dir), excludeOnce);
@@ -132,7 +136,7 @@ describe("kit-init: whole-repo", () => {
   });
   test("writes exactly the config, project file, shared settings and verify script, and updates package.json and .gitignore", () =>
     assert.deepEqual(changes(before, snapshot(dir)), {
-      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", "scripts/verify.mjs"],
+      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", ...GUIDE_FILES, "scripts/verify.mjs"],
       removed: [],
       changed: [".gitignore", "package.json"],
     }));
@@ -148,7 +152,7 @@ describe("kit-init: whole-repo", () => {
   });
   test("git sees the config and project file as files to commit", () => {
     const s = status(dir);
-    for (const f of [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json"]) assert.ok(s.includes(`?? ${f}`), s.join("\n"));
+    for (const f of [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", ...GUIDE_FILES]) assert.ok(s.includes(`?? ${f}`), s.join("\n"));
   });
   test("conflicting plugins are off in settings.json, and there's no settings.local.json", () => {
     assert.deepEqual(json(dir, ".claude/settings.json"), { enabledPlugins: { [SUPERPOWERS]: false } });
@@ -167,6 +171,87 @@ describe("kit-init: whole-repo", () => {
       /^WARNING: \.gitignore ignores .*git add -f \.claude\/orchestrator-kit\.json \.claude\/orchestrator-kit\/project\.md scripts\/verify\.mjs \.claude\/settings\.json$/m,
     );
     assert.doesNotMatch(read(d, ".gitignore"), /!\.claude/);
+  });
+});
+
+describe("kit-init: the verification guide", () => {
+  test("copies the template's files into .claude/skills/verify-app/, byte for byte, and says so", () => {
+    const dir = repo();
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /^ {2}wrote +\.claude\/skills\/verify-app\/ \(the verification guide template; \/kit-verify-guide fills it in\)$/m);
+    for (const f of GUIDE_FILES) assert.equal(read(dir, f), tpl(f.replace(".claude/skills/", "")), f);
+    assert.match(r.stdout, /Write and prove the verification guide, \.claude\/skills\/verify-app\/ \(the \/kit-verify-guide skill\), then commit it to main and push it, in both modes/);
+  });
+
+  for (const mode of ["just-me", "whole-repo"])
+    test(`${mode}: the guide isn't ignored, so it can be committed`, () => {
+      const dir = repo();
+      ok(init(dir, "--mode", mode));
+      for (const f of GUIDE_FILES) assert.notEqual(spawnSync("git", ["check-ignore", "-q", f], { cwd: dir }).status, 0, f);
+    });
+
+  test("keeps an existing guide: its files stay byte-identical, and only missing template files are added", () => {
+    const dir = repo();
+    const mine = "---\nname: verify-app\ndescription: mine\n---\n\n# Mine\n";
+    fs.mkdirSync(path.join(dir, GUIDE, "features"), { recursive: true });
+    fs.writeFileSync(path.join(dir, GUIDE, "SKILL.md"), mine);
+    fs.writeFileSync(path.join(dir, GUIDE, "features", "README.md"), "my index\n");
+    const r = init(dir);
+    ok(r);
+    assert.equal(read(dir, `${GUIDE}/SKILL.md`), mine);
+    assert.equal(read(dir, `${GUIDE}/features/README.md`), "my index\n");
+    assert.equal(read(dir, `${GUIDE}/features/_template.md`), tpl("verify-app/features/_template.md"));
+    assert.match(r.stdout, /^ {2}updated +\.claude\/skills\/verify-app\/ \(added the missing features\/_template\.md; existing files kept\)$/m);
+    assert.deepEqual(fs.readdirSync(path.join(dir, GUIDE)).filter((f) => f.includes(".bak")), []);
+  });
+
+  test("a complete existing guide is skipped, also with --force", () => {
+    const dir = repo();
+    ok(init(dir));
+    fs.writeFileSync(path.join(dir, GUIDE, "SKILL.md"), "filled in\n");
+    const r = init(dir, "--force");
+    ok(r);
+    assert.match(r.stdout, /^ {2}skipped +\.claude\/skills\/verify-app\/ \(exists; kept\)$/m);
+    assert.equal(read(dir, `${GUIDE}/SKILL.md`), "filled in\n");
+  });
+
+  test("--dry-run says it would write the guide, and writes nothing", () => {
+    const dir = repo();
+    const r = init(dir, "--dry-run");
+    ok(r);
+    assert.match(r.stdout, /^ {2}would write +\.claude\/skills\/verify-app\//m);
+    assert.equal(fs.existsSync(path.join(dir, GUIDE)), false);
+  });
+
+  test("when git ignores the guide, it warns with the git add -f line, in both modes", () => {
+    for (const mode of ["just-me", "whole-repo"]) {
+      const d = repo();
+      fs.appendFileSync(path.join(d, ".gitignore"), ".claude/skills/\n");
+      commitAll(d);
+      const r = init(d, "--mode", mode);
+      ok(r);
+      assert.match(r.stdout, /^WARNING: git ignores \.claude\/skills\/verify-app\/, which is meant to be committed in both modes .*git add -f \.claude\/skills\/verify-app$/m, mode);
+    }
+  });
+
+  test("a junction or symlink on the way to the guide stops it before anything is written", (t) => {
+    const dir = repo();
+    const target = path.join(tmp, `elsewhere-${n++}`);
+    fs.mkdirSync(target);
+    fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+    const before = snapshot(dir);
+    try {
+      fs.symlinkSync(target, path.join(dir, ".claude", "skills"), "junction");
+    } catch (e) {
+      return t.skip(`can't make a link here: ${e.code}`);
+    }
+    const r = init(dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Nothing was written[\s\S]*\.claude[\\/]skills is a symlink or junction/);
+    assert.deepEqual(fs.readdirSync(target), []);
+    fs.rmdirSync(path.join(dir, ".claude", "skills")); // removes the junction, not its target
+    assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
   });
 });
 
