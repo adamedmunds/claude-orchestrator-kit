@@ -403,6 +403,16 @@ describe("doctor: the verification guide", () => {
     ["npm run with an unknown placeholder", "`npm run <script>`", "WARN"],
     ["docker with a subcommand and unknown placeholders", "`docker compose exec <service> <check>`", "WARN"],
     ["a placeholder in a fenced command", "```\ncurl -fsS http://localhost:<port>/<health-route>\n```", "WARN"],
+    // Plain English that happens to start with a runner's name.
+    ["prose: Make sure ...", "Make sure the home page loads.", "WARN"],
+    ["prose: Docker must be running", "Docker must be running before you start.", "WARN"],
+    ["prose: - Bash into the container", "- Bash into the container and look.", "WARN"],
+    ["prose: Node serves the page", "Node serves the page on the dev port.", "WARN"],
+    ["prose: HTTP is up when", "HTTP is up when the page answers.", "WARN"],
+    ["a lone `npm`", "Run `npm`.", "WARN"],
+    ["a runner in the wrong case", "`Curl -fsS http://localhost:<port>/health`", "WARN"],
+    ["a bare ./script", "`./scripts/health.sh`", "PASS"],
+    ["a prose Invoke-WebRequest with a URL", "Invoke-WebRequest http://localhost:<port>/health returns 200", "PASS"],
   ])
     test(`health check: ${what} ${expected === "PASS" ? "counts" : "doesn't count"}`, () => {
       const dir = setUp({ commit: false });
@@ -445,6 +455,19 @@ describe("doctor: the verification guide", () => {
       commitAll(dir);
       only(doctor(dir), {});
     });
+  test("code fences: a longer run closes a shorter fence, so the headings after it count", () => {
+    const dir = setUp({ commit: false });
+    // Were ````` not a close for ```, every heading after it would vanish into the fence.
+    fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace("### Local stack start\n\nnone", "### Local stack start\n\nnone\n\n```\n## inside\n`````"));
+    commitAll(dir);
+    only(doctor(dir), {});
+  });
+  test("code fences: a different character doesn't close it", () => {
+    const dir = setUp({ commit: false });
+    fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace("### Local stack start\n\nnone", "### Local stack start\n\nnone\n\n```\n~~~\n## Health check\n```"));
+    commitAll(dir);
+    only(doctor(dir), {});
+  });
   test("code fences: a line like ```a``` isn't a fence, so the heading after it counts", () => {
     const dir = setUp({ commit: false });
     // Were ```a``` read as an opening fence, "### Test data" would vanish into it.
@@ -562,6 +585,30 @@ describe("doctor: the verification guide", () => {
     const r = doctor(dir);
     only(r, { "Verification guide on base branch": "WARN" });
     assert.match(r.out, /not this checkout's version of \.claude\/skills\/verify-app\/scripts\/start\.mjs \(not on main\)$/m);
+  });
+
+  test("an ignored feature file the index links still counts when the base lacks it (R4)", () => {
+    const dir = setUp({ commit: false });
+    fs.appendFileSync(file(dir, ".gitignore"), `${GUIDE}/features/login.md\n`);
+    fs.writeFileSync(guideFile(dir, "features/login.md"), GREETING.replace("# Greeting", "# Login"));
+    fs.appendFileSync(guideFile(dir, "features/README.md"), "- [Login](./login.md): signing in.\n");
+    commitAll(dir); // login.md is ignored, so main has the index link but not the file
+    assert.throws(() => git(dir, "cat-file", "-e", `main:${GUIDE}/features/login.md`));
+    const r = doctor(dir);
+    only(r, { "Verification guide on base branch": "WARN" });
+    assert.match(r.out, /not this checkout's version of \.claude\/skills\/verify-app\/features\/login\.md \(not on main\)$/m);
+  });
+
+  test("an ignored helper that was force-added (staged) counts when the base lacks it (R5)", () => {
+    const dir = setUp({ commit: false });
+    fs.appendFileSync(file(dir, ".gitignore"), "*.local.mjs\n");
+    fs.mkdirSync(guideFile(dir, "scripts"));
+    fs.writeFileSync(guideFile(dir, "scripts/health.local.mjs"), "console.log('ok');\n");
+    commitAll(dir); // ignored: not committed
+    git(dir, "add", "-f", `${GUIDE}/scripts/health.local.mjs`);
+    const r = doctor(dir);
+    only(r, { "Verification guide on base branch": "WARN" });
+    assert.match(r.out, /not this checkout's version of \.claude\/skills\/verify-app\/scripts\/health\.local\.mjs \(not on main\)$/m);
   });
 
   test("a file git ignores in the guide (an editor backup) doesn't count, unless the base tracks it", () => {

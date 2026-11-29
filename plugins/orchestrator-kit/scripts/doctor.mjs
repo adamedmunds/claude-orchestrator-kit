@@ -223,33 +223,49 @@ const GUIDE_PLACEHOLDER = new RegExp(
 // run or per ticket. Any other one-word <...> in the health check is a
 // placeholder left unfilled.
 const GUIDE_PARAMS = ["port", "worktree", "pid", "file", "ticket", "slug", "id", "notesDir", "url-of-this-ticket"];
-// What the health check may run: a command starting with one of these (or a
-// ./script), or a URL, written in backticks, in a fence, or on a line that
-// starts with one of these.
-const RUNNERS = /^(curl|wget|https?|npm|npx|node|pnpm|yarn|bun|docker|make|bash|sh|python3?|pwsh|powershell|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)(\.exe)?$|^\.{1,2}\//i;
+// What the health check may run. In backticks or a fence: a command whose
+// first word is one of these runners (case as written here) or a ./script,
+// followed by at least one argument-like word (see isArgument); a bare
+// ./script needs none. In prose: only a line starting with curl, wget or an
+// Invoke-* cmdlet that names a URL. Either way, its only <...> are
+// GUIDE_PARAMS.
+const RUNNERS = /^(curl|wget|http|https|npm|npx|node|pnpm|yarn|bun|docker|make|bash|sh|python|python3|pwsh|powershell|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)(\.exe)?$/;
+const SCRIPT = /^\.{1,2}\/\S+$/;
+const URL_RE = /https?:\/\/[^\s`<>]*[\w/]/;
+// A word after the runner that looks like a command's argument: a flag, a
+// path, a URL, a known <param>, an npm-style script name after `run`, or
+// make's target.
+function isArgument(word, i, words) {
+  if (/^--?[A-Za-z]/.test(word) || URL_RE.test(word) || /[/\\]/.test(word) || /\.\w{1,5}$/.test(word)) return true;
+  if ([...word.matchAll(/<([^<>\s]*)>/g)].some((m) => GUIDE_PARAMS.includes(m[1]))) return true;
+  if (words[i - 1] === "run" && /^(npm|pnpm|yarn|bun)$/.test(words[0]) && /^[\w:.-]+$/.test(word)) return true;
+  return words[0] === "make" && i === 1 && /^[\w.-]+$/.test(word);
+}
 function namesHealthCheck(lines) {
-  const commands = [];
+  const code = [];
+  const prose = [];
   let open = null;
   for (const line of lines) {
     const wasOpen = !!open;
     const step = fenceStep(open, line);
     open = step.open;
     if (step.isFence) continue;
-    if (wasOpen) commands.push(line.trim());
+    if (wasOpen) code.push(line.trim());
     else {
-      for (const m of line.matchAll(/`([^`]+)`/g)) commands.push(m[1].trim());
-      const prose = line.trim().replace(/^[-*]\s+|^\d+\.\s+/, "");
-      if (RUNNERS.test(prose.split(/\s+/)[0])) commands.push(prose);
+      for (const m of line.matchAll(/`([^`]+)`/g)) code.push(m[1].trim());
+      prose.push(line.replace(/`[^`]*`/g, " ").trim().replace(/^[-*]\s+|^\d+\.\s+/, ""));
     }
   }
-  const realParams = (c) =>
-    [...c.matchAll(/<([^<>\s]*)>/g)].every((m) => GUIDE_PARAMS.includes(m[1])) && !GUIDE_PLACEHOLDER.test(c);
-  return commands.some((c) => {
-    const words = c.replace(/^\$\s+/, "").split(/\s+/);
-    const isCommand = RUNNERS.test(words[0]) && words.length > 1;
-    const isUrl = /^https?:\/\/[^\s`<>]*[\w/]/.test(words[0]) || (isCommand && /https?:\/\/[^\s`<>]*[\w/]/.test(c));
-    return (isCommand || isUrl) && realParams(c);
-  });
+  const realParams = (c) => [...c.matchAll(/<([^<>\s]*)>/g)].every((m) => GUIDE_PARAMS.includes(m[1])) && !GUIDE_PLACEHOLDER.test(c);
+  const goodCode = (c) => {
+    const words = c.replace(/^\$\s+/, "").split(/\s+/).filter(Boolean);
+    if (!words.length || !realParams(c)) return false;
+    if (SCRIPT.test(words[0])) return true;
+    if (URL_RE.test(words[0]) && words.length === 1) return true;
+    return RUNNERS.test(words[0]) && words.slice(1).some((w, i) => isArgument(w, i + 1, words));
+  };
+  const goodProse = (l) => /^(curl|wget|Invoke-[A-Z][A-Za-z]+)\s/.test(l) && URL_RE.test(l) && realParams(l);
+  return code.some(goodCode) || prose.some(goodProse);
 }
 // The feature files' four headings (templates/verify-app/features/_template.md).
 const FEATURE_HEADINGS = ["Sub-features", "How to get to it (user's view)", "Driving it", "Gotchas"];
@@ -588,11 +604,19 @@ else {
       };
       walk(path.join(root, ...GUIDE_REL.split("/")));
       const onBase = (git(["ls-tree", "-r", "--name-only", ref, "--", `${GUIDE_REL}/`], root) ?? "").split(/\r?\n/).filter(Boolean);
-      // Files git ignores (an editor's backup, say) don't count unless the
-      // base tracks them, or the whole guide is ignored and was force-added.
+      // Which files count. A file counts when the base has it, git tracks it
+      // here (staged included), it's a feature file the index links, or the
+      // whole guide is ignored (and was force-added). Only the rest, which
+      // git ignores (an editor's backup, say), are skipped.
+      const tracked = new Set((git(["ls-files", "--", `${GUIDE_REL}/`], root) ?? "").split(/\r?\n/).filter(Boolean));
+      let index = "";
+      try {
+        index = fs.readFileSync(path.join(root, ...GUIDE_REL.split("/"), "features", "README.md"), "utf8");
+      } catch {}
+      const linked = new Set(linkedFiles(index).map((f) => `${GUIDE_REL}/features/${f}`));
       const ignored = (rel) => spawnSync("git", ["check-ignore", "-q", "--no-index", "--", rel], { cwd: root }).status === 0;
-      const forceAdded = ignored(`${GUIDE_REL}/SKILL.md`);
-      const counted = local.filter((rel) => onBase.includes(rel) || forceAdded || !ignored(rel));
+      const wholeGuideIgnored = ignored(`${GUIDE_REL}/SKILL.md`);
+      const counted = local.filter((rel) => onBase.includes(rel) || tracked.has(rel) || linked.has(rel) || wholeGuideIgnored || !ignored(rel));
       // A file's blob as `git add` would store it (line-ending filters such
       // as core.autocrlf applied, as git status compares), and on the base.
       const blob = (rel) => git(["hash-object", `--path=${rel}`, "--", rel], root);

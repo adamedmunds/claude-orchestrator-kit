@@ -298,6 +298,18 @@ describe("kit-init: the verification guide", () => {
       assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
     });
 
+  for (const args of [["--guide-only"], []])
+    test(`${args.join(" ") || "full init"}: a folder where the guide needs a file (SKILL.md) refuses before writing anything`, () => {
+      const dir = repo();
+      fs.mkdirSync(path.join(dir, GUIDE, "SKILL.md"), { recursive: true });
+      fs.writeFileSync(path.join(dir, GUIDE, "SKILL.md", "keep.txt"), "x\n");
+      const before = snapshot(dir);
+      const r = init(dir, ...args);
+      assert.equal(r.status, 1, r.stdout);
+      assert.match(r.stderr, /Nothing was written[\s\S]*\.claude\/skills\/verify-app\/SKILL\.md is a folder, but the guide needs a file there/);
+      assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+    });
+
   test("--dry-run says it would write the guide, and writes nothing", () => {
     const dir = repo();
     const r = init(dir, "--dry-run");
