@@ -9,17 +9,19 @@ A verification guide goes stale the moment the app changes. This pass checks eve
 
 ## Outcome: exactly one of
 
-- **clean**: every feature got a source check, and every reachable one a live drive, and nothing in the guide needed changing.
+- **clean**: every feature got a source check, every reachable one a live drive (at least one feature was driven live), and nothing in the guide needed changing.
 - **changed**: the guide had drifted; the only edits are inside `.claude/skills/verify-app/`, and each was proven live after it was made.
-- **blocked**: the pass couldn't finish, or a fix couldn't be proven. Say exactly what blocked it: the step, the command, what it printed.
+- **blocked**: the pass couldn't finish, or a fix couldn't be proven. Say exactly what blocked it: the step, the command, what it printed. If no feature at all was driven live, the outcome can't be `clean` or `changed`: it is `blocked`.
 
-**Unreachable features:** a feature this machine can't drive at all (a phone app, hardware, a third-party UI, an account this run doesn't have) is unreachable. That is never a failure and never a reason for `blocked`, and it is never silently dropped: the outcome is still `clean` or `changed`, and the report lists it under **Unreachable:** with the exact prerequisite that's missing and what you tried. If the guide doesn't mention that prerequisite, that's drift: add it.
+**Unreachable features:** a feature the guide says can't be driven from here (a phone app, hardware, a third-party UI) is unreachable. That is never a failure and never a reason for `blocked`, and it is never silently dropped: the outcome is still `clean` or `changed`, and the report lists it under **Unreachable:** with the exact prerequisite that's missing and what you tried. A feature that turns out undrivable from here for a reason the guide doesn't mention is drift: add the reason to the guide.
+
+**A missing prerequisite the guide itself provides is not "unreachable".** If the guide's test account env vars aren't set, its seed data or test data isn't there, or its local stack won't start, the features behind it weren't driven: the outcome is `blocked`, naming the missing prerequisite (for env vars, the names only, never values).
 
 ## Edit scope
 
 Edit only `.claude/skills/verify-app/`: its `SKILL.md`, `features/` and any helper scripts it owns. **Never edit product code**, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`, the kit's project file or config, or `acceptance/`. Evidence goes in the guide's evidence folder (gitignored), nowhere else; screenshots are saved there by full path, not in the browser tools' default `.playwright-mcp/`. Claude Code asks the user before any write under `.claude/`; if a guide edit is refused, the outcome is `blocked`, and the edit is never made another way, such as through Bash.
 
-**The shared local database:** read and obey the project file's never-run list and its "Shared local database" section (the migration-slot rule). Never reset, drop or re-seed the shared local database. Never apply migrations unless the guide says it is safe and no ticket holds the migration slot (the board, `<notesDir>/runs/board.md`, says who holds it). If launching would need any of that, don't launch: the outcome is `blocked`, and say why.
+**The shared local database:** read and obey the project file's never-run list and its "Shared local database" section (the migration-slot rule), if you have the project file; otherwise ask the repo's kit user. This pass has no ticket, so it never applies migrations. Never reset, drop or re-seed the shared local database. If launching would need any of that, don't launch: the outcome is `blocked`, and say why.
 
 When the guide and the app disagree, decide which is wrong:
 - **Guide drift:** the app changed on purpose and the guide didn't follow. The source shows the new way (a renamed route, a new port, a changed label, a new start script). Fix the guide.
@@ -39,7 +41,7 @@ When the guide and the app disagree, decide which is wrong:
    2. **Evidence survives cleanup.** After every cleanup, list the evidence folder and confirm what you captured is still there. Don't assume it.
    3. **Nothing a drive started outlives it.** After each failed attempt and at the end: close the browser (the Playwright browser tools' `browser_close`) and check no browser this run opened is left, stop what you started (by process id or the port you own, never by process name), and check the port is free.
 
-   Launch as the guide says; health check; drive every feature in the map at least once, capturing evidence in the guide's evidence location, in a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder. A feature that can't be reached goes on the Unreachable list (above), with the exact prerequisite.
+   Launch as the guide says; health check; drive every feature in the map at least once, capturing evidence in the guide's evidence location, in a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder. A feature the guide says can't be driven from here goes on the Unreachable list (above), with the exact prerequisite; one whose prerequisite the guide provides but is missing here (unset test account env vars, missing seed data) makes the outcome `blocked`.
 
    When something fails: if it's guide drift or a harness gap (step 4), fix the guide, then stop what the fix invalidated and retry **once** from the health check. If it fails again, or it's a product regression, the outcome is `blocked`.
 

@@ -13,7 +13,11 @@ How to prove a change works by using the real app. It is written for an agent re
 
 From nothing running to a usable app: shared services first, then one dev server. Usable means a person could use it, not only that a process answers: sign-in working, the data a drive needs there.
 
-**The local database is shared by every ticket in flight.** Read and obey the kit's project file (`.claude/orchestrator-kit/project.md` in the main checkout): its never-run list, and its "Shared local database" section, which says how migrations are applied and holds the migration-slot rule (that is their one home; this guide doesn't restate them). Never reset, drop or re-seed the shared local database. Never apply migrations unless this guide says it is safe and no ticket holds the migration slot. If launching would need any of that, stop and say why instead of launching.
+**The local database is shared by every ticket in flight.** Read and obey the kit's project file (`.claude/orchestrator-kit/project.md` in the main checkout) if you have it; otherwise ask the repo's kit user. Obey its never-run list, and its "Shared local database" section, which says how migrations are applied and holds the migration-slot rule (that is their one home; this guide doesn't restate them).
+
+- **Verifying a ticket:** follow the migration-slot rule: only the ticket holding the slot applies its migrations, in its own worktree.
+- **A run with no ticket** (writing or maintaining this guide): never apply migrations.
+- **Always:** never reset, drop or re-seed the shared local database. If launching would need any of that, stop and say why instead of launching.
 
 ### Local stack start
 
@@ -69,7 +73,7 @@ How to run a read-only query against the local database. Example: `docker exec m
 
 ## Evidence
 
-Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it. Save screenshots straight into the evidence folder: give the Playwright browser tools' screenshot the full path as its filename, not their default `.playwright-mcp/` folder. Each run without a ticket (a proof run, a maintenance pass) gets a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder. Each run without a ticket (a proof run, a maintenance pass) gets a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder.
+Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it. Save screenshots straight into the evidence folder: give the Playwright browser tools' screenshot the full path as its filename, not their default `.playwright-mcp/` folder. Each run without a ticket (a proof run, a maintenance pass) gets a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder.
 
 ### Where evidence goes
 

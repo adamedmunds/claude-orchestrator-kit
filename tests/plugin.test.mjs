@@ -165,13 +165,20 @@ describe("templates/verify-app (the verification guide)", () => {
       );
       assert.doesNotMatch(text, /dated folder|a new folder for this run/, name);
     }
+    assert.equal(guideText.split("never write into an existing run's folder").length - 1, 1, "the template says it once");
   });
   test("Launch guards the shared database and points at the project file for migrations", () => {
     const launch = sectionsOf(guideText).Launch;
     assert.match(launch, /never-run list/);
+    assert.match(launch, /in the main checkout\) if you have it; otherwise ask the repo's kit user/);
     assert.match(launch, /"Shared local database" section, which says how migrations are applied and holds the migration-slot rule \(that is their one home/);
-    assert.match(launch, /Never reset, drop or re-seed the shared local database\. Never apply migrations unless this guide says it is safe and no ticket holds the migration slot\. If launching would need any of that, stop and say why/);
-    assert.doesNotMatch(launch, /migrations applied/);
+    // A ticket's verification follows the slot rule (the orchestrator's step 6
+    // applies the slot holder's migrations); a run with no ticket never does.
+    assert.match(launch, /^- \*\*Verifying a ticket:\*\* follow the migration-slot rule: only the ticket holding the slot applies its migrations, in its own worktree\.$/m);
+    assert.match(launch, /^- \*\*A run with no ticket\*\* \(writing or maintaining this guide\): never apply migrations\.$/m);
+    assert.match(launch, /^- \*\*Always:\*\* never reset, drop or re-seed the shared local database\. If launching would need any of that, stop and say why instead of launching\.$/m);
+    assert.doesNotMatch(launch, /migrations applied|says it is safe/);
+    assert.match(fs.readFileSync(path.join(plugin, "agents", "orchestrator.md"), "utf8"), /Apply the ticket's migrations, run in its worktree, only while it holds the migration slot/);
   });
   test("features/: an index, and a feature template with the four headings", () => {
     assert.deepEqual(fs.readdirSync(path.join(dir, "features")).sort(), ["README.md", "_template.md"]);
@@ -240,7 +247,8 @@ describe("skills", () => {
       assert.match(text, /no browser this run opened is left/, s);
       assert.match(text, /never-run list/, s);
       assert.match(text, /migration-slot rule/, s);
-      assert.match(text, /Never reset, drop or re-seed the shared local database\. Never apply migrations unless the guide says it is safe and no ticket holds the migration slot/, s);
+      assert.match(text, /if you have the project file; otherwise ask the repo's kit user\. This (run|pass) has no ticket, so it never applies migrations\. Never reset, drop or re-seed the shared local database\./, s);
+      assert.doesNotMatch(text, /says it is safe/, s);
       assert.match(text, /\*\*once( more)?\*\*/, s);
       assert.match(text, /full path/, s);
     }
@@ -261,6 +269,22 @@ describe("skills", () => {
     assert.match(text, /first line exactly `OUTCOME: clean`, `OUTCOME: changed` or `OUTCOME: blocked` \(nothing else on that line\)/);
     assert.match(text, /\*\*Unreachable features:\*\*.*never a failure and never a reason for `blocked`, and it is never silently dropped: the outcome is still `clean` or `changed`, and the report lists it under \*\*Unreachable:\*\*/);
     assert.match(text, /^ {3}- \*\*Unreachable:\*\* each unreachable feature with the missing prerequisite and what you tried, or "none"\.$/m);
+  });
+  test("kit-maintain-guide: a missing prerequisite the guide provides is blocked, and nothing driven is never clean", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-maintain-guide", "SKILL.md"), "utf8");
+    assert.match(text, /\*\*Unreachable features:\*\* a feature the guide says can't be driven from here \(a phone app, hardware, a third-party UI\) is unreachable\./);
+    assert.match(
+      text,
+      /\*\*A missing prerequisite the guide itself provides is not "unreachable"\.\*\* If the guide's test account env vars aren't set, its seed data or test data isn't there, or its local stack won't start, the features behind it weren't driven: the outcome is `blocked`, naming the missing prerequisite/,
+    );
+    assert.match(text, /If no feature at all was driven live, the outcome can't be `clean` or `changed`: it is `blocked`\./);
+    assert.match(text, /^- \*\*clean\*\*: .*\(at least one feature was driven live\)/m);
+    assert.doesNotMatch(text, /an account this run doesn't have/);
+  });
+  test("kit-init's guide step reports the PROOF RUN line, NOT RUN included", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-init", "SKILL.md"), "utf8");
+    assert.match(text, /`PROOF RUN: PASSED`, `PROOF RUN: FAILED \(\.\.\.\)` or `PROOF RUN: NOT RUN \(\.\.\.\)`/);
+    assert.match(text, /A guide whose proof run failed or never ran is a draft/);
   });
   for (const d of dirs)
     test(`${d.name}/SKILL.md has name and description frontmatter, named after its folder`, () => {
