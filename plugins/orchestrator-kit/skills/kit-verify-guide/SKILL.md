@@ -9,7 +9,7 @@ Write the repo's verification guide, `.claude/skills/verify-app/` in the main ch
 
 It is the only place the repo's verification facts are kept: how to start the local stack, a dev server per port, the default and other ports, the test account env var names, the read-only database command and the single-test command in JSON mode. The kit's project file (`.claude/orchestrator-kit/project.md`) holds the workflow facts; don't copy facts between the two. The guide is committed in both setup modes, since it helps everyone.
 
-**Never edit product code, `CLAUDE.md`, `CLAUDE.local.md`, the project file or the kit config.** This skill writes only inside `.claude/skills/verify-app/` and the evidence folder the guide names.
+**Never edit product code, `CLAUDE.md`, `CLAUDE.local.md`, the project file or the kit config.** This skill writes only inside `.claude/skills/verify-app/` and the evidence folder the guide names. Claude Code asks the user before any write under `.claude/`; if a write there is refused, stop and report it (the guide stays a draft), and never write it another way, such as through Bash.
 
 ## Steps
 
@@ -33,7 +33,7 @@ It is the only place the repo's verification facts are kept: how to start the lo
 3. **Write the guide.** Replace every `<fill in>` line in `SKILL.md` with this repo's answer (or "none"), and drop the example under it. Every command is exact and copy-pasteable, with `<port>`, `<worktree>` and similar one-word parameters where a value changes per ticket. Specifically:
    - **Health check:** a command or URL, and what a healthy answer looks like. The doctor checks it names one.
    - **Drive:** real routes, real labels and button names from this repo, not examples. Roles, labels and visible text first; `data-testid`s only where nothing visible works, and list where they are.
-   - **Evidence:** a gitignored folder outside anything cleanup removes. Runs without a ticket (this proof run, maintenance passes) go in their own dated folder.
+   - **Evidence:** a gitignored folder outside anything cleanup removes. Check it with `git check-ignore -v <folder>/x`: in just-for-me mode the notes folder is ignored in `.git/info/exclude`, not `.gitignore`. Runs without a ticket (this proof run, maintenance passes) go in their own dated folder.
    - **Cleanup:** stop only what a run started, by its process id or the port it owns, never by process name; keep shared services that were already running; never delete evidence.
    - If a step needs a helper script, put it in `.claude/skills/verify-app/scripts/`, plain Node with no dependencies, and show the exact command to run it in the guide.
 

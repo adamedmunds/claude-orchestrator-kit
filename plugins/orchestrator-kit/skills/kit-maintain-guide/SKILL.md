@@ -15,7 +15,7 @@ A verification guide goes stale the moment the app changes. This pass checks eve
 
 ## Edit scope
 
-Edit only `.claude/skills/verify-app/`: its `SKILL.md`, `features/` and any helper scripts it owns. **Never edit product code**, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`, the kit's project file or config, or `acceptance/`. Evidence goes in the guide's evidence folder (gitignored), nowhere else.
+Edit only `.claude/skills/verify-app/`: its `SKILL.md`, `features/` and any helper scripts it owns. **Never edit product code**, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`, the kit's project file or config, or `acceptance/`. Evidence goes in the guide's evidence folder (gitignored), nowhere else. Claude Code asks the user before any write under `.claude/`; if a guide edit is refused, the outcome is `blocked`, and the edit is never made another way, such as through Bash.
 
 When the guide and the app disagree, decide which is wrong:
 - **Guide drift:** the app changed on purpose and the guide didn't follow. The source shows the new way (a renamed route, a new port, a changed label, a new start script). Fix the guide.
