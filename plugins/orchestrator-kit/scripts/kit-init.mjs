@@ -59,6 +59,9 @@ export const PROJECT_REL = ".claude/orchestrator-kit/project.md";
 export const VERIFY_REL = "scripts/verify.mjs";
 // The verification guide: a project skill, committed in both modes.
 export const GUIDE_REL = ".claude/skills/verify-app";
+// Where the Playwright browser tools leave page snapshots and console logs
+// (in the folder the session runs in): ignored in both modes.
+export const PLAYWRIGHT_MCP = "/.playwright-mcp/";
 
 // The guide template's files, relative to templates/verify-app ("SKILL.md",
 // "features/README.md", ...), sorted.
@@ -361,6 +364,10 @@ function main() {
       (status, rel, detail) => lines.push(`  ${dryRun && status !== "skipped" ? `would ${{ wrote: "write", updated: "update" }[status]}` : status}  ${rel} (${detail})`),
     );
     console.log(`Orchestrator kit: verification guide template only, in ${root}${dryRun ? " -- dry run, nothing written" : ""}\n\n${lines.join("\n")}`);
+    if (!alreadyIgnored(root, PLAYWRIGHT_MCP, false))
+      console.log(
+        `\nHint: git doesn't ignore ${PLAYWRIGHT_MCP}, where the Playwright browser tools leave page snapshots and logs. orchestrator-kit-init (without --guide-only) adds it to the mode's ignore lines; or add it yourself.`,
+      );
     return 0;
   }
 
@@ -503,8 +510,8 @@ function main() {
   // Ignore lines.
   const ignore =
     mode === "just-me"
-      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir)]
-      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir)];
+      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir), PLAYWRIGHT_MCP]
+      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir), PLAYWRIGHT_MCP];
   const missing = [...new Set(ignore)].filter((p) => !alreadyIgnored(root, p, mode === "whole-repo"));
   if (missing.length) {
     const t = readTextFile(abs(ignoreRel));
