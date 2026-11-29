@@ -18,6 +18,11 @@ import { inside, samePath } from "./worktrees.mjs";
 export const PLUGIN = "orchestrator-kit";
 export const ORCHESTRATOR = `${PLUGIN}:orchestrator`;
 export const IMPLEMENTER = `${PLUGIN}:implementer`;
+export const VERIFIER = `${PLUGIN}:verifier`;
+
+// The acceptance library's folder, at the root of every checkout (the main
+// checkout and each ticket worktree). Only the verifier writes it.
+export const ACCEPTANCE_DIR = "acceptance";
 
 // The config file, relative to the project root.
 export const CONFIG_FILE = path.join(".claude", "orchestrator-kit.json");

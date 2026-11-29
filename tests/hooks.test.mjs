@@ -7,7 +7,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check } from "../plugins/orchestrator-kit/hooks/command-rules.mjs";
-import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, VERIFIER } from "../plugins/orchestrator-kit/hooks/config.mjs";
 import { spawnRetry } from "../plugins/orchestrator-kit/hooks/worktrees.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1683,4 +1683,151 @@ describe("worktree script", () => {
       setCfg({});
     }
   });
+});
+
+// --- the acceptance library: only the verifier writes it -----------------------
+
+// The verifier writes acceptance scripts in a ticket worktree and evidence in
+// the main checkout's notes folder (runs/<run>/evidence/), nothing else.
+describe("verifier guard", () => {
+  const write = (agent_type, file_path, { cwd = main, project = main, tool = "Write", bin = null } = {}) => {
+    const input = { agent_type, tool_name: tool, tool_input: tool === "NotebookEdit" ? { notebook_path: file_path } : { file_path, content: "x" }, cwd };
+    return bin ? runIn(bin, "verifier-guard.mjs", input, project) : runHook("verifier-guard.mjs", input, { CLAUDE_PROJECT_DIR: project });
+  };
+  const v = (file_path, opts) => decision(write(VERIFIER, file_path, opts));
+  const evidence = path.join(main, "docs", "agents", "runs", "abc-1-refund", "evidence");
+
+  for (const [label, p, opts] of [
+    ["an acceptance spec in the ticket worktree", path.join(wt, "acceptance", "refunds", "refund.spec.mjs")],
+    ["a relative acceptance path from the worktree", "acceptance/refunds/refund.spec.mjs", { cwd: wt }],
+    ["the acceptance helper in the worktree", path.join(wt, "acceptance", "_kit", "ac.mjs")],
+    ["evidence in the main checkout's notes folder", path.join(evidence, "evidence.json")],
+    ["a nested evidence file", path.join(evidence, "video", "ac-2.webm")],
+    ["evidence, from a session in the worktree", path.join(evidence, "shot.png"), { cwd: wt, project: wt }],
+    ["an acceptance notebook", path.join(wt, "acceptance", "x.ipynb"), { tool: "NotebookEdit" }],
+  ])
+    test(`allows ${label}`, () => assert.equal(v(p, opts), "allow"));
+
+  for (const [label, p, opts] of [
+    ["code in the ticket worktree", path.join(wt, "src", "a.ts")],
+    ["code in the main checkout", path.join(main, "src", "a.ts")],
+    ["the main checkout's own acceptance folder", path.join(main, "acceptance", "x.spec.mjs")],
+    ["the brief", path.join(main, "docs", "agents", "runs", "abc-1-refund", "brief.md")],
+    ["the evidence folder's name as a file", evidence],
+    ["runs/evidence/ with no run folder", path.join(main, "docs", "agents", "runs", "evidence", "x.png")],
+    ["a worktree's copy of the notes folder", path.join(wt, "docs", "agents", "runs", "abc-1-refund", "evidence", "x.png")],
+    [".. out of acceptance", path.join(wt, "acceptance", "..", "src", "a.ts")],
+    ["a folder called acceptance deeper down", path.join(wt, "src", "acceptance", "a.ts")],
+    ["a sibling of acceptance", path.join(wt, "acceptance-old", "a.spec.mjs")],
+    ["a file outside the repo", path.join(tmp, "x.md")],
+    ["a notebook outside acceptance", path.join(wt, "src", "x.ipynb"), { tool: "NotebookEdit" }],
+  ])
+    test(`denies ${label}`, () => assert.equal(v(p, opts), "deny"));
+
+  test("the deny says what the verifier may write", () =>
+    assert.match(
+      reason(write(VERIFIER, path.join(wt, "src", "a.ts"))),
+      /writes only acceptance scripts \(acceptance\/ in the ticket's worktree\) and evidence \(docs\/agents\/runs\/<ticket>-<slug>\/evidence\//,
+    ));
+
+  test("a junction inside acceptance/ can't lead a write out of it", (t) => {
+    const lib = path.join(wt, "acceptance");
+    const link = path.join(lib, "link");
+    fs.mkdirSync(lib, { recursive: true });
+    fs.mkdirSync(path.join(wt, "src"), { recursive: true });
+    try {
+      fs.symlinkSync(path.join(wt, "src"), link, "junction");
+    } catch {
+      fs.rmSync(lib, { recursive: true, force: true });
+      return t.skip("can't make links here");
+    }
+    try {
+      assert.equal(v(path.join(link, "a.ts")), "deny");
+    } finally {
+      fs.rmdirSync(link); // removes the junction, not its target
+      fs.rmSync(lib, { recursive: true, force: true });
+    }
+  });
+
+  for (const agent of [IMPLEMENTER, ORCHESTRATOR, "verifier", "other-kit:verifier", "claude", undefined])
+    test(`leaves ${agent ?? "the main session"} alone`, () => assert.equal(decision(write(agent, path.join(wt, "src", "a.ts"))), "allow"));
+
+  describe("not a kit repo: does nothing", () => {
+    const nokit = mkrepo("verifier-no-kit", { config: false });
+    const src = path.join(nokit, "src", "a.ts");
+    for (const bin of [null, noGit])
+      test(bin ? "git can't run" : "git works", () => silent(write(VERIFIER, src, { cwd: nokit, project: nokit, bin })));
+    test("unreadable hook input", () => silent(runIn(noGit, "verifier-guard.mjs", "{", nokit)));
+  });
+
+  describe("if it can't tell, it blocks", () => {
+    for (const raw of ["{", "null", "42"])
+      test(`unreadable hook input ${JSON.stringify(raw)} -> deny`, () => {
+        const r = runIn(noGit, "verifier-guard.mjs", raw);
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /couldn't read the hook input/);
+      });
+    test("no file path -> deny", () => {
+      const r = runHook("verifier-guard.mjs", { agent_type: VERIFIER, tool_name: "Write", tool_input: {}, cwd: main }, { CLAUDE_PROJECT_DIR: main });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /couldn't tell which file/);
+    });
+    test("a file path that isn't text -> deny", () =>
+      assert.equal(decision(runHook("verifier-guard.mjs", { agent_type: VERIFIER, tool_input: { file_path: 5 }, cwd: main }, { CLAUDE_PROJECT_DIR: main })), "deny"));
+    test("git can't run: even an acceptance write is denied", () => {
+      const r = write(VERIFIER, path.join(wt, "acceptance", "a.spec.mjs"), { bin: noGit });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /git didn't run in .*\(.+\)\. Try it again\./);
+    });
+    test("git started but gave no answer: denied", () =>
+      assert.equal(decision(write(VERIFIER, path.join(wt, "acceptance", "a.spec.mjs"), { bin: brokenGit })), "deny"));
+    test("git fails (bad .git/config): denied", () => {
+      const cwt = path.join(corrupt, ".claude", "worktrees", "abc-2");
+      const r = write(VERIFIER, path.join(cwt, "acceptance", "a.spec.mjs"), { cwd: corrupt, project: corrupt });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /exit 128: fatal: bad config line/);
+    });
+    test("a broken config: denied, with the reason", () => {
+      const r = write(VERIFIER, path.join(badConfig, "acceptance", "a.spec.mjs"), { cwd: badConfig, project: badConfig });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /orchestrator-kit\.json can't be used/);
+    });
+    test("a kit folder outside any git repo: denied", () => {
+      const r = write(VERIFIER, path.join(plain, "acceptance", "a.spec.mjs"), { cwd: plain, project: plain });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /isn't in a git repo/);
+    });
+  });
+});
+
+describe("implementer guard: the acceptance library", () => {
+  const v = (file_path, cwd = main, project = main) =>
+    runHook("implementer-guard.mjs", { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path }, cwd }, { CLAUDE_PROJECT_DIR: project });
+  for (const [label, p, cwd, project] of [
+    ["in its ticket worktree", path.join(wt, "acceptance", "refunds", "refund.spec.mjs")],
+    ["by a relative path from the worktree", "acceptance/refunds/refund.spec.mjs", wt, wt],
+    ["the helper", path.join(wt, "acceptance", "_kit", "ac.mjs")],
+    ["in the main checkout", path.join(main, "acceptance", "x.spec.mjs")],
+    ["in a repo with no worktrees", path.join(solo, "acceptance", "x.spec.mjs"), solo, solo],
+  ])
+    test(`denies acceptance/ ${label}`, () => {
+      const r = v(p, cwd, project);
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /is in the acceptance library, which only the verifier writes/);
+    });
+  test("allows a folder called acceptance deeper down, and a sibling of acceptance/", () => {
+    assert.equal(decision(v(path.join(wt, "src", "acceptance", "a.ts"))), "allow");
+    assert.equal(decision(v(path.join(wt, "acceptance-notes.md"))), "allow");
+  });
+  test("other agents are left to their own guards", () =>
+    assert.equal(
+      decision(
+        runHook(
+          "implementer-guard.mjs",
+          { agent_type: VERIFIER, tool_input: { file_path: path.join(wt, "acceptance", "a.spec.mjs") }, cwd: main },
+          { CLAUDE_PROJECT_DIR: main },
+        ),
+      ),
+      "allow",
+    ));
 });

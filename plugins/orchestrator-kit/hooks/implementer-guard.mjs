@@ -6,13 +6,15 @@
 // worktrees, or when the main checkout is on a branch that isn't protected
 // (single-folder work), implementers may work there. Only the kit's own
 // implementer (agent_type "orchestrator-kit:implementer") is checked.
+// The acceptance library (acceptance/ in any checkout) is always off limits
+// to it: only the verifier writes acceptance checks.
 //
 // With no .claude/orchestrator-kit.json in the project folder or above it
 // (not a kit repo) it does nothing. In a kit repo, if it can't tell, it blocks: unreadable hook input,
 // an orchestrator-kit.json that exists but can't be used, git not giving an
 // answer, or an error in the guard itself is a deny, never an allow.
 import path from "node:path";
-import { ConfigError, emitDecision, findConfigRoot, IMPLEMENTER, loadConfig, projectRoot, readStdin } from "./config.mjs";
+import { ACCEPTANCE_DIR, ConfigError, emitDecision, findConfigRoot, IMPLEMENTER, loadConfig, projectRoot, readStdin } from "./config.mjs";
 import { branchOf, GitUnknown, inside, mainRoot, worktrees } from "./worktrees.mjs";
 
 let reason;
@@ -53,6 +55,15 @@ function decide(raw) {
   // from the next calls is git contradicting itself: unknown, so block.
   const all = worktrees(main);
   if (!all.length) throw new GitUnknown(main, "git listed no checkouts");
+  // The acceptance library (acceptance/ at the root of any checkout) is the
+  // verifier's: an implementer never writes it, worktrees or not.
+  const libTarget = input.tool_input?.file_path ?? input.tool_input?.notebook_path ?? "";
+  if (libTarget) {
+    const at = path.resolve(input.cwd || main, libTarget);
+    const lib = all.find((co) => inside(path.join(co, ACCEPTANCE_DIR), at));
+    if (lib)
+      return `${path.relative(lib, at).split(path.sep).join("/")} is in the acceptance library, which only the verifier writes. Leave it alone; if a check there looks wrong after your change, say so in your report.`;
+  }
   if (all.length <= 1) return null; // only the main checkout
   const branch = branchOf(main);
   if (branch === null) throw new GitUnknown(main, "git said the main checkout isn't a checkout");

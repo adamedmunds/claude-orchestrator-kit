@@ -174,8 +174,16 @@ describe("hooks/hooks.json", () => {
   });
   test("every guard fails closed (onFailure: block)", () => {
     const guards = handlers.filter((h) => h.event === "PreToolUse");
-    assert.equal(guards.length, 3);
+    assert.equal(guards.length, 4);
     for (const h of guards) assert.equal(h.onFailure, "block", h.command);
+  });
+  test("the verifier guard runs on every file-writing tool, next to the other file guards", () => {
+    const h = handlers.find((x) => x.command.includes("/hooks/verifier-guard.mjs"));
+    assert.ok(h, "verifier-guard.mjs isn't wired");
+    assert.equal(h.event, "PreToolUse");
+    assert.equal(h.matcher, "Edit|Write|NotebookEdit");
+    assert.equal(h.onFailure, "block");
+    assert.equal(h.timeout, 10);
   });
   test("every command runs a script that exists in the plugin, through ${CLAUDE_PLUGIN_ROOT}", () => {
     for (const h of handlers) {
@@ -195,6 +203,8 @@ describe("hooks/hooks.json", () => {
         .replaceAll('\\"$CLAUDE_PROJECT_DIR/.claude/hooks/', '\\"${CLAUDE_PLUGIN_ROOT}/hooks/')
         .replaceAll('"matcher":"implementer"', `"matcher":"^${IMPLEMENTER}$"`),
     );
+    // New since: the verifier guard, after the other file guards.
+    moved.PreToolUse[0].hooks.push({ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/verifier-guard.mjs"', timeout: 10, onFailure: "block" });
     assert.deepEqual(hooks, moved);
   });
 });
