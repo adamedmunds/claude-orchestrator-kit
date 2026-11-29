@@ -10,6 +10,12 @@
 //   .claude/orchestrator-kit/project.md  the kit's project file, to fill in
 //   scripts/verify.mjs                   the verify command, steps taken from package.json's scripts
 //   package.json                         `verify` and `verify:full` scripts, if missing
+//   acceptance/                          the acceptance library's Playwright config and helper
+//                                        (templates/acceptance/), file by file, never replacing one
+//   package.json                         an `acceptance` script, if missing
+//   ignore file (by mode, below)         the library's output folder, acceptance/.results/
+// It doesn't install anything: it prints the install step for @playwright/test
+// and Chromium.
 // just-me (the default): the config, the project file, .claude/settings.local.json,
 //   the notes folder and the worktrees folder go in .git/info/exclude (never
 //   .gitignore, which stays untouched), and the config's conflictingPlugins
@@ -50,6 +56,24 @@ const templates = path.join(here, "..", "templates");
 export const CONFIG_REL = ".claude/orchestrator-kit.json";
 export const PROJECT_REL = ".claude/orchestrator-kit/project.md";
 export const VERIFY_REL = "scripts/verify.mjs";
+export const ACCEPTANCE_REL = "acceptance";
+export const ACCEPTANCE_SCRIPT = "playwright test --config acceptance/playwright.config.ts";
+export const ACCEPTANCE_OUTPUT = "/acceptance/.results/";
+export const PLAYWRIGHT_INSTALL = ["npm i -D @playwright/test", "npx playwright install chromium"];
+
+// The acceptance library's files, as paths relative to acceptance/ (posix).
+export function acceptanceFiles() {
+  const out = [];
+  const walk = (rel) => {
+    for (const e of fs.readdirSync(path.join(templates, "acceptance", rel), { withFileTypes: true })) {
+      const child = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(child);
+      else if (e.isFile()) out.push(child);
+    }
+  };
+  walk("");
+  return out.sort();
+}
 
 // The kit never writes the files that shape every Claude session in a repo.
 const FORBIDDEN = /^claude(\.local)?\.md$/i;
@@ -340,7 +364,12 @@ function main() {
     mode === "just-me"
       ? path.relative(root, path.resolve(root, git(["rev-parse", "--git-path", "info/exclude"], root) ?? ".git/info/exclude")).split(path.sep).join("/")
       : ".gitignore";
-  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel]) {
+  const accFiles = acceptanceFiles().map((f) => `${ACCEPTANCE_REL}/${f}`);
+  for (const rel of [ACCEPTANCE_REL, ...new Set(accFiles.map((f) => path.posix.dirname(f)))]) {
+    const st = fs.statSync(abs(rel), { throwIfNoEntry: false });
+    if (st && !st.isDirectory()) problems.push(`${rel} exists but isn't a folder, so the acceptance library can't go there. Move it aside first.`);
+  }
+  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel, ...accFiles]) {
     const link = findLink(abs(rel), root);
     if (link) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
   }
@@ -413,6 +442,22 @@ function main() {
   if (detected.unused.length && !ownVerify)
     warnings.push(`Test-like npm scripts not used for verify: ${detected.unused.join(", ")}. Add them to ${VERIFY_REL} if they should run.`);
 
+  // The acceptance library: each template file not already there.
+  {
+    const wrote = [];
+    const kept = [];
+    for (const f of accFiles) {
+      if (fs.existsSync(abs(f))) kept.push(f);
+      else {
+        put(f, fs.readFileSync(path.join(templates, ...f.split("/")), "utf8"));
+        wrote.push(f);
+      }
+    }
+    const short = (list) => list.map((f) => f.slice(ACCEPTANCE_REL.length + 1)).join(", ");
+    if (!wrote.length) did("skipped", `${ACCEPTANCE_REL}/`, `has ${short(kept)}; kept`);
+    else did(kept.length ? "updated" : "wrote", `${ACCEPTANCE_REL}/`, `added ${short(wrote)}${kept.length ? `; kept ${short(kept)}` : ""}`);
+  }
+
   if (pkg.exists) {
     const add = [];
     if (ownVerify)
@@ -423,19 +468,24 @@ function main() {
       if (scripts.verify === undefined) add.push(["verify", "node scripts/verify.mjs"]);
       if (scripts["verify:full"] === undefined) add.push(["verify:full", "node scripts/verify.mjs --full"]);
     }
+    if (scripts.acceptance === undefined) add.push(["acceptance", ACCEPTANCE_SCRIPT]);
+    else if (!String(scripts.acceptance).includes("acceptance/playwright.config"))
+      warnings.push(
+        `package.json already has an acceptance script (${JSON.stringify(scripts.acceptance)}); it's left alone. The kit's acceptance library runs with \`${ACCEPTANCE_SCRIPT}\`.`,
+      );
     if (add.length) {
       const { text, reformatted } = addScripts(pkg, add);
       const note = put("package.json", text);
       did("updated", "package.json", `added npm scripts: ${add.map((a) => a[0]).join(", ")}${note}`);
       if (reformatted) warnings.push("package.json couldn't be edited in place, so it was rewritten as plain JSON; check the diff.");
-    } else did("skipped", "package.json", ownVerify ? "has its own verify script" : "has the verify and verify:full scripts");
+    } else did("skipped", "package.json", ownVerify ? "has its own verify script, and an acceptance script" : "has the verify, verify:full and acceptance scripts");
   }
 
   // Ignore lines.
   const ignore =
     mode === "just-me"
-      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir)]
-      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir)];
+      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir), ACCEPTANCE_OUTPUT]
+      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir), ACCEPTANCE_OUTPUT];
   const missing = [...new Set(ignore)].filter((p) => !alreadyIgnored(root, p, mode === "whole-repo"));
   if (missing.length) {
     const t = readTextFile(abs(ignoreRel));
@@ -462,7 +512,7 @@ function main() {
   }
 
   // Whole repo: files meant to be committed that .gitignore would hide.
-  const toCommit = [CONFIG_REL, PROJECT_REL, ...(ownVerify ? [] : [VERIFY_REL]), ...(mode === "whole-repo" ? [settingsRel] : [])];
+  const toCommit = [CONFIG_REL, PROJECT_REL, ...(ownVerify ? [] : [VERIFY_REL]), ...(mode === "whole-repo" ? [settingsRel] : []), ...accFiles];
   const hidden =
     mode === "whole-repo" ? toCommit.filter((rel) => spawnSync("git", ["check-ignore", "-q", "--no-index", "--", rel], { cwd: root }).status === 0) : [];
   if (hidden.length)
@@ -487,6 +537,13 @@ function main() {
     `Linter: ignore ${config.worktreesDir.replace(/\/*$/, "")}/** (ESLint flat config: globalIgnores([".claude/worktrees/**"])), and the same for any tool that globs the whole repo.`,
     ".dockerignore: add .claude, if the repo has a Docker build.",
   ];
+  {
+    const deps = pkg.exists ? { ...(pkg.data.dependencies ?? {}), ...(pkg.data.devDependencies ?? {}) } : {};
+    const steps = deps["@playwright/test"] ? PLAYWRIGHT_INSTALL.slice(1) : PLAYWRIGHT_INSTALL;
+    left.push(
+      `Acceptance library: install its tools with ${steps.map((s) => `\`${s}\``).join(" then ")}, and commit ${ACCEPTANCE_REL}/ (and the package.json change) to ${base} with the rest. It runs against the app named by ACCEPTANCE_BASE_URL: \`npm run acceptance\`.`,
+    );
+  }
   if (!pkg.exists)
     left.push(`No package.json: set verifyCommand in ${CONFIG_REL} to the repo's check command (e.g. "node scripts/verify.mjs"), and worktreeSetup to its install step.`);
   console.log(`\nLeft for you:\n${left.map((l, i) => `  ${i + 1}. ${l}`).join("\n")}`);

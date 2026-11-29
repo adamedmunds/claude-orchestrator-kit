@@ -42,7 +42,7 @@ describe("manifests", () => {
   test("no agent or plugin file still names the old config or npm run wt", () => {
     const files = ["agents", "hooks", "scripts", "templates", "bin"].flatMap((d) =>
       fs.readdirSync(path.join(plugin, d)).map((f) => path.join(plugin, d, f)),
-    );
+    ).filter((f) => fs.statSync(f).isFile());
     // kit-init names guard-config.json only to spot the old per-repo kit.
     for (const f of files)
       assert.doesNotMatch(fs.readFileSync(f, "utf8"), path.basename(f) === "kit-init.mjs" ? /npm run wt/ : /guard-config|npm run wt/, f);
@@ -206,6 +206,31 @@ describe("hooks/hooks.json", () => {
     // New since: the verifier guard, after the other file guards.
     moved.PreToolUse[0].hooks.push({ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/verifier-guard.mjs"', timeout: 10, onFailure: "block" });
     assert.deepEqual(hooks, moved);
+  });
+});
+
+// The acceptance library's files, checked as text: running them needs
+// Playwright, which this repo doesn't install (the real run is in a scratch
+// copy of the sample app).
+describe("templates/acceptance", () => {
+  const read = (f) => fs.readFileSync(path.join(plugin, "templates", "acceptance", f), "utf8");
+  const config = read("playwright.config.ts");
+  const helper = read("_kit/ac.ts");
+  test("the config records video, takes its base URL from ACCEPTANCE_BASE_URL (no default), and writes under .results/", () => {
+    assert.match(config, /video: \{ mode: "on"/);
+    assert.match(config, /const baseURL = process\.env\.ACCEPTANCE_BASE_URL;\nif \(!baseURL\)\n\s+throw new Error/);
+    assert.match(config, /outputDir: "\.\/\.results\/test-output"/);
+    assert.match(config, /testIgnore: \["\*\*\/_kit\/\*\*", "\*\*\/\.results\/\*\*"\]/);
+  });
+  test("the helper exports test, expect and ac, and writes acceptance-results.json", () => {
+    for (const name of [/export \{ expect \}/, /export const test = base\.extend/, /export async function ac</]) assert.match(helper, name);
+    assert.match(helper, /"acceptance-results\.json"/);
+  });
+  test("the banner can't catch clicks, shift the layout, or be found by the page's locators", () => {
+    assert.match(helper, /pointer-events: none/);
+    assert.match(helper, /position: fixed/);
+    assert.match(helper, /attachShadow\(\{ mode: "closed" \}\)/);
+    assert.match(helper, /aria-hidden/);
   });
 });
 
