@@ -5,6 +5,8 @@ A drop-in workflow for Claude Code: one **orchestrator** session (Fable) takes t
 > **In progress: the kit as a Claude Code plugin.** This repo is becoming a plugin marketplace, with the plugin in [`plugins/orchestrator-kit/`](plugins/orchestrator-kit/) (config in `.claude/orchestrator-kit.json`; its hooks do nothing in a repo without that file). **The plugin requires Node on PATH** (the hooks need Node 16.9 or later; `npm test` needs Node 21 or later): its guards fail closed, so without Node every Bash, PowerShell, Edit and Write call is blocked in every repo while the plugin is enabled, not only in kit repos. It isn't ready for use yet. Until it is, `template/` and `install.mjs`, described below, are the stable install.
 >
 > Setting up with the plugin: `/kit-machine-setup` once per device (the Fable effort level and `.env` deny rules in `~/.claude/settings.json`, shown before it writes), then `/kit-init` in each repo (just for you, the default, or the whole repo; it never edits CLAUDE.md, and puts the agents' workflow facts in `.claude/orchestrator-kit/project.md`). `orchestrator-kit-doctor` checks a repo's setup. The skills also answer to `/orchestrator-kit:kit-init` and `/orchestrator-kit:kit-machine-setup`.
+>
+> **Acceptance library.** `/kit-init` also adds `acceptance/`: a Playwright config (every test recorded on video, run against `ACCEPTANCE_BASE_URL`, output in the gitignored `acceptance/.results/`) and the `acceptance/_kit/ac.ts` helper, whose `ac(page, 'AC 2: …', async () => { … })` steps show their label as a banner in the recording and write each test's step timings to `acceptance-results.json`. Install its tools with `npm i -D @playwright/test` and `npx playwright install chromium`; run it with `npm run acceptance`. Only the verifier writes it (the plugin's `verifier-guard` hook allows the verifier nothing but `acceptance/` in a ticket worktree and the ticket's evidence folder, and the implementer guard keeps implementers out of `acceptance/`).
 
 ```
 you ──tickets──▶ orchestrator (Fable, never writes code; main checkout, stays on main)
@@ -86,7 +88,8 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
   "worktreeSetup": ["npm ci"],
   "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
   "branchPrefix": "feat/",
-  "conflictingPlugins": ["superpowers@claude-plugins-official"]
+  "conflictingPlugins": ["superpowers@claude-plugins-official"],
+  "acceptance": true
 }
 ```
 
@@ -105,6 +108,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 | `ticketPattern` | non-empty string (a regular expression) | Ticket keys, matched lowercased; also the worktree folder name. |
 | `branchPrefix` | string | Ticket branches are `<branchPrefix><ticket>-<slug>`. |
 | `conflictingPlugins` | list of non-empty strings | Plugins with their own workflow that repo setup (the plugin's `/kit-init`) switches off for the repo. Default: `["superpowers@claude-plugins-official"]`. The legacy install ignores it. |
+| `acceptance` | true/false | `true`: the repo has the acceptance library (`acceptance/`), so the plugin's doctor fails without it or without Playwright. Default `false` (the doctor only warns); the plugin's `/kit-init` writes `true`. The legacy install ignores it. |
 
 ## Parallel tickets
 
