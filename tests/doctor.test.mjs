@@ -382,16 +382,27 @@ describe("doctor: the verification guide", () => {
     assert.match(r.out, /the Health check section names no URL or command to run/);
   });
 
-  // The health check names a URL, or a command whose first word is a known
-  // runner and whose arguments aren't all placeholders; in backticks or a fence.
+  // The health check names a command whose first word is a known runner, or a
+  // URL, in backticks, a fence or a line starting with a runner; its only
+  // <...> are known parameters (<port>, <worktree>, ...).
   for (const [what, health, expected] of [
-    ["a bare URL", "GET http://localhost:3000/health answers ok", "PASS"],
+    ["a URL in backticks", "`http://localhost:<port>/health` answers ok", "PASS"],
+    ["a prose line starting with a runner", "curl -fsS http://localhost:<port>/health prints ok", "PASS"],
     ["a fenced command", "Run:\n\n```\nnpm run health -- --port <port>\n```\n\nIt prints ok.", "PASS"],
     ["a fenced command whose body looks like a heading", "```\n## not a heading\ncurl -fsS localhost:<port>/health\n```", "PASS"],
     ["a PowerShell command", "`Invoke-WebRequest -UseBasicParsing localhost:<port>/health`", "PASS"],
+    ["make", "`make health`", "PASS"],
+    ["a ./ script", "`./scripts/health.sh <port>`", "PASS"],
+    ["bash", "`bash scripts/health.sh`", "PASS"],
+    ["httpie", "`http :<port>/health`", "PASS"],
+    ["a bare URL in prose", "GET http://localhost:3000/health answers ok", "WARN"],
     ["any backticked word", "There is no health check for `sample-app`.", "WARN"],
     ["a runner with only a placeholder", "Run `npm <script>`.", "WARN"],
     ["a URL with only a placeholder", "`curl <url>`", "WARN"],
+    ["curl with a flag and an unknown placeholder", "`curl -fsS <health-url>`", "WARN"],
+    ["npm run with an unknown placeholder", "`npm run <script>`", "WARN"],
+    ["docker with a subcommand and unknown placeholders", "`docker compose exec <service> <check>`", "WARN"],
+    ["a placeholder in a fenced command", "```\ncurl -fsS http://localhost:<port>/<health-route>\n```", "WARN"],
   ])
     test(`health check: ${what} ${expected === "PASS" ? "counts" : "doesn't count"}`, () => {
       const dir = setUp({ commit: false });
@@ -416,8 +427,29 @@ describe("doctor: the verification guide", () => {
 
   test("a heading inside a code fence doesn't split a section", () => {
     const dir = setUp({ commit: false });
-    const text = fs.readFileSync(guideFile(dir), "utf8").replace("### Cleanup", "### Cleanup").replace("## Cleanup\n", "## Cleanup\n\n```\n## Features\n```\n");
+    const text = fs.readFileSync(guideFile(dir), "utf8").replace("## Cleanup\n", "## Cleanup\n\n```\n## Features\n```\n");
     fs.writeFileSync(guideFile(dir), text);
+    commitAll(dir);
+    only(doctor(dir), {});
+  });
+
+  // A fence closes only on a run of the same character at least as long; a
+  // line with text after the backticks isn't a fence.
+  for (const [what, block] of [
+    ["a ```` fence holding a ``` line", "````md\n```\n## Test data\n````\n"],
+    ["a ~~~ fence holding a ``` line", "~~~\n```\n## Test data\n~~~\n"],
+  ])
+    test(`code fences: ${what} keeps the heading inside it`, () => {
+      const dir = setUp({ commit: false });
+      fs.writeFileSync(guideFile(dir), fs.readFileSync(guideFile(dir), "utf8").replace("## Cleanup\n", `## Cleanup\n\n${block}`));
+      commitAll(dir);
+      only(doctor(dir), {});
+    });
+  test("code fences: a line like ```a``` isn't a fence, so the heading after it counts", () => {
+    const dir = setUp({ commit: false });
+    // Were ```a``` read as an opening fence, "### Test data" would vanish into it.
+    const text = fs.readFileSync(guideFile(dir), "utf8").replace("### Test data\n\nnone", "### Where data-testids exist\n\n```a``` none\n\n### Test data\n\nnone");
+    fs.writeFileSync(guideFile(dir), text.replace(/### Where data-testids exist\n\nnone\n/, ""));
     commitAll(dir);
     only(doctor(dir), {});
   });
@@ -530,6 +562,28 @@ describe("doctor: the verification guide", () => {
     const r = doctor(dir);
     only(r, { "Verification guide on base branch": "WARN" });
     assert.match(r.out, /not this checkout's version of \.claude\/skills\/verify-app\/scripts\/start\.mjs \(not on main\)$/m);
+  });
+
+  test("a file git ignores in the guide (an editor backup) doesn't count, unless the base tracks it", () => {
+    const dir = setUp({ commit: false });
+    fs.appendFileSync(file(dir, ".gitignore"), "*.bak\n");
+    commitAll(dir);
+    fs.writeFileSync(guideFile(dir, "SKILL.md.bak"), "old\n");
+    only(doctor(dir), {});
+  });
+
+  test("CRLF in the checkout under core.autocrlf=true matches an LF base, as git status says", () => {
+    const dir = setUp();
+    git(dir, "config", "core.autocrlf", "true");
+    const f = guideFile(dir);
+    fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace(/\r?\n/g, "\r\n"));
+    // git sees no change in content (git status agrees once the index's stat data is refreshed).
+    assert.equal(git(dir, "-c", "core.autocrlf=true", "diff", "--stat"), "");
+    git(dir, "-c", "core.autocrlf=true", "add", "--renormalize", ".");
+    assert.equal(git(dir, "-c", "core.autocrlf=true", "status", "--porcelain"), "");
+    // Compared without line-ending filters, the CRLF file would differ from the base's LF blob.
+    assert.notEqual(git(dir, "hash-object", "--no-filters", "--", `${GUIDE}/SKILL.md`), git(dir, "rev-parse", `main:${GUIDE}/SKILL.md`));
+    only(doctor(dir), {});
   });
 
   test("a guide file deleted here but still on the base warns", () => {

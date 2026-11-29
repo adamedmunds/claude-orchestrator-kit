@@ -128,15 +128,31 @@ else {
 }
 
 // --- project file ----------------------------------------------------------------
+// Code fences, as CommonMark has them: a fence opens on a line that is only
+// a run of 3+ backticks or tildes (up to 3 spaces in, then an optional info
+// string, with no backtick in it for a backtick fence), and closes on a line
+// that is only a run of the same character at least as long.
+// fenceStep(open, line) -> { open, isFence }, `open` being null outside a fence.
+function fenceStep(open, line) {
+  if (!open) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (m && !(m[1][0] === "`" && m[2].includes("`"))) return { open: { ch: m[1][0], n: m[1].length }, isFence: true };
+    return { open: null, isFence: false };
+  }
+  const m = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+  if (m && m[1][0] === open.ch && m[1].length >= open.n) return { open: null, isFence: true };
+  return { open, isFence: false };
+}
 // Sections by heading (## and ###): { heading: [lines] }. A heading inside a
 // code fence is part of the section, not a heading.
 function sections(text) {
   const out = {};
   let cur = null;
-  let fence = false;
+  let open = null;
   for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
-    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
-    const m = !fence && /^#{2,3}\s+(.+?)\s*$/.exec(line);
+    const inFence = !!open;
+    ({ open } = fenceStep(open, line));
+    const m = !inFence && !open && /^#{2,3}\s+(.+?)\s*$/.exec(line);
     if (m) out[(cur = m[1])] = [];
     else if (cur) out[cur].push(line);
   }
@@ -203,26 +219,36 @@ const GUIDE_PLACEHOLDER = new RegExp(
   `${PLACEHOLDER.source}|<(command|cmd|url|value|answer|example|placeholder|something|here|details|description|fill|todo|tbd|tba|xxx|fixme|\\.\\.\\.)>`,
   "i",
 );
-// What the health check may run: a URL, or a command starting with one of
-// these whose arguments aren't all placeholders.
-const RUNNERS = /^(curl|wget|npm|npx|node|pnpm|yarn|bun|docker|python3?|pwsh|powershell|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)(\.exe)?$/i;
+// The parameters a guide command may keep as <name>: values that change per
+// run or per ticket. Any other one-word <...> in the health check is a
+// placeholder left unfilled.
+const GUIDE_PARAMS = ["port", "worktree", "pid", "file", "ticket", "slug", "id", "notesDir", "url-of-this-ticket"];
+// What the health check may run: a command starting with one of these (or a
+// ./script), or a URL, written in backticks, in a fence, or on a line that
+// starts with one of these.
+const RUNNERS = /^(curl|wget|https?|npm|npx|node|pnpm|yarn|bun|docker|make|bash|sh|python3?|pwsh|powershell|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)(\.exe)?$|^\.{1,2}\//i;
 function namesHealthCheck(lines) {
   const commands = [];
-  let fence = null;
+  let open = null;
   for (const line of lines) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      fence = fence ? null : [];
-      continue;
-    }
-    if (fence) commands.push(line.trim());
+    const wasOpen = !!open;
+    const step = fenceStep(open, line);
+    open = step.open;
+    if (step.isFence) continue;
+    if (wasOpen) commands.push(line.trim());
     else {
-      if (/https?:\/\/[^\s`<>]*[\w/]/.test(line)) return true;
       for (const m of line.matchAll(/`([^`]+)`/g)) commands.push(m[1].trim());
+      const prose = line.trim().replace(/^[-*]\s+|^\d+\.\s+/, "");
+      if (RUNNERS.test(prose.split(/\s+/)[0])) commands.push(prose);
     }
   }
+  const realParams = (c) =>
+    [...c.matchAll(/<([^<>\s]*)>/g)].every((m) => GUIDE_PARAMS.includes(m[1])) && !GUIDE_PLACEHOLDER.test(c);
   return commands.some((c) => {
     const words = c.replace(/^\$\s+/, "").split(/\s+/);
-    return RUNNERS.test(words[0]) && words.slice(1).some((w) => !/^<[^<>]*>$/.test(w)) && !GUIDE_PLACEHOLDER.test(c);
+    const isCommand = RUNNERS.test(words[0]) && words.length > 1;
+    const isUrl = /^https?:\/\/[^\s`<>]*[\w/]/.test(words[0]) || (isCommand && /https?:\/\/[^\s`<>]*[\w/]/.test(c));
+    return (isCommand || isUrl) && realParams(c);
   });
 }
 // The feature files' four headings (templates/verify-app/features/_template.md).
@@ -259,7 +285,7 @@ const linkedFiles = (index) =>
     const health = "Health check";
     if (health in check.mine && !check.unfilled.includes(health) && !namesHealthCheck(ownLines(sections(templateText)[health] ?? [], check.mine[health])))
       problems.push("the Health check section names no URL or command to run (curl, npm, node, ...)");
-    const front = /^(?:﻿)?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+    const front = /^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
     if (!front || !/^name:\s*["']?verify-app["']?\s*$/m.test(front[1]))
       problems.push("its frontmatter doesn't say name: verify-app, so Claude Code won't load it as the verify-app skill");
     // The feature map: feature files really filled in, every one in the
@@ -562,12 +588,18 @@ else {
       };
       walk(path.join(root, ...GUIDE_REL.split("/")));
       const onBase = (git(["ls-tree", "-r", "--name-only", ref, "--", `${GUIDE_REL}/`], root) ?? "").split(/\r?\n/).filter(Boolean);
-      // A file's blob as git would store it (line-ending filters applied), and on the base.
-      const blob = (rel) => git(["hash-object", "--path", rel, "--", rel], root);
+      // Files git ignores (an editor's backup, say) don't count unless the
+      // base tracks them, or the whole guide is ignored and was force-added.
+      const ignored = (rel) => spawnSync("git", ["check-ignore", "-q", "--no-index", "--", rel], { cwd: root }).status === 0;
+      const forceAdded = ignored(`${GUIDE_REL}/SKILL.md`);
+      const counted = local.filter((rel) => onBase.includes(rel) || forceAdded || !ignored(rel));
+      // A file's blob as `git add` would store it (line-ending filters such
+      // as core.autocrlf applied, as git status compares), and on the base.
+      const blob = (rel) => git(["hash-object", `--path=${rel}`, "--", rel], root);
       const baseBlob = (rel) => git(["rev-parse", "--verify", "--quiet", `${ref}:${rel}`], root);
       const differ = [
-        ...local.filter((rel) => !onBase.includes(rel)).map((rel) => `${rel} (not on ${ref})`),
-        ...local.filter((rel) => onBase.includes(rel) && blob(rel) !== baseBlob(rel)).map((rel) => `${rel} (changed)`),
+        ...counted.filter((rel) => !onBase.includes(rel)).map((rel) => `${rel} (not on ${ref})`),
+        ...counted.filter((rel) => onBase.includes(rel) && blob(rel) !== baseBlob(rel)).map((rel) => `${rel} (changed)`),
         ...onBase.filter((rel) => !local.includes(rel)).map((rel) => `${rel} (deleted here)`),
       ];
       if (differ.length) warn(label, `${ref} has the guide, but not this checkout's version of ${differ.join(", ")}`, FIX);
