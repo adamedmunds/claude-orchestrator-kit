@@ -10,7 +10,8 @@
 //
 // Each cell is cleaned so a row stays one line of seven fields: tabs,
 // newlines and carriage returns become spaces. A cell that starts with =, +,
-// - or @ gets a leading ' so a spreadsheet opening the log shows it as text
+// -, @ or " (after any leading spaces) gets a leading ' so a spreadsheet
+// opening the log shows it as text
 // instead of running it as a formula (cells can hold generated text, such as
 // PR titles and file names).
 //
@@ -40,7 +41,8 @@ if (!logfile) {
 
 const clean = (value) => {
   const v = value.replace(/[\t\n\r]/g, " ");
-  return /^[=+\-@]/.test(v) ? `'${v}` : v;
+  // Spreadsheets may trim leading spaces on import, so look past them.
+  return /^[=+\-@"]/.test(v.trimStart()) ? `'${v}` : v;
 };
 const ts = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 const row = [ts, ...cells.map(clean)].join("\t") + "\n";

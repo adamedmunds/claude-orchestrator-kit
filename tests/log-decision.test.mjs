@@ -96,11 +96,24 @@ describe("log-decision", () => {
     assert.deepEqual(cells.slice(1, 5), ["a b", "line one line two", "crlf  end", "x y"]);
   });
 
-  for (const cell of ["=HYPERLINK(\"http://x\")", "+1+1", "-2+3", "@SUM(A1)"])
+  for (const cell of ["=HYPERLINK(\"http://x\")", "+1+1", "-2+3", "@SUM(A1)", '"=1"'])
     test(`a cell starting with ${cell[0]} is prefixed with ' so a spreadsheet shows it as text`, () => {
       const log = freshLog();
       ok(run(log, ...row([undefined, undefined, undefined, undefined, cell])));
       assert.equal(cellsOf(log)[5], `'${cell}`);
+    });
+
+  // A spreadsheet may trim leading spaces on import, and a tab or newline
+  // cleaned to a space would otherwise hide the formula from the check.
+  for (const [cell, logged] of [
+    ["  =1+1", "'  =1+1"],
+    ["\t@SUM(A1)", "' @SUM(A1)"],
+    ["\n-2", "' -2"],
+  ])
+    test(`a formula after leading whitespace (${JSON.stringify(cell)}) is prefixed too`, () => {
+      const log = freshLog();
+      ok(run(log, ...row([cell])));
+      assert.equal(cellsOf(log)[1], logged);
     });
 
   test("only the first character counts: = or - later in a cell is left alone", () => {
