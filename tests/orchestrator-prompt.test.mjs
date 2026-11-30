@@ -46,11 +46,14 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(ready, /^\*\*Ready\?\*\* Only ready tickets start\./);
     for (const kind of ["unit", "web", "api", "db", "owner"]) assert.ok(ready.includes(`\`${kind}\``), kind);
     assert.match(ready, /no open product questions/);
-    assert.match(ready, /run the `orchestrator-kit:refine` skill on it .*with the owner before anything else/);
-    assert.match(ready, /`<run folder>\/refined\.md`/);
-    assert.match(ready, /same `<ticket>-<slug>` for the worktree/);
-    assert.match(orch, /Copy it from `refined\.md`'s `## Done checklist` as it is \(same ids, words and tags\)/);
-    assert.match(orch, /`<run folder>` is `<notes folder>\/runs\/<ticket>-<slug>\/` in the main checkout/);
+    assert.match(ready, /Look for `<notes folder>\/runs\/<ticket>-\*\/refined\.md` \(the slug isn't known yet\)/);
+    assert.match(ready, /Start the ticket only when it says `Status: ready` and its `## Open questions` is `None\.`\./);
+    assert.match(ready, /Otherwise, or when there's no `refined\.md`, run `orchestrator-kit:refine` on the ticket .*with the owner before anything else, and read the status again afterwards/);
+    assert.doesNotMatch(ready, /refined\.md` exists, it is the ready ticket/, "a refined.md that isn't ready must not start a ticket");
+    assert.match(ready, /Use that folder's `<ticket>-<slug>` for the worktree/);
+    assert.match(orch, /Copy it from `refined\.md`'s `## Done checklist` as it is \(same ids, words and tags\)\./);
+    assert.doesNotMatch(orch, /ready ticket without `refined\.md`/);
+    assert.match(orch, /`<run folder>` is `<notes folder>\/runs\/<ticket>-<slug>\/` in the main checkout, with `<ticket>` written as `orchestrator-kit-wt` writes it, in lower case/);
   });
   test("Understand runs how and why", () => {
     const understand = steps[2];
@@ -71,7 +74,10 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(build, /commits the failing test before the fix/);
     assert.match(build, /shows before and after/);
     assert.match(verifier, /\*\*Reproducing a bug\*\* \(when the orchestrator asks, before any fix\)/);
-    assert.match(verifier, /caption starts "Before the fix:"/);
+    assert.match(verifier, /captioned "Before the fix, at commit <short SHA of HEAD>: <what it shows>"/);
+    assert.match(verifier, /Don't build the evidence on that run/);
+    assert.doesNotMatch(verifier, /screenshot or request entry whose caption/, "a request entry has no caption");
+    assert.match(build, /It builds no evidence on that run/);
   });
   test("the verifier runs for every ticket; only web items take the browser slot", () => {
     assert.match(section(orch, "Your agents"), /`verifier` \([^)]*\): runs for every ticket\./);
@@ -88,7 +94,7 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(apps, /\*\*Restart it after every new commit on the branch\*\*, before the verifier or a re-verify runs/);
     assert.match(apps, /`orchestrator-kit-reverify` and the verifier's `orchestrator-kit-evidence build` refuse an app that started before/);
     assert.match(apps, /`--app-url 'none'` only when there are no acceptance results at all/);
-    assert.match(verifier, /after each commit, restart the ticket's app from the worktree/);
+    assert.match(verifier, /\(2\) restart every process the guide starts for the ticket's app, from the worktree/);
   });
   test("the base app: a worktree of origin/<base>, its URL and commit to the verifier, the migration-slot exception", () => {
     const apps = section(orch, "Apps");
@@ -106,7 +112,7 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(pr, /The PR gate needs the whole acceptance library to have run at the branch's latest commit/);
     assert.match(pr, /again only when commits land after it/);
     assert.match(pr, /`orchestrator-kit-evidence ready '<evidence folder>\/evidence\.json' --head '<full SHA of the worktree's HEAD>'`/);
-    assert.match(pr, /\*\*Push, then open the PR, as two separate commands:\*\* `git -C '<worktree>' push -u origin HEAD`, then `gh pr create --base <base> --head <branch> --body-file '<run folder>\/pr-body\.md'`/);
+    assert.match(pr, /\*\*Push, then open the PR, as two separate commands:\*\* `git -C '<worktree>' push -u origin HEAD`, then `gh pr create --base <base> --head <branch> --title '<TICKET>: <title>' --body-file '<run folder>\/pr-body\.md'`/);
     assert.match(pr, /never edit `evidence\.json` by hand/i);
     // No code span puts a push and a PR (or a commit and a gated command) on one line.
     for (const span of codeSpans(orch)) {
@@ -133,6 +139,45 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(steps[10], /any drafted follow-up and fix tickets for their approval/);
     assert.match(verifier, /add a fix ticket to the draft's `followUps`/);
     assert.match(verifier, /"status": "draft"/);
+  });
+  test("an item the verifier can't drive is retagged owner, not sent to an implementer", () => {
+    assert.match(steps[7], /except an item the verifier says it can't drive and the brief should tag `owner\`: that isn't a code fault, so no implementer\. Retag it `owner\` in the brief/);
+    assert.match(steps[9], /^\*\*Owner check\*\* \(every item tagged `owner\`/);
+    assert.doesNotMatch(orch, /left `OWNER CHECK\` by the verifier/);
+    assert.match(verifier, /When the orchestrator has retagged it in the brief, change its kind to `owner\` in the draft/);
+  });
+  test("a base that can't be compared blocks the PR: separate database, or stop and ask the owner; never touch unrelated checks", () => {
+    const apps = section(orch, "Apps");
+    assert.match(apps, /\*\*When the base can't be compared, every failure outside the ticket's own cases blocks the PR\*\*, and nothing overrides the gate/);
+    for (const when of [/a ticket holding the migration slot/, /`--base-url 'none'`/, /a ticket with no acceptance cases of its own/, /whose own cases all pass on the base too/])
+      assert.match(apps, when);
+    assert.match(apps, /otherwise stop, and bring it to the owner: the failing cases, what each failure says, and what you tried/);
+    assert.match(apps, /Never change unrelated checks or code on the ticket's branch to get past it/);
+  });
+  test("the orchestrator's parts of the draft: owner answers, followUps, review, risk (blast-radius), howItWorks (teach)", () => {
+    const parts = section(orch, "Your parts of the draft");
+    assert.ok(parts, "no ## Your parts of the draft section");
+    for (const key of ["**Owner answers**", "**`followUps`:**", "**`review`**", "**`risk`**", "**`howItWorks`**"]) assert.ok(parts.includes(key), key);
+    assert.match(parts, /run the `orchestrator-kit:blast-radius` skill/);
+    assert.match(parts, /run the `orchestrator-kit:teach` skill/);
+    assert.match(parts, /"confidence": 1-5/);
+    assert.match(parts, /Never edit `evidence\.json` itself/);
+    assert.match(steps[10], /Write your parts of the draft \(below\): `review`, `risk`, `howItWorks` where it applies/);
+    assert.match(verifier, /Some parts are the orchestrator's: the owner's answers .*`followUps`, `review`, `risk` and `howItWorks`\. Keep them as they are/);
+  });
+  test("a blocked push on an open PR: no PR edit or comment until the commit is pushed", () => {
+    assert.match(section(orch, "Re-verifying"), /If the push is blocked, .*don't edit the PR or comment until the commit is pushed/);
+  });
+  test("the app keeps running for the owner check", () => {
+    assert.match(section(orch, "Apps"), /Stop it while the open PR waits on the owner's review, and when the ticket merges \(the owner check in step 9 needs it running\)/);
+  });
+  test("the verifier runs prove-tests and changed-cases at HEAD before every build", () => {
+    assert.match(verifier, /Before every build, run the two checks the build pins to HEAD, unless the files in the evidence folder already ran at HEAD/);
+    assert.doesNotMatch(verifier, /After your last commit, run the two checks/);
+  });
+  test("commit, restart, run the cases, build: in that order", () => {
+    assert.match(verifier, /always in this order: \(1\) commit; \(2\) restart every process the guide starts for the ticket's app, from the worktree, on the same port; \(3\) run the ticket's cases \(or the whole library, for the run before the PR\) against the restarted app; \(4\) build\./);
+    assert.match(section(orch, "Apps"), /the order is always: commit, restart every app process, run the cases against the restarted app \(a re-verify runs them itself\), then build/);
   });
   test("the board shows how many checks are set aside", () => {
     assert.match(orch, /\*\*how many acceptance checks are set aside\*\* \(tagged `@flaky`: `setAside` in the latest whole-library run's `library\.json`/);
@@ -164,16 +209,28 @@ describe("the prompts' kit commands", () => {
     return path.join(plugin, m[1]);
   };
   const usageCache = new Map();
-  // The --help text; the script's source when --help doesn't print one
-  // (orchestrator-kit-wt only runs inside a kit repo).
+  // The --help text. orchestrator-kit-wt only runs inside a kit repo, so for
+  // it the usage lines in its source, each `a | b` alternative on a line of
+  // its own after the command's name.
   const usage = (cmd) => {
     if (!usageCache.has(cmd)) {
       const r = spawnSync(process.execPath, [scriptOf(cmd), "--help"], { cwd: kit, encoding: "utf8" });
-      const text = `${r.stdout}\n${r.stderr}`;
-      usageCache.set(cmd, /Usage: /.test(text) ? text : fs.readFileSync(scriptOf(cmd), "utf8"));
+      let text = `${r.stdout}\n${r.stderr}`;
+      if (!/Usage: /.test(text))
+        text = [...fs.readFileSync(scriptOf(cmd), "utf8").matchAll(/"Usage: (\S+) ([^"]*)"/g)]
+          .flatMap(([, c, alts]) => alts.split(" | ").map((a) => `${c} ${a}`))
+          .join("\n");
+      usageCache.set(cmd, text);
     }
     return usageCache.get(cmd);
   };
+  // Whole words only: `--app` isn't `--app-url`.
+  const has = (u, word) => new RegExp(`${word}(?![a-z-])`).test(u);
+  // The blocks of a prompt: a list item with its indented lines, or a
+  // paragraph. An option in a code span of its own belongs to the last
+  // command named before it in its block.
+  const blocks = (text) => text.split(/\n(?=\s*\n|\s*(?:\d+\.|[a-z]\.|[-*]) )/);
+  const commands = fs.readdirSync(bin).filter((c) => !c.endsWith(".cmd"));
   for (const [name, text] of [["orchestrator", orch], ["verifier", verifier]]) {
     const uses = codeSpans(text)
       .map((s) => /^(orchestrator-kit-[a-z-]+)(.*)$/.exec(s))
@@ -184,10 +241,31 @@ describe("the prompts' kit commands", () => {
         assert.ok(fs.existsSync(path.join(bin, cmd)), `no command ${cmd}`);
         const u = usage(cmd);
         const sub = /^ ([a-z][a-z-]*)\b/.exec(rest)?.[1];
-        // Whole words only: `--app` isn't `--app-url`.
-        const has = (word) => new RegExp(`${word}(?![a-z-])`).test(u);
-        if (sub) assert.ok(has(`${cmd} ${sub}`), `${cmd} has no subcommand ${sub}`);
-        for (const [, flag] of rest.matchAll(/(?:^|\s)(--[a-z][a-z-]*)/g)) assert.ok(has(flag), `${cmd} takes no ${flag}`);
+        if (sub) assert.ok(has(u, `${cmd} ${sub}`), `${cmd} has no subcommand ${sub}`);
+        for (const [, flag] of rest.matchAll(/(?:^|\s)(--[a-z][a-z-]*)/g)) assert.ok(has(u, flag), `${cmd} takes no ${flag}`);
+      });
+    const alone = blocks(text).flatMap((block) => {
+      let owner = null;
+      const out = [];
+      for (const span of codeSpans(block)) {
+        const c = /^(orchestrator-kit-[a-z-]+|gh|git|npm|cd)\b/.exec(span)?.[1];
+        if (c) owner = c;
+        else if (/^--[a-z]/.test(span)) out.push({ span, owner });
+      }
+      return out;
+    });
+    test(`${name}: options named on their own`, () => assert.ok(alone.length >= (name === "orchestrator" ? 5 : 2)));
+    // `evidence build --app-url` is built on its own branch; this checks it
+    // once both are merged.
+    const pending = (owner, span) =>
+      owner === "orchestrator-kit-evidence" && span.startsWith("--app-url") && !has(usage(owner), "--app-url") && "evidence build's --app-url isn't on this branch yet";
+    for (const { span, owner } of alone)
+      test(`${name}: ${span.slice(0, 50)} (${owner ?? "no command before it"})`, { skip: pending(owner, span) }, () => {
+        const flag = /^--[a-z][a-z-]*/.exec(span)[0];
+        // A kit command's option is checked against its usage; one with no
+        // command before it must be some kit command's. gh's and git's aren't.
+        if (owner?.startsWith("orchestrator-kit-")) assert.ok(has(usage(owner), flag), `${owner} takes no ${flag}`);
+        else if (!owner) assert.ok(commands.some((c) => has(usage(c), flag)), `no kit command takes ${flag}`);
       });
   }
 });
