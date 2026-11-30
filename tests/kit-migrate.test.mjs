@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { loadConfig } from "../plugins/orchestrator-kit/hooks/config.mjs";
-import { diffHunks, fillHeading, pluginHasChange, reinsertSection, undoJson, undoSteps } from "../plugins/orchestrator-kit/scripts/kit-migrate.mjs";
+import { diffHunks, fillHeading, pluginHasChange, reinsertSection, sectionPlace, settingsCommands, undoJson, undoSteps } from "../plugins/orchestrator-kit/scripts/kit-migrate.mjs";
 import { lineDiff } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
 import { legacyKit, legacyPaths, textHash, versionsOf } from "../plugins/orchestrator-kit/scripts/legacy-kit.mjs";
 import { changes, commitAll, fixtureRepo, git, kit, plugin, runScript, snapshot, tempDir } from "./setup-helpers.mjs";
@@ -795,6 +795,45 @@ describe("migrate: commit, the doctor and rolling back", () => {
     assert.match(r.stderr, /Refusing to commit: the commit removes/);
     assert.equal(git(dir, "rev-list", "--count", "main..kit-migrate"), "0");
   });
+  test("a permission rule that names a removed file doesn't stop the commit", () => {
+    const dir = oldRepo();
+    const s = json(dir, ".claude/settings.json");
+    s.permissions.allow = ["Bash(node scripts/worktree.mjs list)"];
+    s.permissions.deny.push("Edit(/.claude/hooks/guard-config.json)");
+    write(dir, ".claude/settings.json", JSON.stringify(s, null, 2));
+    commitAll(dir, "permission rules");
+    migrated(dir);
+    const { show } = commitIt(dir);
+    assert.doesNotMatch(show.stdout, /still runs/);
+    assert.match(git(dir, "show", "HEAD:.claude/settings.json"), /Bash\(node scripts\/worktree\.mjs list\)/);
+  });
+  test("rollback still works when the backup folder is gone, keeping a copy before it deletes", () => {
+    const dir = oldRepo();
+    migrated(dir, ["--mode", "just-me"]);
+    commitIt(dir);
+    git(dir, "switch", "-q", "main");
+    git(dir, "merge", "-q", "--no-ff", "-m", "merge", "kit-migrate");
+    const cfg = json(dir, ".claude/orchestrator-kit.json");
+    write(dir, ".claude/orchestrator-kit.json", JSON.stringify({ ...cfg, maxTickets: 5 }, null, 2));
+    const changed = read(dir, ".claude/orchestrator-kit.json");
+    fs.rmSync(file(dir, ".git/orchestrator-kit-backups"), { recursive: true, force: true });
+    const show = migrate(dir, ["rollback"]);
+    ok(show);
+    assert.match(show.stdout, /delete \.claude\/orchestrator-kit\.json: [^\n]*CHANGED SINCE THE MIGRATION, and those changes go with it \(the copy of it as the migration left it is gone, so no diff\)/);
+    const r = migrate(dir, ["rollback", "--apply", "--expect", /--apply --expect ([0-9a-f]{16})/.exec(show.stdout)[1]]);
+    ok(r);
+    const copy = /deleted \.claude\/orchestrator-kit\.json \(copy of it as it was: (.+)\)/.exec(r.stdout)?.[1];
+    assert.ok(copy, r.stdout);
+    assert.equal(fs.readFileSync(copy, "utf8"), changed);
+    // Merged and run again: already rolled back, no new branch.
+    git(dir, "switch", "-q", "main");
+    git(dir, "merge", "-q", "--no-ff", "-m", "merge the rollback", "kit-migrate-rollback");
+    git(dir, "branch", "-D", "kit-migrate-rollback");
+    const again = migrate(dir, ["rollback"]);
+    ok(again);
+    assert.match(again.stdout, /^Already rolled back: [0-9a-f]{7} Revert "Migrate to the orchestrator-kit plugin" reverts the migration's commit [0-9a-f]{7}\. Nothing was changed\.$/m);
+    assert.equal(git(dir, "branch", "--list", "kit-migrate-rollback"), "");
+  });
   test("commit refuses off the migration's branch, or with no migration", () => {
     const dir = oldRepo();
     assert.match(migrate(dir, ["commit"]).stderr, /No migration to commit here/);
@@ -908,11 +947,45 @@ describe("reinsertSection", () => {
     assert.equal(reinsertSection("# T\n\nintro\n\n## Later\n", cs).text, "# T\n\nintro\n\n## Agent workflow\n\nfacts\n\n## Later\n");
     assert.equal(reinsertSection("# T\n\nintro\n## Later", cs).text, "# T\n\nintro\n\n## Agent workflow\n\nfacts\n\n## Later");
   });
-  test("at the end when that line is gone; not at all when the section is back", () => {
+  test("at the end when that line is gone; not at all when a section with that heading is there, in any case", () => {
     const r = reinsertSection("# T\n\nother\n", cs);
     assert.equal(r.text, "# T\n\nother\n\n## Agent workflow\n\nfacts\n");
     assert.match(r.where, /at the end/);
-    assert.equal(reinsertSection("# T\n\n## Agent workflow\n", cs), null);
+    assert.equal(reinsertSection("# T\n\n## Agent workflow\n", cs).text, null);
+    const twin = reinsertSection("# T\n\n## Agent Workflow (my new one)\n\nnew\n", cs);
+    assert.equal(twin.text, null);
+    assert.match(twin.why, /it has a section headed "## Agent Workflow \(my new one\)" already, so a second copy isn't added/);
+  });
+  test("a repeated anchor line: the copy with the same line after it, else the same copy by count", () => {
+    const where = { lines: ["## Agent workflow", "", "facts"], anchor: "Kept.", anchorNth: 1, next: "## Later" };
+    const text = "# P\n\n## A\n\nKept.\n\n## B\n\nKept.\n\n## Later\n";
+    assert.equal(reinsertSection(text, where).text, "# P\n\n## A\n\nKept.\n\n## B\n\nKept.\n\n## Agent workflow\n\nfacts\n\n## Later\n");
+    assert.equal(reinsertSection(text, { ...where, next: "## Gone" }).text, "# P\n\n## A\n\nKept.\n\n## Agent workflow\n\nfacts\n\n## B\n\nKept.\n\n## Later\n");
+  });
+  test("never inside a code fence", () => {
+    const where = { lines: ["## Agent workflow", "", "facts"], anchor: "# P", anchorNth: 1, next: null };
+    assert.equal(reinsertSection("# P\n\n```md\n# P\n```\n", where).text, "# P\n\n## Agent workflow\n\nfacts\n\n```md\n# P\n```\n");
+    assert.equal(reinsertSection("```md\n# P\n```\n", where).text.endsWith("```\n\n## Agent workflow\n\nfacts\n"), true);
+  });
+  test("sectionPlace records the line before, which copy of it, and the line after", () => {
+    const lines = "# P\n\nKept.\n\n```\nKept.\n```\n\nKept.\n\n## Agent workflow\n\nold\n\n## Later\n".split("\n");
+    const start = lines.indexOf("## Agent workflow");
+    const end = lines.indexOf("## Later");
+    assert.deepEqual(sectionPlace(lines, start, end), { anchor: "Kept.", anchorNth: 2, next: "## Later" });
+  });
+});
+
+describe("settingsCommands", () => {
+  test("hook commands, statusLine and helper scripts, never permission rules", () => {
+    const s = {
+      permissions: { allow: ["Bash(node scripts/worktree.mjs list)"], deny: ["Edit(/.claude/hooks/guard-config.json)"] },
+      hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node a.mjs" }] }] },
+      statusLine: { type: "command", command: "node line.mjs" },
+      apiKeyHelper: "node key.mjs",
+      env: { command: "x" },
+    };
+    assert.deepEqual(settingsCommands(JSON.stringify(s)).sort(), ["node a.mjs", "node key.mjs", "node line.mjs", "x"]);
+    assert.deepEqual(settingsCommands("{ not json"), ["{ not json"]);
   });
 });
 

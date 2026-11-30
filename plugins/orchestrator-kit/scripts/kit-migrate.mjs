@@ -1206,8 +1206,7 @@ function claudeMd(repo, args) {
     // changed since: the section, and the line it came after.
     const removed = section.lines.slice(section.start, section.end);
     while (removed.length && removed.at(-1).trim() === "") removed.pop();
-    const anchor = section.lines.slice(0, section.start).filter((l) => l.trim()).at(-1) ?? null;
-    state.claudeSection = { rel: section.rel, lines: removed, anchor, afterHash: sha(fs.readFileSync(abs(root, section.rel))) };
+    state.claudeSection = { rel: section.rel, lines: removed, ...sectionPlace(section.lines, section.start, section.end), afterHash: sha(fs.readFileSync(abs(root, section.rel))) };
   }
   writeState(gitDir, state);
   console.log(
@@ -1252,9 +1251,34 @@ function commitPlan(root, state) {
   let settingsText = "";
   if (add.includes(SETTINGS)) settingsText = readTextFile(abs(root, SETTINGS)).text ?? "";
   else if (!rm.includes(SETTINGS)) settingsText = git(["show", `HEAD:${SETTINGS}`], root) ?? "";
+  const commands = settingsCommands(settingsText).join("\n");
   const pattern = (rel) => new RegExp(rel.split("/").map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]+"));
-  const dangling = rm.filter((rel) => pattern(rel).test(settingsText));
+  const dangling = rm.filter((rel) => pattern(rel).test(commands));
   return { add: add.sort(), rm: rm.sort(), left: left.sort(), mine, dangling };
+}
+
+// The commands a settings file runs: every `command` (hooks, statusLine
+// and the like) and the helper scripts Claude Code runs (apiKeyHelper,
+// awsAuthRefresh, awsCredentialExport, otelHeadersHelper). Permission rules
+// only name files; they run nothing. Text that isn't JSON counts whole, so
+// the check stays on the safe side.
+export function settingsCommands(text) {
+  let data;
+  try {
+    data = JSON.parse(String(text).replace(/^﻿/, ""));
+  } catch {
+    return text ? [String(text)] : [];
+  }
+  const out = [];
+  const walk = (v, key) => {
+    if (key === "permissions") return;
+    if (typeof v === "string") {
+      if (key === "command" || /^(apiKeyHelper|awsAuthRefresh|awsCredentialExport|otelHeadersHelper)$/.test(key ?? "")) out.push(v);
+    } else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
+    else if (isObject(v)) for (const [k, x] of Object.entries(v)) walk(x, k);
+  };
+  walk(data, null);
+  return out;
 }
 
 const danglingWords = (list) =>
@@ -1357,33 +1381,81 @@ export function undoJson(before, after, now, at = "", conflicts = []) {
   return { value: now, conflicts };
 }
 
-// `text` with the removed workflow section (claudeSection: its lines and the
-// line it came after) put back after that line, or at the end when that
-// line is gone. { text, where }, or null when the file has the section again.
+// Which lines of `lines` sit inside a code fence (``` or ~~~, CommonMark
+// style: closed by a run of the same character at least as long).
+function fencedLines(lines) {
+  let open = null;
+  return lines.map((line) => {
+    if (!open) {
+      const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (m && !(m[1][0] === "`" && m[2].includes("`"))) {
+        open = { ch: m[1][0], n: m[1].length };
+        return true;
+      }
+      return false;
+    }
+    const m = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+    if (m && m[1][0] === open.ch && m[1].length >= open.n) open = null;
+    return true;
+  });
+}
+
+// Where the section stood, recorded when claude-md removes it: the line it
+// came after (`anchor`), which of that line's copies it was (`anchorNth`,
+// from 1, outside code fences), and the first line with text after it
+// (`next`), or null.
+export function sectionPlace(lines, start, end) {
+  const fenced = fencedLines(lines);
+  let a = start - 1;
+  while (a >= 0 && (lines[a].trim() === "" || fenced[a])) a--;
+  const anchor = a >= 0 ? lines[a] : null;
+  const anchorNth = anchor === null ? 0 : lines.slice(0, a + 1).filter((l, i) => l === anchor && !fenced[i]).length;
+  const next = lines.slice(end).find((l) => l.trim() !== "") ?? null;
+  return { anchor, anchorNth, next };
+}
+
+// The heading text of a section heading, lower case: "## Agent Workflow" ->
+// "agent workflow".
+const headingText = (l) => /^#{1,6}\s+(.*?)\s*#*\s*$/.exec(l)?.[1].toLowerCase() ?? null;
+
+// `text` with the removed workflow section (claudeSection: its lines and
+// where it stood) put back: after the copy of the line it followed that has
+// the same line after it, else that line's copy by count, else at the end.
+// Never inside a code fence. { text, where }, or { text: null, why } when it
+// isn't put back (the file has a section with that heading already).
 export function reinsertSection(text, cs) {
-  const bom = text.startsWith("﻿");
+  const BOM = String.fromCharCode(0xfeff);
+  const bom = text.startsWith(BOM);
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = (bom ? text.slice(1) : text).split(/\r?\n/);
-  if (lines.some((l) => /^##\s+Agent workflow\s*$/.test(l))) return null;
+  const fenced = fencedLines(lines);
+  const heading = headingText(cs.lines[0] ?? "");
+  const twin = lines.find((l, i) => !fenced[i] && heading && (headingText(l) ?? "").startsWith(heading));
+  if (twin) return { text: null, why: `it has a section headed "${twin.trim()}" already, so a second copy isn't added` };
+  const nextText = (i) => lines.slice(i + 1).find((l) => l.trim() !== "") ?? null;
   let where;
   let at;
   if (cs.anchor === null) {
     at = 0;
     where = "at the top, where it was";
   } else {
-    const i = lines.lastIndexOf(cs.anchor);
-    if (i >= 0) {
-      at = i + 1;
+    const copies = lines.map((l, i) => (l === cs.anchor && !fenced[i] ? i : -1)).filter((i) => i >= 0);
+    const byNext = cs.next !== undefined ? copies.filter((i) => nextText(i) === cs.next) : [];
+    const pick = byNext.length === 1 ? byNext[0] : copies[(cs.anchorNth ?? 1) - 1] ?? (copies.length === 1 ? copies[0] : undefined);
+    if (pick !== undefined) {
+      at = pick + 1;
       where = `after the line it followed ("${cs.anchor.slice(0, 60)}")`;
     } else {
       at = lines.length && lines.at(-1) === "" ? lines.length - 1 : lines.length;
       where = "at the end (the line it followed is gone)";
     }
   }
+  // Not inside a fence: past the end of the one `at` falls in.
+  while (at < lines.length && fenced[at] && at > 0 && fenced[at - 1]) at++;
   // A blank line on each side where the neighbouring line has text.
   const insert = [...(at > 0 && lines[at - 1].trim() !== "" ? [""] : []), ...cs.lines, ...(at < lines.length && lines[at].trim() !== "" ? [""] : [])];
   lines.splice(at, 0, ...insert);
-  return { text: `${bom ? "﻿" : ""}${lines.join(eol)}`, where };
+  return { text: `${bom ? BOM : ""}${lines.join(eol)}`, where };
 }
 
 // What rollback does to the files git never had, after the revert:
@@ -1403,11 +1475,17 @@ function rollbackActions(root, state, inCommit) {
     if (now === null || inCommit.has(rel) || tracked(rel)) continue;
     handled.add(rel);
     const changed = sha(Buffer.from(now)) !== left[rel].hash;
+    // The copy of it as the migration left it can be gone (backups cleaned up).
+    const afterCopy = left[rel].copy && fs.existsSync(left[rel].copy) ? fs.readFileSync(left[rel].copy, "utf8") : null;
     actions.push({
       rel,
       kind: "delete",
-      note: changed ? "this machine's, never committed; CHANGED SINCE THE MIGRATION (below), and those changes go with it; a copy is kept" : "this machine's, never committed; as the migration left it",
-      diff: changed ? lineDiff(fs.readFileSync(left[rel].copy, "utf8"), now) : null,
+      note: !changed
+        ? "this machine's, never committed; as the migration left it"
+        : afterCopy === null
+          ? "this machine's, never committed; CHANGED SINCE THE MIGRATION, and those changes go with it (the copy of it as the migration left it is gone, so no diff); a copy of it as it is now is kept"
+          : "this machine's, never committed; CHANGED SINCE THE MIGRATION (below), and those changes go with it; a copy is kept",
+      diff: changed && afterCopy !== null ? lineDiff(afterCopy, now) : null,
     });
   }
 
@@ -1474,7 +1552,7 @@ function rollbackActions(root, state, inCommit) {
       actions.push({ rel: cs.rel, kind: "write", text: before, note: "unchanged since the migration; the old workflow section is put back", diff: lineDiff(now, before) });
     } else {
       const r = reinsertSection(now, cs);
-      if (!r) actions.push({ rel: cs.rel, kind: "leave", note: "it has an \"## Agent workflow\" section again; left as it is" });
+      if (r.text === null) actions.push({ rel: cs.rel, kind: "leave", note: `the old workflow section isn't put back: ${r.why}. Its copy from before the migration: ${beforeCopy ?? "none kept"}` });
       else
         actions.push({
           rel: cs.rel,
@@ -1497,6 +1575,12 @@ function rollback(repo, args) {
   if (!state?.commit) return fail("No committed migration recorded here (orchestrator-kit-migrate commit). Revert the migration's commit by hand.");
   if (spawnSync("git", ["merge-base", "--is-ancestor", state.commit, "HEAD"], { cwd: root }).status !== 0)
     return fail(`The migration's commit ${state.commit.slice(0, 7)} isn't in this branch's history. Switch to the branch it was merged into, then run this again.`);
+  // Already undone here: a revert of the migration's commit is in this history.
+  const reverted = git(["log", "-F", `--grep=This reverts commit ${state.commit}`, "--format=%h %s", "HEAD"], root);
+  if (reverted) {
+    console.log(`Already rolled back: ${reverted.split(/\r?\n/)[0]} reverts the migration's commit ${state.commit.slice(0, 7)}. Nothing was changed.`);
+    return 0;
+  }
   const dirty = git(["status", "--porcelain=v1", "--untracked-files=no"], root);
   if (dirty) return fail(`Tracked files have uncommitted changes:\n${indent(dirty, "  ")}\nCommit or stash them first. Nothing was changed.`);
   const branch = `${state.branch}-rollback`;
