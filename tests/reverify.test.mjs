@@ -707,6 +707,15 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     delete bad.commit;
     fs.writeFileSync(path.join(broken, "evidence.json"), JSON.stringify(bad));
     runs.invalid = reverify([], { dir: broken });
+    // A draft the build would refuse (a key the format doesn't have): refused
+    // before anything runs, not after.
+    const typo = copyEvidence("evidence-draft-typo");
+    edit(path.join(typo, "draft.json"), (d) => {
+      d.relaseNotes = "a typo";
+    });
+    runs.reportBeforeTypo = fs.readFileSync(results);
+    runs.typo = reverify([], { dir: typo });
+    runs.reportAfterTypo = fs.readFileSync(results);
     const stranger = git(wt, "commit-tree", "HEAD^{tree}", "-m", "another ticket's history");
     fs.writeFileSync(path.join(files, "library-x.json"), JSON.stringify({ ...library, commit: stranger }));
     runs.otherLibrary = reverify(["--library", path.join(files, "library-x.json")]);
@@ -860,6 +869,12 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.equal(runs.noDraft.status, 1, runs.noDraft.stderr);
     assert.match(runs.noDraft.stderr, /can't read the verifier's draft .*draft\.json/);
     assert.deepEqual(runs.noDraftAfter, runs.noDraftBefore);
+  });
+  test("a draft the build would refuse: refused before anything runs, listing the problem", () => {
+    assert.equal(runs.typo.status, 1, runs.typo.stderr);
+    assert.match(runs.typo.stderr, /can't be built from \(1 problem\):\n {2}- draft relaseNotes: isn't a key of the draft format/);
+    assert.doesNotMatch(runs.typo.stderr, /Running the ticket's acceptance cases/);
+    assert.ok(runs.reportAfterTypo.equals(runs.reportBeforeTypo), "the acceptance cases ran");
   });
   test("an invalid evidence file: refused", () => {
     assert.equal(runs.invalid.status, 1, runs.invalid.stderr);
