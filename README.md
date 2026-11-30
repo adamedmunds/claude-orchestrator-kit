@@ -91,7 +91,8 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
   "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
   "branchPrefix": "feat/",
   "conflictingPlugins": ["superpowers@claude-plugins-official"],
-  "acceptance": true
+  "acceptance": true,
+  "proofPages": "local"
 }
 ```
 
@@ -111,6 +112,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 | `branchPrefix` | string | Ticket branches are `<branchPrefix><ticket>-<slug>`. |
 | `conflictingPlugins` | list of non-empty strings | Plugins with their own workflow that repo setup (the plugin's `/kit-init`) switches off for the repo. Default: `["superpowers@claude-plugins-official"]`. The legacy install ignores it. |
 | `acceptance` | true/false | `true`: the repo has the acceptance library (`acceptance/`), so the plugin's doctor fails without it or without Playwright. Default `false` (the doctor only warns); the plugin's `/kit-init` writes `true`. The legacy install ignores it. |
+| `proofPages` | `"local"` or `"publish"` | Where a ticket's proof page goes. `"local"` (the default): it stays in the notes folder, and the PR body gives its path. `"publish"`: the orchestrator also publishes it as a private claude.ai page to share with teammates, for work repos. The plugin's `/kit-init` asks which. The legacy install ignores it. |
 
 ## Parallel tickets
 

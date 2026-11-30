@@ -26,5 +26,6 @@
   "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
   "branchPrefix": "feat/",
   "conflictingPlugins": ["superpowers@claude-plugins-official"],
-  "acceptance": true
+  "acceptance": true,
+  "proofPages": "local"
 }

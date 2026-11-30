@@ -583,3 +583,29 @@ describe("bin/orchestrator-kit-wt", () => {
     assert.match(r.stderr, /Usage: orchestrator-kit-wt/);
   });
 });
+
+// Where proof pages go is per repo (the owner's decision, 2026-11-30):
+// `proofPages` in the kit config, "local" unless the repo is a work repo.
+describe("proof pages: local or published, per repo", () => {
+  const orch = fs.readFileSync(path.join(plugin, "agents", "orchestrator.md"), "utf8");
+  const section = /^## Publishing the proof page\n([\s\S]*?)(?=^## )/m.exec(orch)?.[1] ?? "";
+  test("the orchestrator reads proofPages, and never publishes in a local repo", () => {
+    assert.ok(section, "no ## Publishing the proof page section");
+    assert.match(section, /`proofPages` in `\.claude\/orchestrator-kit\.json`/);
+    assert.match(section, /`local` \(the default, also when the key is missing\): the page stays in the evidence folder and is never published, even when the Artifact tool is available/);
+    assert.match(section, /The PR body gives the page's path in the notes folder/);
+    assert.match(section, /`publish` \(a work repo\): do every step/);
+    // Each publishing step is marked as publish-only.
+    for (const step of ["Publish it", "Republish to the same page", "Record the page's URL as `pageUrl`"])
+      assert.ok(section.includes(`**${step}** (\`publish\` only)`), step);
+    assert.match(section, /orchestrator-kit-proof-page '/);
+    assert.match(section, /orchestrator-kit-pr-body '/);
+  });
+  test("the example config says local; kit-init asks work or personal and passes --proof-pages", () => {
+    assert.equal(readJson(path.join(plugin, "templates", "orchestrator-kit.json")).proofPages, "local");
+    const skill = fs.readFileSync(path.join(plugin, "skills", "kit-init", "SKILL.md"), "utf8");
+    assert.match(skill, /Is this a work repo \(proof pages are published as private claude\.ai pages to share with teammates\) or a personal one \(proof pages stay in the notes folder\)\?/);
+    assert.match(skill, /`--proof-pages local`/);
+    assert.match(skill, /`--proof-pages publish`/);
+  });
+});

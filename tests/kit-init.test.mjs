@@ -968,3 +968,57 @@ describe("kit-init: the acceptance library", () => {
     assert.equal(loadConfig(dir).acceptance, true);
   });
 });
+
+// Where proof pages go (the owner's decision, 2026-11-30): published as
+// private claude.ai pages in a work repo, kept in the notes folder in a
+// personal one.
+describe("kit-init: proofPages", () => {
+  for (const [mode, flag, want] of [
+    ["just-me", "publish", "publish"],
+    ["whole-repo", "local", "local"],
+    ["just-me", null, "local"],
+    ["whole-repo", null, "local"],
+  ])
+    test(`--mode ${mode}${flag ? ` --proof-pages ${flag}` : " (no --proof-pages)"} writes "proofPages": "${want}"`, () => {
+      const dir = repo();
+      const r = init(dir, "--mode", mode, ...(flag ? ["--proof-pages", flag] : []));
+      ok(r);
+      assert.equal(json(dir, ".claude/orchestrator-kit.json").proofPages, want);
+      assert.equal(loadConfig(dir).proofPages, want);
+      assert.match(r.stdout, new RegExp(String.raw`wrote +\.claude/orchestrator-kit\.json \(.*; proofPages: ${want}\)`));
+      // Everything else in the config is the template's.
+      assert.equal(read(dir, ".claude/orchestrator-kit.json"), tpl("orchestrator-kit.json").replace('"proofPages": "local"', `"proofPages": "${want}"`));
+    });
+  test("the --proof-pages=publish form works too", () => {
+    const dir = repo();
+    ok(init(dir, "--proof-pages=publish"));
+    assert.equal(loadConfig(dir).proofPages, "publish");
+  });
+  test("an existing config without the key keeps working as local, is kept, and the report says how to switch", () => {
+    const dir = repo();
+    const cfg = JSON.parse(tpl("orchestrator-kit.json"));
+    delete cfg.proofPages;
+    fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+    const text = JSON.stringify(cfg, null, 2);
+    fs.writeFileSync(path.join(dir, ".claude/orchestrator-kit.json"), text);
+    const r = init(dir, "--proof-pages", "publish");
+    ok(r);
+    assert.equal(read(dir, ".claude/orchestrator-kit.json"), text);
+    assert.equal(loadConfig(dir).proofPages, "local");
+    assert.match(r.stdout, /Proof pages: \.claude\/orchestrator-kit\.json was kept, and it says "proofPages": "local"\. To use publish, set "proofPages": "publish" in it\./);
+    // No note when the kept config already says the same.
+    const same = init(dir, "--proof-pages", "local");
+    ok(same);
+    assert.doesNotMatch(same.stdout, /Proof pages:/);
+  });
+  test("a wrong value stops it before anything is written; --guide-only refuses it", () => {
+    const dir = repo();
+    const before = snapshot(dir);
+    for (const args of [["--proof-pages", "artifact"], ["--proof-pages"], ["--guide-only", "--proof-pages", "local"]]) {
+      const r = init(dir, ...args);
+      assert.equal(r.status, 1, args.join(" "));
+      assert.match(r.stderr, /--proof-pages must be local or publish|--guide-only takes only --dry-run/);
+    }
+    assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+  });
+});

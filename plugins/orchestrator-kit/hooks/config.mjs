@@ -124,6 +124,11 @@ export const DEFAULTS = {
   // setup), and the doctor fails without it. Configs from before it existed
   // lack the key, so the default is false (the doctor only warns).
   acceptance: false,
+  // Where a ticket's proof page goes: "local" keeps it in the notes folder
+  // (personal repos); "publish" also publishes it as a private claude.ai
+  // page to share with teammates (work repos). Configs from before it
+  // existed lack the key, so the default is "local".
+  proofPages: "local",
 };
 
 export function projectRoot(input) {
@@ -191,6 +196,7 @@ const TYPES = {
   branchPrefix: [(v) => typeof v === "string", "a string"],
   conflictingPlugins: [listOf(isText), "a list of plugin names (non-empty strings, like \"name@marketplace\")"],
   acceptance: [(v) => typeof v === "boolean", "true or false"],
+  proofPages: [(v) => v === "local" || v === "publish", '"local" or "publish"'],
 };
 
 // A short spelling of a bad value for the error message.

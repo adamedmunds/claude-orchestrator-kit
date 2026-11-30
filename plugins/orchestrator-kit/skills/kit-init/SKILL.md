@@ -17,7 +17,9 @@ Set up the repo the session is in for the orchestrator kit. The kit's commands a
 
    If the user already said which, don't ask again.
 
-2. **Run the script** from the repo's main checkout: `orchestrator-kit-init --mode just-me` or `orchestrator-kit-init --mode whole-repo`. Show the user what it wrote, skipped and left for them, and every `WARNING:` line as it is. If it refused (not a git repo, a linked worktree, the old per-repo kit, a file it can't read, a symlink), tell the user why and stop.
+   In the same message, ask: "Is this a work repo (proof pages are published as private claude.ai pages to share with teammates) or a personal one (proof pages stay in the notes folder)?" A personal repo is `--proof-pages local` (the default); a work repo is `--proof-pages publish`. It is written to `.claude/orchestrator-kit.json` as `proofPages`.
+
+2. **Run the script** from the repo's main checkout: `orchestrator-kit-init --mode just-me` or `orchestrator-kit-init --mode whole-repo`, with `--proof-pages local` or `--proof-pages publish`. An existing config is kept as it is; if it says otherwise, the script's "Left for you" list says which line to change. Show the user what it wrote, skipped and left for them, and every `WARNING:` line as it is. If it refused (not a git repo, a linked worktree, the old per-repo kit, a file it can't read, a symlink), tell the user why and stop.
    - `--force` only replaces a kit config that can't be used, keeping the old one as a `.bak`; files that work are never replaced. Suggest it only after the user has tried fixing the config by hand, and say what it replaces.
    - If it warns that no fast check was found, `scripts/verify.mjs` has example steps: fix them in step 3 before anything else, since verify fails until then.
 
