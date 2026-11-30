@@ -31,16 +31,27 @@ The repo's acceptance library (`acceptance/`, Playwright test runner) is where `
 - **One step per checklist item**, named in plain words after it: `await ac(page, 'AC 2: the refund shows as issued', async () => { ... })`. The helper shows the label as a banner in the recording, records when the step starts and ends, and writes `acceptance-results.json` next to `video.webm` in the test's folder under `acceptance/.results/`.
 - **Find things the way a person does.** `getByRole` (with its accessible name), `getByLabel`, then visible text (`getByText`) first. Assertions compare against the words on screen (`await expect(page.getByRole('status')).toHaveText('Refund issued: 12.50')`), not classes, ids or internal state. Use `data-testid` only where there's nothing visible to go by (table rows, icons, charts).
 - **Data.** Cases make their own data the way the verification guide's Test data section says (a recognisable prefix) and clean it up; the local database is shared by every ticket in flight.
-- **Run it from the ticket worktree**, against that ticket's dev server, from the Bash tool with each argument in single quotes: `cd '<worktree>' && ACCEPTANCE_BASE_URL='<that ticket's URL>' npm run acceptance -- '<file>'` (or `-- --grep '@ABC-123'`). Start the app as the verification guide says. Running it from the main checkout would check main's library, not the ticket's. It refuses to run without that variable, so it never checks the wrong app. Copy the video, `acceptance-results.json` and any screenshots you cite into the evidence folder.
+- **Run it from the ticket worktree**, against that ticket's dev server, from the Bash tool with each argument in single quotes: `cd '<worktree>' && ACCEPTANCE_BASE_URL='<that ticket's URL>' npm run acceptance -- '<file>'` (or `-- --grep '@ABC-123'`). Start the app as the verification guide says. Running it from the main checkout would check main's library, not the ticket's. It refuses to run without that variable, so it never checks the wrong app. Don't copy videos or results files by hand: the evidence build (below) copies them into the evidence folder.
 - **Commit** only files under `acceptance/`, in the ticket's worktree, on its branch, with a pathspec so nothing else staged can ride along: `git -C '<worktree>' add -- 'acceptance/'` then `git -C '<worktree>' commit -m 'test(acceptance): <what it checks>' -- 'acceptance/'`. Never stage anything else, never push.
 
 ## Principles
 
 You carry the **Everyone** group in the principles index. Invoke the `orchestrator-kit:principles` skill when you start, for their triggers. When a trigger matches, invoke that principle's skill (`orchestrator-kit:principle-<name>`) and read it in full before you act on it. `principle-prove-it-works` is the one you use most: check the real thing, never a proxy.
 
+## Evidence
+
+What you found goes in the ticket's `evidence.json`, in the evidence folder; the proof page, the PR body and the PR gates read nothing else. You don't write that file by hand:
+
+1. **Write the draft**, `<evidence folder>/draft.json`: what only you know (the summary, every checklist item with its status and note, the evidence entries no script makes: screenshots, requests, read-only queries, the unit test that proves a `unit` item, checks done by hand), plus a reason for each change to agreed behaviour the changed-cases check flags. `orchestrator-kit-evidence draft-format` prints its format with a full example; read it before your first draft. Keep the draft up to date as you check items: each build replaces `evidence.json` from it.
+2. **Commit your `acceptance/` changes** (above). The build refuses a worktree with uncommitted changes, because the evidence must be pinned to a commit.
+3. **Build** from the Bash tool, each argument in single quotes, giving the files the orchestrator or the kit's checks wrote that you have (leave out any you don't):
+   `orchestrator-kit-evidence build --draft '<evidence folder>/draft.json' --worktree '<worktree>' --evidence-dir '<evidence folder>' --acceptance '<worktree>/acceptance/.results' --tests-fail-before '<file>' --changed-cases '<file>' --library '<file>' --decisions '<decisions.tsv>'`
+   It adds the commit, the acceptance steps (each `ac()` step goes on the item its label names, `AC 2: ...` on `AC2`) with their videos, and the checks' results. If it refuses, it lists every problem: fix the draft (or commit, or re-run the check) and build again. Never mark an item `PASS` to get past it: a `PASS` on a failed step is refused for a reason.
+4. **Check** it: `orchestrator-kit-evidence check '<evidence folder>/evidence.json'`, and fix whatever it reports.
+
 ## Report
 
-One line per checklist item: `PASS`, `FAIL` or `OWNER CHECK`, with evidence (what you did, what you saw, screenshot path). For each FAIL, say what you expected and what happened. Then `ALL PASS` or `n FAIL`.
+One line per checklist item: `PASS`, `FAIL` or `OWNER CHECK`, with evidence (what you did, what you saw, screenshot path). For each FAIL, say what you expected and what happened. Then `ALL PASS` or `n FAIL`, and the path of the `evidence.json` you built, with what `check` said (or why there isn't one).
 
 The very last line of the report is the ticket worktree you checked, exactly like this (the stop check reads it):
 

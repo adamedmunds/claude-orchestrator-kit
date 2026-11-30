@@ -379,6 +379,18 @@ describe("pieces", () => {
     assert.equal(r.status, 0);
     assert.equal(r.stdout, DOC);
   });
+  test("the verifier's prompt builds with flags the command takes, single-quoted, then checks the file", () => {
+    const prompt = fs.readFileSync(path.join(plugin, "agents", "verifier.md"), "utf8");
+    const line = /`(orchestrator-kit-evidence build [^`]+)`/.exec(prompt)?.[1];
+    assert.ok(line, "no build line");
+    const usage = runScript("evidence.mjs", ["--help"], tmp).stdout;
+    for (const [, flag, value] of line.matchAll(/(--[a-z-]+) ('[^']*'|\S+)/g)) {
+      assert.ok(usage.includes(`${flag} <`) || usage.includes(`[${flag} <`), `${flag} isn't a build flag`);
+      assert.match(value, /^'[^']+'$/, `${flag}'s value isn't in single quotes`);
+    }
+    assert.match(prompt, /`orchestrator-kit-evidence check '<evidence folder>\/evidence\.json'`/);
+    assert.match(prompt, /`orchestrator-kit-evidence draft-format`/);
+  });
   test("build usage errors exit 2", () => {
     for (const args of [["build"], ["build", "--draft", "x"], ["build", "--draft", "x", "--worktree", "y", "--evidence-dir", "z", "--nope", "1"], ["draft-format", "x"]]) {
       const r = runScript("evidence.mjs", args, tmp);
