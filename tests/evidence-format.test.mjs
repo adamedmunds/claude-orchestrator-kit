@@ -89,7 +89,7 @@ describe("validateEvidence", () => {
   });
 
   test("times are UTC ISO 8601", () => {
-    for (const bad of ["2026-11-30", "2026-11-30T14:05:09+01:00", "yesterday", "2026-13-40T99:00:00Z"])
+    for (const bad of ["2026-11-30", "2026-11-30T14:05:09+01:00", "yesterday", "2026-13-40T99:00:00Z", "2026-02-30T00:00:00Z"])
       oneError(full((d) => (d.generatedAt = bad)), "generatedAt", /UTC ISO 8601/);
     assert.deepEqual(validateEvidence(full((d) => (d.generatedAt = "2026-11-30T14:05:09.123Z"))), []);
   });
@@ -137,7 +137,7 @@ describe("validateEvidence", () => {
       oneError(full((d) => (item(d, "AC5").owner.note = "")), "checklist[4].owner.note", /empty/);
       oneError(full((d) => (item(d, "AC5").owner.deferred = true)), "checklist[4].owner.deferred", /isn't a key/);
     });
-    test("OWNER CHECK may say the owner deferred it, and nothing else", () => {
+    test("OWNER CHECK may record that the owner deferred it: what they said and when", () => {
       const check = (owner) =>
         full((d) => {
           const i = item(d, "AC5");
@@ -145,38 +145,116 @@ describe("validateEvidence", () => {
           if (owner === undefined) delete i.owner;
           else i.owner = owner;
         });
+      const deferred = { deferred: true, note: "Check it after the release.", deferredOn: "2026-11-30T13:00:00Z" };
       assert.deepEqual(validateEvidence(check(undefined)), []);
-      assert.deepEqual(validateEvidence(check({ deferred: true })), []);
-      oneError(check({ deferred: "yes" }), "checklist[4].owner.deferred", /true or false/);
-      oneError(check({ deferred: true, note: "x" }), "checklist[4].owner.note", /isn't a key/);
+      assert.deepEqual(validateEvidence(check(deferred)), []);
+      oneError(check({ ...deferred, deferred: false }), "checklist[4].owner.deferred", /must be true/);
+      oneError(check({ ...deferred, deferred: "yes" }), "checklist[4].owner.deferred", /must be true/);
+      oneError(check({ deferred: true, deferredOn: deferred.deferredOn }), "checklist[4].owner.note", /is missing/);
+      oneError(check({ deferred: true, note: "x" }), "checklist[4].owner.deferredOn", /is missing/);
+      oneError(check({ ...deferred, confirmedAt: HEAD }), "checklist[4].owner.confirmedAt", /isn't a key/);
     });
     test("owner is only for the OWNER statuses", () =>
       oneError(full((d) => (d.checklist[0].owner = { deferred: true })), "checklist[0].owner", /only for OWNER CHECK and OWNER CONFIRMED/));
+    test("only owner items take the OWNER statuses, and owner items take nothing else", () => {
+      oneError(full((d) => Object.assign(d.checklist[0], { status: "OWNER CHECK" })), "checklist[0].status", /a web item is PASS or FAIL/);
+      oneError(
+        full((d) => Object.assign(d.checklist[0], { status: "OWNER CONFIRMED", owner: item(d, "AC5").owner })),
+        "checklist[0].status",
+        /a web item is PASS or FAIL/,
+      );
+      oneError(
+        full((d) => {
+          const i = item(d, "AC5");
+          Object.assign(i, { status: "PASS", checkedAt: HEAD, evidence: [{ type: "manual", text: "asked", takenAt: HEAD }] });
+          delete i.owner;
+        }),
+        "checklist[4].status",
+        /an owner item is OWNER CHECK or OWNER CONFIRMED, not PASS/,
+      );
+    });
+  });
+
+  // A PASS can't rest on evidence that says otherwise, and each kind is
+  // proved by something the orchestrator can re-run.
+  describe("what a PASS needs", () => {
+    test("an acceptance step that failed or was interrupted", () => {
+      for (const status of ["failed", "interrupted"])
+        oneError(full((d) => (d.checklist[1].evidence[0].status = status)), "checklist[1].evidence[0].status", new RegExp(`step ${status}, so the item can't be PASS`));
+      // The same evidence on a FAIL is fine.
+      assert.deepEqual(validateEvidence(full((d) => Object.assign(d.checklist[1], { status: "FAIL" }) && (d.checklist[1].evidence[0].status = "failed"))), []);
+    });
+    test("a query whose output doesn't meet its expect", () => {
+      const db = (output, expect) =>
+        full((d) => d.checklist.push({ id: "AC9", text: "t", kind: "db", status: "PASS", checkedAt: HEAD, evidence: [{ type: "query", command: "c", output, expect }] }));
+      assert.deepEqual(validateEvidence(db("amount 30\n", { contains: ["30"] })), []);
+      assert.deepEqual(validateEvidence(db(" 30 \n", { equals: "30" })), []);
+      oneError(db("amount 50", { contains: ["30"] }), "checklist[5].evidence[0].output", /doesn't meet its expect/);
+      oneError(db("amount 30", { contains: ["30", "refunded"] }), "checklist[5].evidence[0].output", /doesn't meet its expect/);
+      oneError(db("50", { equals: "30" }), "checklist[5].evidence[0].output", /doesn't meet its expect/);
+    });
+    test("a unit item needs a test entry, an api item an acceptance entry, a db item a query entry", () => {
+      const manual = { type: "manual", text: "looked at it", takenAt: HEAD };
+      const request = { type: "request", method: "POST", url: "/api/refunds", status: 400, takenAt: HEAD };
+      oneError(full((d) => (item(d, "AC4").evidence = [manual])), "checklist[3].evidence", /a unit item's PASS needs a "test" entry/);
+      oneError(full((d) => (item(d, "AC3").evidence = [request])), "checklist[2].evidence", /an? api item's PASS needs a "acceptance" entry/);
+      oneError(
+        full((d) => d.checklist.push({ id: "AC9", text: "t", kind: "db", status: "PASS", checkedAt: HEAD, evidence: [manual] })),
+        "checklist[5].evidence",
+        /a db item's PASS needs a "query" entry/,
+      );
+      // A web item may rest on a by-hand check; a FAIL needs none of these.
+      assert.deepEqual(validateEvidence(full((d) => (d.checklist[0].evidence = [manual]))), []);
+      assert.deepEqual(validateEvidence(full((d) => Object.assign(item(d, "AC4"), { status: "FAIL", evidence: [manual] }))), []);
+    });
   });
 
   describe("evidence entries", () => {
-    const entry = (e) => full((d) => (d.checklist[0].evidence = [e]));
+    // On a FAIL item with a note, so only the entry's own rules apply.
+    const entry = (e) => full((d) => Object.assign(d.checklist[0], { status: "FAIL", note: "n", evidence: [e] }));
     const at = "checklist[0].evidence[0]";
     test("every type in the spec's table is accepted", () => {
       const ok = [
         { type: "test", file: "test/a.test.mjs", name: "a" },
         { type: "query", command: "psql -c 'select 1'", output: "1", expect: { contains: ["1"] } },
         { type: "query", command: "psql -c 'select 1'", output: "", expect: { equals: "" } },
-        { type: "request", method: "GET", url: "http://localhost:3100/health", status: 200 },
-        { type: "file", path: "files/export.csv", caption: "" },
-        { type: "manual", text: "Dragged the card to the second column; it stayed there after a reload." },
+        { type: "request", method: "GET", url: "http://localhost:3100/health", status: 200, takenAt: HEAD },
+        { type: "screenshot", path: "shots/a.png", caption: "", takenAt: HEAD },
+        { type: "file", path: "files/export.csv", caption: "", takenAt: HEAD },
+        { type: "manual", text: "Dragged the card to the second column; it stayed there after a reload.", takenAt: HEAD },
       ];
       for (const e of ok) assert.deepEqual(validateEvidence(entry(e)), [], JSON.stringify(e));
     });
+    test("entries that can't be re-run record the commit they were taken at", () => {
+      for (const e of [
+        { type: "request", method: "GET", url: "/", status: 200 },
+        { type: "screenshot", path: "a.png", caption: "" },
+        { type: "file", path: "a.csv", caption: "" },
+        { type: "manual", text: "x" },
+      ]) {
+        oneError(entry(e), `${at}.takenAt`, /is missing/);
+        oneError(entry({ ...e, takenAt: "abc1234" }), `${at}.takenAt`, /full commit SHA/);
+      }
+    });
+    test("acceptance entries carry the test's titlePath", () => {
+      oneError(full((d) => delete d.checklist[0].evidence[0].titlePath), "checklist[0].evidence[0].titlePath", /is missing/);
+      for (const bad of [[], "a > b", [1]])
+        oneError(full((d) => (d.checklist[0].evidence[0].titlePath = bad)), "checklist[0].evidence[0].titlePath", /non-empty array of strings/);
+    });
     test("an unknown type is an error", () => oneError(entry({ type: "video", path: "v.webm" }), `${at}.type`, /must be one of/));
-    test("evidence paths are relative to the evidence folder, with forward slashes and no ..", () => {
-      const shot = (p) => entry({ type: "screenshot", path: p, caption: "" });
+    test("evidence paths are relative to the evidence folder, with forward slashes, no .. and no URL scheme", () => {
+      const shot = (p) => entry({ type: "screenshot", path: p, caption: "", takenAt: HEAD });
       oneError(shot("C:/notes/x.png"), `${at}.path`, /not absolute/);
       oneError(shot("/tmp/x.png"), `${at}.path`, /not absolute/);
       oneError(shot("screens\\x.png"), `${at}.path`, /forward slashes/);
       oneError(shot("../x.png"), `${at}.path`, /\.\./);
       oneError(shot("a//x.png"), `${at}.path`, /\/\//);
       oneError(shot(""), `${at}.path`, /relative to the evidence folder/);
+      for (const url of ["javascript:alert(1)", "data:text/html,<script>x</script>", "https://example.com/a.png", "vbscript:x"])
+        oneError(shot(url), `${at}.path`, /must be a path, not a URL/);
+      oneError(full((d) => (d.checklist[0].evidence[0].video = "data:video/webm;base64,AAAA")), "checklist[0].evidence[0].video", /not a URL/);
+      // A colon further along is just part of a file name.
+      assert.deepEqual(validateEvidence(shot("shots/12:30.png")), []);
     });
     test("repo paths in acceptance and test entries follow the same rules", () => {
       oneError(full((d) => (d.checklist[0].evidence[0].spec = "C:\\repo\\a.spec.ts")), "checklist[0].evidence[0].spec", /forward slashes/);
@@ -196,7 +274,7 @@ describe("validateEvidence", () => {
       oneError(q("a"), `${at}.expect`);
     });
     test("a request's status is an HTTP status", () =>
-      oneError(entry({ type: "request", method: "GET", url: "/", status: 99 }), `${at}.status`));
+      oneError(entry({ type: "request", method: "GET", url: "/", status: 99, takenAt: HEAD }), `${at}.status`));
   });
 
   test("changed cases: a known change, a reason that may still be null", () => {
@@ -271,8 +349,7 @@ describe("prReadiness", () => {
         else delete i.owner;
       });
     assert.match(prReadiness(owner(null), HEAD).join(), /AC5 .* needs the owner's check/);
-    assert.match(prReadiness(owner({ deferred: false }), HEAD).join(), /AC5 .* needs the owner's check/);
-    assert.deepEqual(prReadiness(owner({ deferred: true }), HEAD), []);
+    assert.deepEqual(prReadiness(owner({ deferred: true, note: "Later.", deferredOn: "2026-11-30T13:00:00Z" }), HEAD), []);
   });
 
   test("a flagged change without a reason holds it back", () => {
@@ -282,22 +359,66 @@ describe("prReadiness", () => {
       ]);
   });
 
-  test("the changed-cases check and the library must have run", () => {
+  test("the changed-cases check, the tests-fail-before check and the library must have run", () => {
     assert.deepEqual(prReadiness(full((d) => (d.changedCases = null)), HEAD), ["the changed-cases check hasn't run"]);
+    assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore = null)), HEAD), ["the tests-fail-before check hasn't run"]);
     assert.deepEqual(prReadiness(full((d) => (d.library = null)), HEAD), ["the acceptance library hasn't run"]);
   });
 
-  test("tests-fail-before is optional, but when present it must be from this commit", () => {
-    assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore = null)), HEAD), []);
-    assert.equal(prReadiness(full((d) => (d.testsFailBefore.commit = OTHER)), HEAD).length, 1);
+  test("tests-fail-before with no tests is ready, but must be from this commit", () => {
+    assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore.tests = [])), HEAD), []);
+    assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore.commit = OTHER)), HEAD), [
+      "the tests-fail-before check ran on the tests at bbbbbbb, not 3f9c2a7",
+    ]);
   });
 
   test("a library case this ticket broke holds it back; one run at an older commit doesn't", () => {
     const broke = { file: "acceptance/a.spec.ts", test: "adds a thing", branch: { passed: 0, runs: 3 }, base: { passed: 3, runs: 3 }, fixTicket: null };
-    assert.deepEqual(prReadiness(full((d) => (d.library.brokeIt = [broke])), HEAD), [
-      'this ticket broke "adds a thing" (acceptance/a.spec.ts): it passes on main and fails on the branch',
-    ]);
+    assert.deepEqual(
+      prReadiness(
+        full((d) => {
+          d.library.brokeIt = [broke];
+          d.library.failed = 2;
+          d.library.passed = 4;
+        }),
+        HEAD,
+      ),
+      ['this ticket broke "adds a thing" (acceptance/a.spec.ts): it passes on main and fails on the branch'],
+    );
     assert.deepEqual(prReadiness(full((d) => (d.library.commit = OTHER)), HEAD), []);
+  });
+
+  test("library failures not yet re-run against the base hold it back", () => {
+    const lib = (counts) => full((d) => Object.assign(d.library, counts));
+    // 12 failures, 1 sorted (the unreliable case).
+    assert.deepEqual(prReadiness(lib({ total: 42, passed: 30, failed: 12 }), HEAD), [
+      "11 library failures haven't been re-run against main to see whether this ticket broke them",
+    ]);
+    assert.deepEqual(prReadiness(lib({ total: 42, passed: 40, failed: 2 }), HEAD), [
+      "1 library failure hasn't been re-run against main to see whether this ticket broke it",
+    ]);
+    // More sorted than failed is a broken file, not a ready one.
+    oneError(lib({ total: 6, passed: 6, failed: 0 }), "library", /is more than failed \(0\)/);
+  });
+
+  test("this ticket's own cases failing in the library run hold it back", () =>
+    assert.deepEqual(prReadiness(full((d) => Object.assign(d.library, { passed: 4, failed: 2, ticketFailed: 1 })), HEAD), [
+      "1 of this ticket's own acceptance cases failed in the library run",
+    ]));
+
+  // The review's bypasses, each checked end to end through the readiness
+  // rules: none of these may come back ready.
+  test("ways to make a failing ticket look ready are all caught", () => {
+    const cases = {
+      "a PASS on a failed step": (d) => (d.checklist[0].evidence[0].status = "failed"),
+      "a web item moved to the owner": (d) => (d.checklist[0].status = "OWNER CHECK"),
+      "an api item proved only by a request": (d) =>
+        (item(d, "AC3").evidence = [{ type: "request", method: "POST", url: "/", status: 500, takenAt: HEAD }]),
+      "no tests-fail-before": (d) => (d.testsFailBefore = null),
+      "unsorted library failures": (d) => Object.assign(d.library, { passed: 2, failed: 4 }),
+      "a script URL as a screenshot": (d) => (d.checklist[0].evidence[1].path = "javascript:alert(1)"),
+    };
+    for (const [name, change] of Object.entries(cases)) assert.notDeepEqual(prReadiness(full(change), HEAD), [], name);
   });
 });
 

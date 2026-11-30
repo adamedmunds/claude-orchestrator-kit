@@ -6,6 +6,7 @@
 //   validateEvidence(data)        -> ["checklist[1].checkedAt: ...", ...]  ([] when valid)
 //   prReadiness(data, head)       -> ["what's missing", ...]               ([] when ready)
 //   needsVerifier(item)           -> true when re-verifying needs the verifier
+//   meetsExpect(output, expect)   -> whether a query entry's output meets its expect
 //   readEvidence(file)            -> { data, errors }
 //
 // Every rule here is in the spec; change both together.
@@ -71,7 +72,9 @@ function checker(errors) {
     time(obj, where, k) {
       if (!has(obj, k)) return;
       const v = obj[k];
-      if (typeof v !== "string" || !TIME.test(v) || Number.isNaN(Date.parse(v)))
+      // Date.parse rolls 2026-02-30 over to March: the date must read back
+      // the same.
+      if (typeof v !== "string" || !TIME.test(v) || Number.isNaN(Date.parse(v)) || new Date(Date.parse(v)).toISOString().slice(0, 19) !== v.slice(0, 19))
         fail(at(where, k), `must be a UTC ISO 8601 time like 2026-11-30T14:05:09Z, not ${show(v)}`);
     },
     int(obj, where, k, { min = 0, max = Infinity, nullable = false } = {}) {
@@ -99,6 +102,9 @@ function checker(errors) {
       if (typeof v !== "string" || !v.trim()) return fail(at(where, k), `must be a path relative to ${what}${nullable ? " or null" : ""}, not ${show(v)}`);
       if (v.includes("\\")) return fail(at(where, k), `must use forward slashes: ${show(v)}`);
       if (/^[a-zA-Z]:/.test(v) || v.startsWith("/")) return fail(at(where, k), `must be relative to ${what}, not absolute: ${show(v)}`);
+      // The page puts these in src and href: no javascript:, data: or other
+      // scheme.
+      if (v.split("/")[0].includes(":")) return fail(at(where, k), `must be a path, not a URL: ${show(v)}`);
       if (v.split("/").some((part) => part === ".." || part === "")) fail(at(where, k), `must not contain "..", "//" or a trailing "/": ${show(v)}`);
     },
     array(obj, where, k, each, { min = 0 } = {}) {
@@ -115,6 +121,22 @@ function checker(errors) {
     },
   };
   return { shape, val, fail, at };
+}
+
+// How many of a library run's failures have been sorted: this ticket's own
+// cases plus the three rows. null when the counts aren't all there.
+function librarySorted(l) {
+  const lists = [l?.brokeIt, l?.alreadyBroken, l?.unreliable];
+  if (!Number.isInteger(l?.ticketFailed) || !lists.every(Array.isArray)) return null;
+  return l.ticketFailed + lists.reduce((n, a) => n + a.length, 0);
+}
+
+// Whether a query's output meets its expect: every `contains` string appears
+// in it, or the trimmed output `equals` the string.
+export function meetsExpect(output, expect) {
+  if (Array.isArray(expect?.contains)) return expect.contains.every((s) => typeof s === "string" && output.includes(s));
+  if (typeof expect?.equals === "string") return output.trim() === expect.equals.trim();
+  return false;
 }
 
 const IN_FOLDER = "the evidence folder";
@@ -164,19 +186,43 @@ export function validateEvidence(data) {
     const checked = item.status === "PASS" || item.status === "FAIL";
     val.sha(item, w, "checkedAt", { nullable: !checked });
     val.array(item, w, "evidence", checkEntry);
+    const list = Array.isArray(item.evidence) ? item.evidence.filter(isObj) : [];
     const entries = Array.isArray(item.evidence) ? item.evidence.length : 0;
     if (item.status === "PASS" && Array.isArray(item.evidence) && !entries) fail(at(w, "evidence"), "a PASS needs at least one evidence entry");
     if (item.status === "FAIL" && Array.isArray(item.evidence) && !entries && !Object.hasOwn(item, "note"))
       fail(w, "a FAIL needs a note (what was expected, what happened) or an evidence entry");
 
-    const owner = item.owner;
     const ownerStatus = item.status === "OWNER CHECK" || item.status === "OWNER CONFIRMED";
+    // Only the owner checks owner items, and only owner items are the owner's.
+    if (KINDS.includes(item.kind) && STATUSES.includes(item.status) && (item.kind === "owner") !== ownerStatus)
+      fail(at(w, "status"), item.kind === "owner" ? `an owner item is OWNER CHECK or OWNER CONFIRMED, not ${item.status}` : `a ${item.kind} item is PASS or FAIL, not ${item.status}`);
+
+    if (item.status === "PASS") {
+      // A PASS can't rest on evidence that says otherwise.
+      list.forEach((e, i) => {
+        const ew = at(at(w, "evidence"), i);
+        if (e.type === "acceptance" && STEP_STATUSES.includes(e.status) && e.status !== "passed")
+          fail(at(ew, "status"), `the step ${e.status}, so the item can't be PASS`);
+        if (e.type === "query" && typeof e.output === "string" && isObj(e.expect) && !meetsExpect(e.output, e.expect))
+          fail(at(ew, "output"), "doesn't meet its expect, so the item can't be PASS");
+      });
+      // Each kind is proved by something the orchestrator can re-run (§12).
+      // web items may rest on by-hand checks (the browser tools fallback).
+      const needs = { unit: "test", api: "acceptance", db: "query" }[item.kind];
+      if (needs && Array.isArray(item.evidence) && !list.some((e) => e.type === needs))
+        fail(at(w, "evidence"), `a ${item.kind} item's PASS needs a "${needs}" entry`);
+    }
+
+    const owner = item.owner;
     if (Object.hasOwn(item, "owner") && !ownerStatus && STATUSES.includes(item.status))
       fail(at(w, "owner"), `is only for OWNER CHECK and OWNER CONFIRMED items, not ${item.status}`);
     if (item.status === "OWNER CHECK" && Object.hasOwn(item, "owner")) {
       const ow = at(w, "owner");
-      if (shape(owner, ow, ["deferred"]) && typeof owner.deferred !== "boolean")
-        fail(at(ow, "deferred"), `must be true or false, not ${show(owner.deferred)}`);
+      if (shape(owner, ow, ["deferred", "note", "deferredOn"])) {
+        if (owner.deferred !== true) fail(at(ow, "deferred"), `must be true (leave owner out when the owner hasn't deferred it), not ${show(owner.deferred)}`);
+        val.str(owner, ow, "note");
+        val.time(owner, ow, "deferredOn");
+      }
     }
     if (item.status === "OWNER CONFIRMED") {
       const ow = at(w, "owner");
@@ -192,9 +238,11 @@ export function validateEvidence(data) {
     if (!isObj(e)) return fail(w, `must be an object, not ${show(e)}`);
     switch (e.type) {
       case "acceptance":
-        if (!shape(e, w, ["type", "spec", "test", "step", "status", "video", "startMs", "endMs"], ["results"])) return;
+        if (!shape(e, w, ["type", "spec", "test", "titlePath", "step", "status", "video", "startMs", "endMs"], ["results"])) return;
         val.relPath(e, w, "spec", IN_REPO);
         val.str(e, w, "test");
+        if (Object.hasOwn(e, "titlePath") && (!Array.isArray(e.titlePath) || !e.titlePath.length || e.titlePath.some((t) => typeof t !== "string")))
+          fail(at(w, "titlePath"), `must be a non-empty array of strings (acceptance-results.json's titlePath), not ${show(e.titlePath)}`);
         val.str(e, w, "step");
         val.oneOf(e, w, "status", STEP_STATUSES);
         val.relPath(e, w, "video", IN_FOLDER, { nullable: true });
@@ -215,7 +263,8 @@ export function validateEvidence(data) {
         checkExpect(e.expect, at(w, "expect"));
         return;
       case "request":
-        if (!shape(e, w, ["type", "method", "url", "status"], ["request", "response"])) return;
+        if (!shape(e, w, ["type", "method", "url", "status", "takenAt"], ["request", "response"])) return;
+        val.sha(e, w, "takenAt");
         val.str(e, w, "method");
         val.str(e, w, "url");
         val.int(e, w, "status", { min: 100, max: 599 });
@@ -224,12 +273,14 @@ export function validateEvidence(data) {
         return;
       case "screenshot":
       case "file":
-        if (!shape(e, w, ["type", "path", "caption"])) return;
+        if (!shape(e, w, ["type", "path", "caption", "takenAt"])) return;
+        val.sha(e, w, "takenAt");
         val.relPath(e, w, "path", IN_FOLDER);
         val.str(e, w, "caption", { empty: true });
         return;
       case "manual":
-        if (!shape(e, w, ["type", "text"])) return;
+        if (!shape(e, w, ["type", "text", "takenAt"])) return;
+        val.sha(e, w, "takenAt");
         val.str(e, w, "text");
         return;
       default:
@@ -285,13 +336,16 @@ export function validateEvidence(data) {
 
   // Library.
   val.section(data, "", "library", (l, w) => {
-    if (!shape(l, w, ["commit", "baseCommit", "ranAt", "total", "passed", "failed", "brokeIt", "alreadyBroken", "unreliable", "setAside"])) return;
+    if (!shape(l, w, ["commit", "baseCommit", "ranAt", "total", "passed", "failed", "ticketFailed", "brokeIt", "alreadyBroken", "unreliable", "setAside"])) return;
     val.sha(l, w, "commit");
     val.sha(l, w, "baseCommit", { nullable: true });
     val.time(l, w, "ranAt");
-    for (const k of ["total", "passed", "failed", "setAside"]) val.int(l, w, k);
+    for (const k of ["total", "passed", "failed", "ticketFailed", "setAside"]) val.int(l, w, k);
     if ([l.total, l.passed, l.failed].every(Number.isInteger) && l.passed + l.failed > l.total)
       fail(w, `passed (${l.passed}) + failed (${l.failed}) is more than total (${l.total})`);
+    const sorted = librarySorted(l);
+    if (Number.isInteger(sorted) && Number.isInteger(l.failed) && sorted > l.failed)
+      fail(w, `ticketFailed + brokeIt + alreadyBroken + unreliable (${sorted}) is more than failed (${l.failed})`);
     const runs = (r, rw) => {
       if (r === null) return;
       if (!shape(r, rw, ["passed", "runs"])) return;
@@ -393,12 +447,18 @@ export function prReadiness(data, head) {
       if (!f.reason || !f.reason.trim()) missing.push(`the change to ${f.file}${f.test ? ` ("${f.test}")` : ""} (${f.change}) has no reason`);
   }
   const t = data.testsFailBefore;
-  if (t && t.commit !== head) missing.push(`the tests-fail-before check ran on the tests at ${short(t.commit)}, not ${short(head)}`);
+  if (!t) missing.push("the tests-fail-before check hasn't run");
+  else if (t.commit !== head) missing.push(`the tests-fail-before check ran on the tests at ${short(t.commit)}, not ${short(head)}`);
   const lib = data.library;
   if (!lib) missing.push("the acceptance library hasn't run");
-  else
+  else {
     for (const c of lib.brokeIt)
       missing.push(`this ticket broke "${c.test}" (${c.file}): it passes on ${data.base} and fails on the branch`);
+    if (lib.ticketFailed > 0) missing.push(`${lib.ticketFailed} of this ticket's own acceptance cases failed in the library run`);
+    const unsorted = lib.failed - librarySorted(lib);
+    if (unsorted > 0)
+      missing.push(`${unsorted} library failure${unsorted === 1 ? " hasn't" : "s haven't"} been re-run against ${data.base} to see whether this ticket broke ${unsorted === 1 ? "it" : "them"}`);
+  }
   return missing;
 }
 
