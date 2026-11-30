@@ -379,7 +379,8 @@ fs.mkdirSync(noConfig);
 g(["init", "-q", "-b", "main"], noConfig);
 
 describe("command guard: following cd, git -C and subshells to the branch", () => {
-  const v = (cmd, where, ps = false) => check(cmd, where, ps, config)?.decision ?? "allow";
+  // No open PR for any branch: these cases are about protected branches, not the PR gates.
+  const v = (cmd, where, ps = false) => check(cmd, where, ps, config, 0, where, { openPr: () => null })?.decision ?? "allow";
   const onM = main;
   const onW = wt;
   // [command, session folder, expected]

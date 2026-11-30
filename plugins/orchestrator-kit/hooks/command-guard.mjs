@@ -7,16 +7,28 @@
 //     no commit, cherry-pick, revert or am on one (--abort/--continue/--skip/
 //     --quit are fine). No merging another branch into one, or pulling another
 //     branch into one; updating it from its upstream (`git pull`,
-//     `git merge origin/<it>`, `@{u}`) is fine.
+//     `git merge origin/<it>`, `@{u}`) is fine. No rebasing or resetting one
+//     onto anything but its upstream (`git rebase origin/<it>`,
+//     `git reset --hard origin/<it>`, and resets to HEAD or of files, are fine).
 //   - merge.blockSquash: no `gh pr merge --squash`
 //   - merge.askOwner: every other `gh pr merge` asks the owner
+//   - the PR gates (pr-gate.mjs): `gh pr create` for a ticket branch, and a
+//     push to a ticket branch with an open PR, need the ticket's evidence to
+//     cover the commit
 //
 // The branch is the one checked out where the git command runs: literal
 // `cd`/`Set-Location`/`pushd`/`popd`, ( ... ) subshells and `git -C <dir>` are
 // followed (Git Bash /c/... paths too), so `git -C <worktree> push origin HEAD`
 // from the main checkout is judged by the worktree's branch. A folder that
 // can't be known (a variable) or isn't a checkout is judged by the session's;
-// a folder where git gives no answer is a deny.
+// a folder where git gives no answer is a deny. A `git checkout`/`git switch`
+// earlier on the line is followed too (`git checkout main && git commit` is
+// a commit on main); one the guard can't follow (`git checkout -`) makes a
+// later git command in that checkout that needs the branch a deny. After a
+// command that moves a branch (a commit, merge, checkout...), a gated push or
+// `gh pr create` on the same line is a deny: its commit doesn't exist yet. A
+// push whose branch or commit is computed when it runs ($B, a loop variable)
+// is a deny; `$(git branch --show-current)` and the like are read as HEAD.
 //
 // Only commands that would actually run count. The command line is parsed
 // (quotes, escapes, comments, redirections, line continuations, heredoc and

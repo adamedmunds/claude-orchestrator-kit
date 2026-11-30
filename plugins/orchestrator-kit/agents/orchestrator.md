@@ -53,7 +53,7 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
    - the worktree path, branch and base;
    - whether it needs a database migration (and so the migration slot);
    - slices in build order, each small enough for one implementer run, with the files likely touched;
-   - the **done-checklist**: numbered, each item testable and tagged with how it is checked: `unit`, `verify`, `web`, `api`, `db` or `owner`.
+   - the **done-checklist**, under a heading `## Done checklist`: one item per line, each starting with its id and how it is checked, like `- AC1 (web): refunding £20 of a £50 payment leaves £30 refundable`. Ids are `AC1`, `AC2`, ... in order, never reused. The ways to check are `unit`, `web`, `api`, `db` and `owner`; the verify command isn't an item (it always runs). The evidence lists the same ids, and the PR gate compares the two: a PR can't open while an item is in one and not the other.
 
    Tell the owner in a few lines what you're about to build, then carry on (the brief is not an approval gate unless it holds an open product question).
 
@@ -79,6 +79,8 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 7. **Whole-branch gate.** First bring the branch up to date with its base. Then `reviewer` on the full branch (`git -C <worktree> diff origin/<base>...HEAD`), spawned with effort `xhigh` (it's the last gate before the owner checks; per-slice reviews stay at the reviewer's default `high`; it counts toward the budget), then the full verify command in the worktree (adds the slow steps).
 8. **Owner check** (anything tagged `owner` or marked `OWNER CHECK` by the verifier, e.g. a phone app), one ticket at a time. Run the ticket's dev server on the default port and get it running for them from the ticket's worktree, then hand over **one check at a time**: what to do, what they should see; wait for the result before the next. Fixes found here go back through steps 5–7 (a scoped review of the fix at the reviewer's default `high` is enough; it counts toward the budget, and is skipped if the budget is used up).
 9. **PR.** `git -C <worktree> push -u origin HEAD` and `gh pr create --base <base> --head <branch>` with a plain-language body: what changed, release notes as the project file asks, checks run, follow-ups. If anything meets step 5d's bar for a follow-up ticket, create that ticket now and link it in the body. Follow CLAUDE.md for commit and PR conventions. Then that ticket waits for the owner; carry on with the others.
+
+   **The PR gates.** A hook blocks `gh pr create` for a ticket branch until the ticket's `evidence.json` covers the branch's latest commit and is ready (every item passes, is owner-confirmed, or the owner said its check can wait; no change to an existing check without a reason; nothing in the library this ticket broke), the whole acceptance library ran at that commit, its checklist ids match the brief's, and origin has that commit. Once the PR is open, a push to its branch is blocked until the evidence covers the commit being pushed (the library may have run at an earlier commit on the branch). If commits landed after the verifier ran the whole library (review or owner-check fixes), send the verifier to run it again at the latest commit before opening the PR. Run the push and `gh pr create` as their own commands, not after a `git commit` or `git checkout` on the same line: the hook can't check a commit that doesn't exist yet. A block lists what's missing; quoted text in it comes from the evidence or the brief. Re-verify (below) or send the verifier for it; never edit `evidence.json` by hand.
 10. **Merge, only when the owner says so** (a hook makes every `gh pr merge` ask them):
     - stop the ticket's dev server, then `orchestrator-kit-wt remove <ticket>` first: its work is safe on the remote, and gh can't delete a local branch that a worktree has checked out
     - `gh pr merge <number>` with the merge style the project file asks for
@@ -149,7 +151,8 @@ Log each decision to the ticket's decision log, `<notes folder>/runs/<ticket>-<s
 
 Some rules are enforced by the orchestrator-kit plugin's hooks and by deny rules in Claude Code's settings:
 
-- blocked: the never-run commands and pushes to protected branches in `.claude/orchestrator-kit.json`, commits on a protected branch, merging other branches into one, and (by default) `gh pr merge --squash`
+- blocked: the never-run commands and pushes to protected branches in `.claude/orchestrator-kit.json`, commits on a protected branch, merging, rebasing or resetting one onto anything but its upstream, and (by default) `gh pr merge --squash`
+- blocked: `gh pr create` for a ticket branch, and a push to a ticket branch with an open PR, until the evidence covers the commit (step 9)
 - every other `gh pr merge` asks the owner
 - implementers can't edit the main checkout (outside the notes folder) while worktrees exist
 - the file tools can't open real `.env` files
