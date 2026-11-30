@@ -1,0 +1,112 @@
+{
+  "numTotalTestSuites": 3,
+  "numPassedTestSuites": 0,
+  "numFailedTestSuites": 2,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 6,
+  "numPassedTests": 1,
+  "numFailedTests": 3,
+  "numPendingTests": 1,
+  "numTodoTests": 1,
+  "startTime": 1764511509000,
+  "success": false,
+  "testResults": [
+    {
+      "name": "/home/dev/shop/src/refunds.test.ts",
+      "status": "failed",
+      "message": "",
+      "startTime": 1764511509100,
+      "endTime": 1764511509300,
+      "assertionResults": [
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds leaves the rest refundable",
+          "status": "passed",
+          "title": "leaves the rest refundable",
+          "duration": 2,
+          "failureMessages": [],
+          "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds", "limits"],
+          "fullName": "refunds limits refuses more than was paid",
+          "status": "failed",
+          "title": "refuses more than was paid",
+          "duration": 3,
+          "failureMessages": [
+            "AssertionError: expected 5000 to be 3000 // Object.is equality\n    at /home/dev/shop/src/refunds.test.ts:14:30\n    at file:///home/dev/shop/node_modules/@vitest/runner/dist/index.js:146:14"
+          ],
+          "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds keeps the order",
+          "status": "failed",
+          "title": "keeps the order",
+          "duration": 1,
+          "failureMessages": [
+            "expected [ 1, 2 ] to deeply equal [ 1, 2, 3 ]\n    at /home/dev/shop/src/refunds.test.ts:40:21"
+          ],
+          "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds can be cancelled",
+          "status": "failed",
+          "title": "can be cancelled",
+          "duration": 1,
+          "failureMessages": [
+            "TypeError: store.cancel is not a function\n    at /home/dev/shop/src/refunds.test.ts:22:11"
+          ],
+          "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds emails a receipt",
+          "status": "skipped",
+          "title": "emails a receipt",
+          "failureMessages": [],
+          "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds refunds to a gift card",
+          "status": "todo",
+          "title": "refunds to a gift card",
+          "failureMessages": [],
+          "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds refuses more than the total (toThrow)",
+          "status": "failed",
+          "title": "refuses more than the total (toThrow)",
+          "duration": 1,
+          "failureMessages": [
+            "AssertionError: expected [Function] to throw error matching /Insufficient/ but got 'cart.refund is not a function'\n    at /home/dev/shop/src/refunds.test.ts:42:33"
+          ],
+          "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds reads the refund file (toThrow)",
+          "status": "failed",
+          "title": "reads the refund file (toThrow)",
+          "duration": 1,
+          "failureMessages": [
+            "AssertionError: expected [Function] to throw error including 'missing amount' but got 'SyntaxError: Unexpected end of JSON input'\n    at /home/dev/shop/src/refunds.test.ts:50:33"
+          ],
+          "meta": {}
+        }
+      ]
+    },
+    {
+      "name": "/home/dev/shop/src/receipts.test.ts",
+      "status": "failed",
+      "message": "Failed to load url ../src/receipts (resolved id: ../src/receipts) in /home/dev/shop/src/receipts.test.ts. Does the file exist?",
+      "startTime": 1764511509100,
+      "endTime": 1764511509100,
+      "assertionResults": []
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+#!/bin/sh
+# The tests-fail-before check (scripts/prove-tests.mjs): do the ticket's new and
+# changed tests fail without its change?
+#   orchestrator-kit-prove-tests --worktree <dir> --base <ref> (--runner node-test | --command <template>) [--out <file>]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-prove-tests.cmd instead.
+exec node "$(dirname "$0")/../scripts/prove-tests.mjs" "$@"
