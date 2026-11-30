@@ -505,4 +505,73 @@ describe("the spec and the code agree", () => {
     // The rest are covered by the "every type" test above.
     for (const t of ["acceptance", "screenshot", "request", "test"]) assert.ok(types.has(t), t);
   });
+  test("the spec names the override and its keys, and says where it may go", () => {
+    for (const k of ["`override`", "`note`", "`givenAt`", "`givenOn`", "`overrides`"]) assert.ok(spec.includes(k), k);
+    assert.match(spec, /Only on a `brokeIt` case with `base: null`/);
+    assert.match(spec, /every case in its `brokeIt` is one that couldn't be compared \(`base: null`\) and that the owner overrode/);
+  });
+});
+
+// The owner's override on a library failure that couldn't be compared with
+// the base (brokeIt, base null).
+describe("the owner's override", () => {
+  const WORD = { note: "The payments list is another team's.", givenAt: HEAD, givenOn: "2026-11-30T14:05:09Z" };
+  const notCompared = (test, override) => ({
+    file: `acceptance/x/${test.replace(/\W+/g, "-")}.spec.ts`,
+    test,
+    branch: { passed: 0, runs: 3 },
+    base: null,
+    fixTicket: null,
+    ...(override ? { override } : {}),
+  });
+  const compared = { file: "acceptance/a.spec.ts", test: "adds a thing", branch: { passed: 0, runs: 3 }, base: { passed: 3, runs: 3 }, fixTicket: null };
+  // The full example's library with these failures added to brokeIt.
+  const withBroke = (...cases) =>
+    full((d) => {
+      d.library.brokeIt.push(...cases);
+      d.library.failed += cases.length;
+      d.library.total += cases.length;
+    });
+
+  test("on a failure that couldn't be compared: valid", () => assert.deepEqual(validateEvidence(withBroke(notCompared("lists payments", WORD))), []));
+  test("on a failure that was compared (it passes on the base): refused, saying this ticket broke it", () =>
+    oneError(withBroke({ ...compared, override: WORD }), "library.brokeIt[0].override", /was compared with the base can't be overridden: it passes there and fails on this branch, so this ticket broke it/));
+  test("on an already broken or unreliable case: refused", () => {
+    oneError(full((d) => (d.library.unreliable[0].override = WORD)), "library.unreliable[0].override", /only for a failure in brokeIt that couldn't be compared .*a case in unreliable/);
+    oneError(full((d) => (d.library.unreliable[0].base = null, d.library.unreliable[0].override = WORD)), "library.unreliable[0].override", /a case in unreliable/);
+    const already = full((d) => {
+      d.library.alreadyBroken.push({ ...notCompared("exports a CSV"), base: { passed: 0, runs: 3 }, override: WORD });
+      d.library.failed += 1;
+      d.library.total += 1;
+    });
+    oneError(already, "library.alreadyBroken[0].override", /a case in alreadyBroken/);
+  });
+  test("for a case not in the library: there's nowhere to put one (it goes on the case)", () => {
+    oneError(full((d) => (d.library.overrides = [{ file: "acceptance/x.spec.ts", test: "gone", ...WORD }])), "library.overrides", /isn't a key of this format/);
+    oneError(full((d) => (d.overrides = [])), "overrides", /isn't a key of this format/);
+  });
+  test("missing the owner's note, the commit or the time, or with them wrong: refused", () => {
+    for (const k of ["note", "givenAt", "givenOn"]) {
+      const { [k]: _, ...rest } = WORD;
+      oneError(withBroke(notCompared("lists payments", rest)), `library.brokeIt[0].override.${k}`, /is missing/);
+    }
+    oneError(withBroke(notCompared("lists payments", { ...WORD, note: "  " })), "library.brokeIt[0].override.note", /must not be empty/);
+    oneError(withBroke(notCompared("lists payments", { ...WORD, givenAt: "3f9c2a7" })), "library.brokeIt[0].override.givenAt", /full commit SHA/);
+    oneError(withBroke(notCompared("lists payments", { ...WORD, givenOn: "yesterday" })), "library.brokeIt[0].override.givenOn", /UTC ISO 8601/);
+    oneError(withBroke(notCompared("lists payments", { ...WORD, by: "the owner" })), "library.brokeIt[0].override.by", /isn't a key/);
+    oneError(withBroke(notCompared("lists payments", "yes")), "library.brokeIt[0].override", /must be an object/);
+  });
+
+  test("every failure that couldn't be compared overridden: ready", () =>
+    assert.deepEqual(prReadiness(withBroke(notCompared("lists payments", WORD), notCompared("exports a CSV", { ...WORD, givenAt: OTHER })), HEAD), []));
+  test("one left: not ready, naming it and why it counts", () =>
+    assert.deepEqual(prReadiness(withBroke(notCompared("lists payments", WORD), notCompared("exports a CSV")), HEAD), [
+      '"exports a CSV" (acceptance/x/exports-a-CSV.spec.ts) fails on this branch and couldn\'t be compared with main, so it counts as broken by this ticket; only the owner can say it isn\'t this ticket\'s',
+    ]));
+  test("a failure that was compared still holds it back when every other is overridden", () =>
+    assert.deepEqual(prReadiness(withBroke(notCompared("lists payments", WORD), compared), HEAD), [
+      'this ticket broke "adds a thing" (acceptance/a.spec.ts): it passes on main and fails on this branch',
+    ]));
+  test("the gates' form quotes the case's text", () =>
+    assert.match(prReadiness(withBroke(notCompared("lists payments")), HEAD, { quote: true })[0], /^"lists payments" \("acceptance\/x\/lists-payments\.spec\.ts"\) fails on this branch and couldn't be compared with "main"/));
 });

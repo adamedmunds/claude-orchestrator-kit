@@ -8,6 +8,7 @@
 //   needsVerifier(item)           -> true when re-verifying needs the verifier
 //   meetsExpect(output, expect)   -> whether a query entry's output meets its expect
 //   readEvidence(file)            -> { data, errors }
+//   overrideErrors(o, where)      -> the problems with o as an owner's override
 //
 // Every rule here is in the spec; change both together.
 import fs from "node:fs";
@@ -144,6 +145,23 @@ export function meetsExpect(output, expect) {
 
 const IN_FOLDER = "the evidence folder";
 const IN_REPO = "the repo root";
+
+// The owner's override on a library failure that couldn't be compared with
+// the base: { note, givenAt, givenOn }, as an OWNER CONFIRMED item's owner
+// is { note, confirmedAt, confirmedOn }.
+function checkOverride(o, w, { shape, val }) {
+  if (!shape(o, w, ["note", "givenAt", "givenOn"])) return;
+  val.str(o, w, "note");
+  val.sha(o, w, "givenAt");
+  val.time(o, w, "givenOn");
+}
+// The problems with `o` as an override, as "where.key: problem" strings
+// ([] when it is one). The evidence build checks the draft's with it.
+export function overrideErrors(o, where) {
+  const errors = [];
+  checkOverride(o, where, checker(errors));
+  return errors;
+}
 
 // All the problems with `data` as an evidence file, as "path: problem"
 // strings. [] means it is valid.
@@ -358,11 +376,19 @@ export function validateEvidence(data) {
     };
     for (const k of ["brokeIt", "alreadyBroken", "unreliable"])
       val.array(l, w, k, (x, xw) => {
-        if (!shape(x, xw, ["file", "test", "branch", "base", "fixTicket"])) return;
+        if (!shape(x, xw, ["file", "test", "branch", "base", "fixTicket"], ["override"])) return;
         val.relPath(x, xw, "file", IN_REPO);
         val.str(x, xw, "test");
         for (const side of ["branch", "base"]) if (Object.hasOwn(x, side)) runs(x[side], at(xw, side));
         val.str(x, xw, "fixTicket", { nullable: true });
+        // Only a failure that couldn't be compared can be the owner's call.
+        if (!Object.hasOwn(x, "override")) return;
+        const ow = at(xw, "override");
+        if (k !== "brokeIt")
+          fail(ow, `the owner's override is only for a failure in brokeIt that couldn't be compared with the base (base null): a case in ${k} doesn't hold the PR back`);
+        else if (x.base !== null && x.base !== undefined)
+          fail(ow, "a failure that was compared with the base can't be overridden: it passes there and fails on this branch, so this ticket broke it");
+        else checkOverride(x.override, ow, { shape, val });
       });
   });
 
@@ -475,8 +501,14 @@ export function prReadiness(data, head, { quote = false } = {}) {
   const lib = data.library;
   if (!lib) missing.push("the full set of saved acceptance checks hasn't been run");
   else {
+    // A failure that couldn't be compared counts as this ticket's, unless
+    // the owner said it isn't (its override).
     for (const c of lib.brokeIt)
-      missing.push(`this ticket broke ${tq(c.test)} (${t(c.file)}): it passes on ${t(data.base)} and fails on this branch`);
+      if (c.base !== null) missing.push(`this ticket broke ${tq(c.test)} (${t(c.file)}): it passes on ${t(data.base)} and fails on this branch`);
+      else if (!c.override)
+        missing.push(
+          `${tq(c.test)} (${t(c.file)}) fails on this branch and couldn't be compared with ${t(data.base)}, so it counts as broken by this ticket; only the owner can say it isn't this ticket's`,
+        );
     if (lib.ticketFailed > 0) missing.push(`${lib.ticketFailed} of this ticket's own acceptance checks failed when the full set ran`);
     const unsorted = lib.failed - librarySorted(lib);
     if (unsorted > 0)
