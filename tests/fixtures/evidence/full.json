@@ -30,8 +30,6 @@
           "spec": "acceptance/refunds/refund-reason.spec.ts",
           "test": "a refund records its reason",
           "titlePath": [
-            "",
-            "chromium",
             "refunds/refund-reason.spec.ts",
             "a refund records its reason"
           ],
@@ -62,8 +60,6 @@
           "spec": "acceptance/refunds/refund-reason.spec.ts",
           "test": "a refund records its reason",
           "titlePath": [
-            "",
-            "chromium",
             "refunds/refund-reason.spec.ts",
             "a refund records its reason"
           ],
@@ -87,8 +83,6 @@
           "spec": "acceptance/refunds/refund-api.spec.ts",
           "test": "the API asks for a reason",
           "titlePath": [
-            "",
-            "chromium",
             "refunds/refund-api.spec.ts",
             "the API asks for a reason"
           ],

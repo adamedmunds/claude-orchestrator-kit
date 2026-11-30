@@ -323,10 +323,10 @@ describe("prReadiness", () => {
 
   test("at another commit, everything pinned to the old one is listed", () => {
     const r = prReadiness(FULL, OTHER);
-    assert.match(r[0], /covers commit 3f9c2a7, not bbbbbbb: re-verify/);
-    for (const id of ["AC1", "AC2", "AC3", "AC4"]) assert.ok(r.some((m) => m.startsWith(`${id} (`) && /checked at 3f9c2a7/.test(m)), id);
-    assert.ok(r.some((m) => /changed-cases check ran at 3f9c2a7/.test(m)));
-    assert.ok(r.some((m) => /tests-fail-before check ran on the tests at 3f9c2a7/.test(m)));
+    assert.match(r[0], /^the checks were run at commit 3f9c2a7, not the latest commit, bbbbbbb: they need running again$/);
+    for (const id of ["AC1", "AC2", "AC3", "AC4"]) assert.ok(r.some((m) => m.startsWith(`${id} (`) && /was last checked at commit 3f9c2a7, not the latest commit, bbbbbbb$/.test(m)), id);
+    assert.ok(r.some((m) => /^changes to existing acceptance checks were looked for at commit 3f9c2a7, not the latest commit, bbbbbbb$/.test(m)));
+    assert.ok(r.some((m) => /^the new tests were run without the change as they were at commit 3f9c2a7, not the latest commit, bbbbbbb$/.test(m)));
     // Owner confirmations carry over; the library may have run earlier.
     assert.ok(!r.some((m) => m.startsWith("AC5") || /library/.test(m)), r.join("\n"));
     assert.equal(r.length, 7);
@@ -334,11 +334,11 @@ describe("prReadiness", () => {
 
   test("one item checked at an older commit holds it back", () => {
     const r = prReadiness(full((d) => (d.checklist[1].checkedAt = OTHER)), HEAD);
-    assert.deepEqual(r, [`AC2 (${FULL.checklist[1].text}) was checked at bbbbbbb, not 3f9c2a7`]);
+    assert.deepEqual(r, [`AC2 (${FULL.checklist[1].text}) was last checked at commit bbbbbbb, not the latest commit, 3f9c2a7`]);
   });
 
   test("a FAIL holds it back", () =>
-    assert.deepEqual(prReadiness(full((d) => (d.checklist[0].status = "FAIL")), HEAD), [`AC1 (${FULL.checklist[0].text}) is FAIL`]));
+    assert.deepEqual(prReadiness(full((d) => (d.checklist[0].status = "FAIL")), HEAD), [`AC1 (${FULL.checklist[0].text}) fails`]));
 
   test("an OWNER CHECK holds it back unless the owner deferred it", () => {
     const owner = (o) =>
@@ -355,20 +355,20 @@ describe("prReadiness", () => {
   test("a flagged change without a reason holds it back", () => {
     for (const reason of [null, "", "  "])
       assert.deepEqual(prReadiness(full((d) => (d.changedCases.flagged[0].reason = reason)), HEAD), [
-        'the change to acceptance/refunds/refund.spec.ts ("issue a refund") (assertion-changed) has no reason',
+        'an existing acceptance check changed with no reason given: acceptance/refunds/refund.spec.ts ("issue a refund"), what the check expects changed',
       ]);
   });
 
   test("the changed-cases check, the tests-fail-before check and the library must have run", () => {
-    assert.deepEqual(prReadiness(full((d) => (d.changedCases = null)), HEAD), ["the changed-cases check hasn't run"]);
-    assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore = null)), HEAD), ["the tests-fail-before check hasn't run"]);
-    assert.deepEqual(prReadiness(full((d) => (d.library = null)), HEAD), ["the acceptance library hasn't run"]);
+    assert.deepEqual(prReadiness(full((d) => (d.changedCases = null)), HEAD), ["nobody has checked yet whether this ticket changed existing acceptance checks"]);
+    assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore = null)), HEAD), ["the new tests haven't been run without the change, to show they fail on main"]);
+    assert.deepEqual(prReadiness(full((d) => (d.library = null)), HEAD), ["the full set of saved acceptance checks hasn't been run"]);
   });
 
   test("tests-fail-before with no tests is ready, but must be from this commit", () => {
     assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore.tests = [])), HEAD), []);
     assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore.commit = OTHER)), HEAD), [
-      "the tests-fail-before check ran on the tests at bbbbbbb, not 3f9c2a7",
+      "the new tests were run without the change as they were at commit bbbbbbb, not the latest commit, 3f9c2a7",
     ]);
   });
 
@@ -383,7 +383,7 @@ describe("prReadiness", () => {
         }),
         HEAD,
       ),
-      ['this ticket broke "adds a thing" (acceptance/a.spec.ts): it passes on main and fails on the branch'],
+      ['this ticket broke "adds a thing" (acceptance/a.spec.ts): it passes on main and fails on this branch'],
     );
     assert.deepEqual(prReadiness(full((d) => (d.library.commit = OTHER)), HEAD), []);
   });
@@ -392,10 +392,10 @@ describe("prReadiness", () => {
     const lib = (counts) => full((d) => Object.assign(d.library, counts));
     // 12 failures, 1 sorted (the unreliable case).
     assert.deepEqual(prReadiness(lib({ total: 42, passed: 30, failed: 12 }), HEAD), [
-      "11 library failures haven't been re-run against main to see whether this ticket broke them",
+      "11 saved acceptance checks that failed haven't been re-run on main to see whether this ticket broke them",
     ]);
     assert.deepEqual(prReadiness(lib({ total: 42, passed: 40, failed: 2 }), HEAD), [
-      "1 library failure hasn't been re-run against main to see whether this ticket broke it",
+      "1 saved acceptance check that failed hasn't been re-run on main to see whether this ticket broke it",
     ]);
     // More sorted than failed is a broken file, not a ready one.
     oneError(lib({ total: 6, passed: 6, failed: 0 }), "library", /is more than failed \(0\)/);
@@ -403,7 +403,7 @@ describe("prReadiness", () => {
 
   test("this ticket's own cases failing in the library run hold it back", () =>
     assert.deepEqual(prReadiness(full((d) => Object.assign(d.library, { passed: 4, failed: 2, ticketFailed: 1 })), HEAD), [
-      "1 of this ticket's own acceptance cases failed in the library run",
+      "1 of this ticket's own acceptance checks failed when the full set ran",
     ]));
 
   // The review's bypasses, each checked end to end through the readiness
@@ -480,7 +480,7 @@ describe("the command", () => {
     assert.match(ok.stdout, /Ready for a PR at 3f9c2a7/);
     const no = run("ready", "--head", OTHER, fullFile);
     assert.equal(no.status, 1);
-    assert.match(no.stdout, /^Not ready for a PR at bbbbbbb:\n {2}- the evidence covers commit 3f9c2a7/);
+    assert.match(no.stdout, /^Not ready for a PR at bbbbbbb:\n {2}- the checks were run at commit 3f9c2a7/);
     assert.equal(run("ready", path.join(tmp, "nope.json"), "--head", HEAD).status, 1);
   });
   test("usage errors exit 2", () => {
