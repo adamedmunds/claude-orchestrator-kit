@@ -27,5 +27,6 @@
   "branchPrefix": "feat/",
   "conflictingPlugins": ["superpowers@claude-plugins-official"],
   "acceptance": true,
-  "proofPages": "local"
+  "proofPages": "local",
+  "legacyPrs": []
 }

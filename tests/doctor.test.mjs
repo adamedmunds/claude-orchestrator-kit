@@ -26,6 +26,7 @@ const CHECKS = [
   "Orchestrator guard script",
   "Command guard script (push)",
   "Command guard script (squash)",
+  "Command guard script (PR gate)",
   "Implementer guard script",
   "Stop gate wiring",
   "Verify",
@@ -170,15 +171,19 @@ function only(result, expected) {
   assert.equal(result.status, Object.values(want).includes("FAIL") ? 1 : 0, result.out);
 }
 
-// A copy of the plugin's hooks folder, with `replace` written over its files.
+// A copy of the plugin's hooks folder, with `replace` written over it. The
+// copy keeps the plugin's layout (scripts/ beside hooks/): the command guard
+// imports the evidence format from scripts/.
 function stubHooks(replace) {
-  const dir = path.join(tmp, `hooks-${n++}`);
+  const root = path.join(tmp, `plugin-${n++}`);
+  const dir = path.join(root, "hooks");
   fs.cpSync(path.join(plugin, "hooks"), dir, { recursive: true });
+  fs.cpSync(path.join(plugin, "scripts"), path.join(root, "scripts"), { recursive: true });
   for (const [f, text] of Object.entries(replace)) fs.writeFileSync(path.join(dir, f), text);
   return dir;
 }
 const ALLOW = "process.exit(0);\n"; // a guard script that allows everything
-const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Implementer guard script", "Verify", "Verify on base branch", "Verification guide on base branch", "Acceptance library", "Playwright", "Acceptance library on base branch", "Conflicting plugins"];
+const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Command guard script (PR gate)", "Implementer guard script", "Verify", "Verify on base branch", "Verification guide on base branch", "Acceptance library", "Playwright", "Acceptance library on base branch", "Conflicting plugins"];
 
 describe("doctor: a working setup", () => {
   test("a fully set-up repo passes every check", () => only(doctor(setUp()), {}));
@@ -886,11 +891,19 @@ describe("doctor: the hook scripts", () => {
       assert.match(r.out, /expected deny, got allow/);
     });
 
-  test("command guard: one that allows fails both its checks", () =>
+  test("command guard: one that allows fails all its checks", () =>
     only(doctor(setUp(), ["--hooks-dir", stubHooks({ "command-guard.mjs": ALLOW })]), {
       "Command guard script (push)": "FAIL",
       "Command guard script (squash)": "FAIL",
+      "Command guard script (PR gate)": "FAIL",
     }));
+
+  test("PR gate: a ticketPattern no made-up key matches is a warning", () => {
+    const dir = setUp();
+    const file = path.join(dir, ".claude", "orchestrator-kit.json");
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), ticketPattern: "^evo-\\d{4}$" }));
+    only(doctor(dir), { "Command guard script (PR gate)": "WARN" });
+  });
 
   test("a guard script that crashes fails", () => {
     const r = doctor(setUp(), ["--hooks-dir", stubHooks({ "orchestrator-guard.mjs": "throw new Error('boom');\n" })]);
