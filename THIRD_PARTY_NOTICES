@@ -36,6 +36,23 @@ Files adapted from pstack's show-me-your-work skill:
   plugins/orchestrator-kit/agents/orchestrator.md, "Decision log" section
       (the logging rules from SKILL.md)
 
+Files adapted from pstack's create-verification-skill and
+maintain-verification-skill skills:
+
+  plugins/orchestrator-kit/skills/kit-verify-guide/SKILL.md
+      (from create-verification-skill/SKILL.md; writes the kit's verify-app
+      guide, ends with a PROOF RUN line, never edits product code)
+  plugins/orchestrator-kit/skills/kit-maintain-guide/SKILL.md
+      (from maintain-verification-skill/SKILL.md; edits only the guide, and
+      defines unreachable features and missing prerequisites)
+  plugins/orchestrator-kit/templates/verify-app/SKILL.md
+      (the guide's sections, from create-verification-skill's generated
+      skill: Launch, Health check, Drive, Evidence, Cleanup)
+  plugins/orchestrator-kit/templates/verify-app/features/README.md
+  plugins/orchestrator-kit/templates/verify-app/features/_template.md
+      (from create-verification-skill/references/feature-map-example/:
+      README.md, and create-note.md's four-heading shape)
+
 MIT License
 
 Copyright (c) 2026 Lauren Tan

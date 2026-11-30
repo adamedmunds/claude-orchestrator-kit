@@ -3,11 +3,18 @@
 // checkout):
 //
 //   orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]
+//   orchestrator-kit-init --guide-only [--dry-run]
+//
+// --guide-only copies the verification guide template's missing files into
+// .claude/skills/verify-app/ and writes nothing else (the /kit-verify-guide
+// skill uses it when the guide is missing).
 //
 // Both modes write:
 //   .claude/orchestrator-kit.json        the kit config (its presence switches the hooks on),
 //                                        with protectedBranches set from the default branch
 //   .claude/orchestrator-kit/project.md  the kit's project file, to fill in
+//   .claude/skills/verify-app/           the verification guide template (committed in
+//                                        both modes; /kit-verify-guide fills it in)
 //   scripts/verify.mjs                   the verify command, steps taken from package.json's scripts
 //   package.json                         `verify` and `verify:full` scripts, if missing
 // just-me (the default): the config, the project file, .claude/settings.local.json,
@@ -52,6 +59,78 @@ const templates = path.join(here, "..", "templates");
 export const CONFIG_REL = ".claude/orchestrator-kit.json";
 export const PROJECT_REL = ".claude/orchestrator-kit/project.md";
 export const VERIFY_REL = "scripts/verify.mjs";
+// The verification guide: a project skill, committed in both modes.
+export const GUIDE_REL = ".claude/skills/verify-app";
+// Where the Playwright browser tools leave page snapshots and console logs
+// (in the folder the session runs in): ignored in both modes.
+export const PLAYWRIGHT_MCP = "/.playwright-mcp/";
+
+// The guide template's files, relative to templates/verify-app ("SKILL.md",
+// "features/README.md", ...), sorted.
+export function guideFiles() {
+  const dir = path.join(templates, "verify-app");
+  const out = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) walk(full);
+      else out.push(path.relative(dir, full).split(path.sep).join("/"));
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+// What kit-init writes for the guide's template file `f`, or null to leave it
+// out: the template, except that a partial guide's re-added index doesn't
+// get the example link (it would point at a file that isn't there).
+export function guideTemplateFile(f, partial) {
+  const text = fs.readFileSync(path.join(templates, "verify-app", ...f.split("/")), "utf8");
+  return partial && f === "features/README.md" ? text.replace(/^- \[Example feature\].*\r?\n/m, "") : text;
+}
+
+// Why the guide's files can't be written where they go, checked before
+// anything is written: a symlink or junction on the way, a file where a
+// folder must be (`features` as a file), or a folder where a file must be.
+export function guideTargetProblems(root) {
+  const problems = new Set();
+  for (const f of guideFiles()) {
+    const rel = `${GUIDE_REL}/${f}`;
+    const target = path.join(root, ...rel.split("/"));
+    const link = findLink(target, root);
+    if (link) {
+      problems.add(`${path.relative(root, link).split(path.sep).join("/")} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
+      continue;
+    }
+    const parts = rel.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      let st = null;
+      try {
+        st = fs.statSync(path.join(root, ...parts.slice(0, i)));
+      } catch {}
+      if (st && !st.isDirectory()) problems.add(`${dir} is a file, but the guide needs a folder there. Move it, then run this again.`);
+    }
+    let st = null;
+    try {
+      st = fs.statSync(target);
+    } catch {}
+    if (st && !st.isFile()) problems.add(`${rel} is a folder, but the guide needs a file there. Move it, then run this again.`);
+  }
+  return [...problems];
+}
+
+// Copies the guide template's files that `root` lacks with `put(rel, text)`;
+// reports through `did`. An existing file is never replaced.
+function copyGuide(root, put, did) {
+  const files = guideFiles();
+  const missing = files.filter((f) => !fs.existsSync(path.join(root, ...`${GUIDE_REL}/${f}`.split("/"))));
+  const partial = missing.length < files.length;
+  for (const f of missing) put(`${GUIDE_REL}/${f}`, guideTemplateFile(f, partial));
+  if (!missing.length) did("skipped", `${GUIDE_REL}/`, "exists; kept");
+  else if (!partial) did("wrote", `${GUIDE_REL}/`, "the verification guide template; /kit-verify-guide fills it in");
+  else did("updated", `${GUIDE_REL}/`, `added the missing ${missing.join(", ")}; existing files kept`);
+}
 
 // The kit never writes the files that shape every Claude session in a repo.
 const FORBIDDEN = /^claude(\.local)?\.md$/i;
@@ -285,24 +364,27 @@ export function oldKitFiles(root) {
 // --- main ------------------------------------------------------------------------
 
 function main() {
-  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]";
+  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]\n       orchestrator-kit-init --guide-only [--dry-run]";
   const argv = process.argv.slice(2);
   let mode = "just-me";
   let dryRun = false;
   let force = false;
+  let guideOnly = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--dry-run") dryRun = true;
+    else if (a === "--guide-only") guideOnly = true;
     else if (a === "--force") force = true;
     else if (a === "--mode") mode = argv[++i];
     else if (a.startsWith("--mode=")) mode = a.slice(7);
     else if (a === "--help" || a === "-h") {
       console.log(
-        `${USAGE}\n  --force  replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced`,
+        `${USAGE}\n  --force       replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced\n  --guide-only  copies only the verification guide template's missing files into ${GUIDE_REL}/; writes nothing else`,
       );
       return 0;
     } else return fail(`Unknown option: ${a}\n${USAGE}`);
   }
+  if (guideOnly && (force || argv.some((a) => a.startsWith("--mode")))) return fail(`--guide-only takes only --dry-run.\n${USAGE}`);
   if (!["just-me", "whole-repo"].includes(mode)) return fail(`--mode must be just-me or whole-repo, not ${mode ?? "nothing"}.\n${USAGE}`);
 
   // --- the repo ---------------------------------------------------------------
@@ -315,6 +397,25 @@ function main() {
   if (path.resolve(gitDir) !== path.resolve(commonDir))
     return fail(`${root} is a linked worktree. Run orchestrator-kit-init in the repo's main checkout (${path.dirname(path.resolve(commonDir))}).`);
   const abs = (rel) => path.join(root, ...rel.split("/"));
+
+  // --- only the guide's template ----------------------------------------------------
+  if (guideOnly) {
+    const targetProblems = guideTargetProblems(root);
+    if (targetProblems.length) return fail(`Nothing was written:\n${targetProblems.map((p) => `  - ${p}`).join("\n")}`);
+    const lines = [];
+    copyGuide(
+      root,
+      (rel, text) => dryRun || writeFile(abs(rel), text, { stopAt: root }),
+      (status, rel, detail) => lines.push(`  ${dryRun && status !== "skipped" ? `would ${{ wrote: "write", updated: "update" }[status]}` : status}  ${rel} (${detail})`),
+    );
+    console.log(`Orchestrator kit: verification guide template only, in ${root}${dryRun ? " -- dry run, nothing written" : ""}\n\n${lines.join("\n")}`);
+    if (!alreadyIgnored(root, PLAYWRIGHT_MCP, false))
+      console.log(
+        `\nHint: git doesn't ignore ${PLAYWRIGHT_MCP}, where the Playwright browser tools leave page snapshots and logs. orchestrator-kit-init (without --guide-only) adds it to the mode's ignore lines; or add it yourself.`,
+      );
+    return 0;
+  }
+
   const old = oldKitFiles(root);
   if (old.length)
     return fail(
@@ -360,6 +461,7 @@ function main() {
     const link = findLink(abs(rel), root);
     if (link) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
   }
+  problems.push(...guideTargetProblems(root));
   if (problems.length) {
     console.error(`Nothing was written:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
     return 1;
@@ -422,6 +524,10 @@ function main() {
     did("wrote", PROJECT_REL, "fill it in");
   }
 
+  // The verification guide: the template's files that aren't there yet. An
+  // existing file is never replaced.
+  copyGuide(root, put, did);
+
   // npm scripts and the verify script.
   const scripts = pkg.exists && isObject(pkg.data.scripts) ? pkg.data.scripts : {};
   const ownVerify = typeof scripts.verify === "string" && !scripts.verify.includes("scripts/verify.mjs");
@@ -463,8 +569,8 @@ function main() {
   // Ignore lines.
   const ignore =
     mode === "just-me"
-      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir)]
-      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir)];
+      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir), PLAYWRIGHT_MCP]
+      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir), PLAYWRIGHT_MCP];
   const missing = [...new Set(ignore)].filter((p) => !alreadyIgnored(root, p, mode === "whole-repo"));
   if (missing.length) {
     const t = readTextFile(abs(ignoreRel));
@@ -494,6 +600,12 @@ function main() {
   const toCommit = [CONFIG_REL, PROJECT_REL, ...(ownVerify ? [] : [VERIFY_REL]), ...(mode === "whole-repo" ? [settingsRel] : [])];
   const hidden =
     mode === "whole-repo" ? toCommit.filter((rel) => spawnSync("git", ["check-ignore", "-q", "--no-index", "--", rel], { cwd: root }).status === 0) : [];
+  // The guide is committed in both modes.
+  const guideHidden = spawnSync("git", ["check-ignore", "-q", "--no-index", "--", `${GUIDE_REL}/SKILL.md`], { cwd: root }).status === 0;
+  if (guideHidden)
+    warnings.push(
+      `git ignores ${GUIDE_REL}/, which is meant to be committed in both modes (ticket worktrees need it). Add it anyway with: git add -f ${GUIDE_REL}`,
+    );
   if (hidden.length)
     warnings.push(
       `.gitignore ignores ${hidden.join(", ")}, so a plain \`git add\` won't commit them. Add them anyway with: git add -f ${hidden.join(" ")}`,
@@ -512,7 +624,8 @@ function main() {
   const left = [
     `Fill in ${PROJECT_REL}: every "<fill in>" (the /kit-init skill does this with you, from CLAUDE.md, package.json and the repo).`,
     `Commit ${commitFiles}${mode === "whole-repo" ? `, ${CONFIG_REL}, ${PROJECT_REL}, .gitignore and ${settingsRel}` : ""} to ${base}${mode === "whole-repo" ? "" : " (the config and project file stay on this machine, in " + ignoreRel + ")"}, and push it: ticket worktrees are made from origin/${base}, so they have no verify until then.`,
-    "Test account: set the env vars named in the project file in the OS (Windows: Edit environment variables for your account; macOS/Linux: your shell profile), never in a .env file. Open a new terminal afterwards.",
+    `Write and prove the verification guide, ${GUIDE_REL}/ (the /kit-verify-guide skill), then commit it to ${base} and push it, in both modes: ticket worktrees need it.`,
+    "Test account: set the env vars named in the verification guide in the OS (Windows: Edit environment variables for your account; macOS/Linux: your shell profile), never in a .env file. Open a new terminal afterwards.",
     `Linter: ignore ${config.worktreesDir.replace(/\/*$/, "")}/** (ESLint flat config: globalIgnores([".claude/worktrees/**"])), and the same for any tool that globs the whole repo.`,
     ".dockerignore: add .claude, if the repo has a Docker build.",
   ];
