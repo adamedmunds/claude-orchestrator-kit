@@ -2,10 +2,21 @@
 // the command; this module only turns data into lines, so the tests can call
 // it directly.
 //
-//   renderPrBody(data, { page }) -> { text, lines, over }
+//   renderPrBody(data, { page }) -> { text, lines, over, applied }
 //
 // `page` is where the proof page is: { url } once published, or { path }
 // (relative to the repo) while it is only in the notes folder.
+//
+// Everything from the evidence is agent-written text, so none of it becomes
+// Markdown or HTML on GitHub: plain text goes through mdText (escaped, one
+// line, no @mentions), link targets through linkTarget, code through
+// inlineCode. Release notes are the one Markdown field, and keep only
+// paragraphs, lists, `code`, **bold** and https links.
+//
+// Order: the not-ready list, why, what changed, scope, tradeoffs, risk,
+// verification, the changes to agreed behaviour, release notes, the proof
+// page link, follow-ups. Release notes come after the warnings, so nothing
+// in them can hide one.
 //
 // At most MAX_LINES lines, the last one exactly ATTRIBUTION. When the body is
 // longer, it is shortened in this order, one step at a time, until it fits:
@@ -19,14 +30,33 @@
 //   5. why, what changed, scope and tradeoffs become one list under
 //      "## Summary", a line each;
 //   6. the release notes become a pointer to the proof page.
-// A failing check, a check waiting for or confirmed by the owner, a change
-// to agreed behaviour and the not-ready list are never dropped. When those
-// alone are more than MAX_LINES, the body keeps them and `over` is true.
+// Never dropped or folded: a failing check, a check waiting for or confirmed
+// by the owner, a passing check with evidence from an earlier commit, a
+// change to agreed behaviour, "not reviewed yet" and the not-ready list.
+// When those alone are more than MAX_LINES, the body keeps them and `over`
+// is true.
 import { prReadiness } from "./evidence-format.mjs";
-import { CHANGE_WORDS, confidenceWords, itemStaleness, libraryWords, oneLine, plural, statusWords } from "./evidence-text.mjs";
+import { changeWords, confidenceWords, itemStaleness, libraryWords, olderEvidence, oneLine, plural } from "./evidence-text.mjs";
 
 export const MAX_LINES = 40;
 export const ATTRIBUTION = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
+
+// Agent text as Markdown text: whitespace runs become one space, every
+// character Markdown or GitHub's HTML would act on is backslash-escaped, and
+// @ gets a zero-width space after it so it can't notify anyone.
+const mdEscape = (s) =>
+  String(s ?? "")
+    .replace(/\s+/g, " ")
+    .replace(/[\\`*_[\]()<>#|!~&]/g, "\\$&")
+    .replace(/@/g, "@\u200b");
+// At the start of a line, -, + and = (lists, heading underlines) and "1."
+// (a numbered list) are escaped too.
+const leading = (t) => t.replace(/^([-+=])/, "\\$1").replace(/^(\d+)([.)])/, "$1\\$2");
+export const mdText = (s) => leading(mdEscape(oneLine(s)));
+
+// A link target, written <...> so its own brackets can't end the link.
+export const linkTarget = (url) =>
+  `<${String(url).replace(/[\s<>()\\]/g, (c) => ({ " ": "%20", "<": "%3C", ">": "%3E", "(": "%28", ")": "%29", "\\": "%5C" })[c] ?? encodeURIComponent(c))}>`;
 
 // Inline code that survives backticks in the text.
 export function inlineCode(s) {
@@ -37,15 +67,49 @@ export function inlineCode(s) {
   return `${fence}${pad}${text}${pad}${fence}`;
 }
 
+// Release notes: the same subset the proof page renders. `code`, **bold**
+// and [text](https://...) links are kept; everything else is text.
+function mdInline(s) {
+  const re = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https:\/\/[^\s()]+)\)/g;
+  let out = "";
+  let last = 0;
+  for (const m of s.matchAll(re)) {
+    out += mdEscape(s.slice(last, m.index));
+    if (m[1] !== undefined) out += inlineCode(m[1]);
+    else if (m[2] !== undefined) out += `**${mdEscape(m[2])}**`;
+    else out += `[${mdEscape(m[3])}](${linkTarget(m[4])})`;
+    last = m.index + m[0].length;
+  }
+  return out + mdEscape(s.slice(last));
+}
+// Paragraphs (one line each) and - or 1. lists, blocks separated by a blank
+// line; heading marks are dropped.
+export function releaseNotesLines(text) {
+  const blocks = text
+    .replace(/\r\n/g, "\n")
+    .split(/\n\s*\n/)
+    .map((b) => b.trim())
+    .filter(Boolean)
+    .map((block) => {
+      const lines = block.split("\n").map((l) => l.trim());
+      if (lines.every((l) => /^[-*] /.test(l))) return lines.map((l) => `- ${leading(mdInline(l.slice(2).trim()))}`);
+      if (lines.every((l) => /^\d+[.)] /.test(l))) return lines.map((l, i) => `${i + 1}. ${leading(mdInline(l.replace(/^\d+[.)] /, "").trim()))}`);
+      return [leading(mdInline(lines.map((l) => l.replace(/^#{1,6} /, "")).join(" ").trim()))];
+    });
+  return blocks.flatMap((b, i) => (i ? ["", ...b] : b));
+}
+
 // One verification line per item.
 function itemLine(item, commit) {
   const stale = itemStaleness(item, commit);
-  const what = `${oneLine(item.id)} ${oneLine(item.text)}`;
+  const older = olderEvidence(item);
+  const what = `${mdText(item.id)} ${mdText(item.text)}`;
+  const notes = [stale, older].filter(Boolean).join("; ");
   switch (item.status) {
     case "PASS":
-      return `- ✅ ${what}${stale ? ` (${stale})` : ""}`;
+      return `- ✅ ${what}${notes ? ` (${notes})` : ""}`;
     case "FAIL":
-      return `- ❌ ${what}${item.note ? `. What happened: ${oneLine(item.note)}` : ""}${stale ? ` (${stale})` : ""}`;
+      return `- ❌ ${what}${item.note ? `. What happened: ${mdText(item.note)}` : ""}${notes ? ` (${notes})` : ""}`;
     case "OWNER CONFIRMED":
       return `- ✅ ${what} (confirmed by the owner${stale ? ` ${stale.replace(/^confirmed /, "")}` : ""})`;
     default:
@@ -56,11 +120,11 @@ function itemLine(item, commit) {
 }
 
 function flaggedLine(f) {
-  const where = `${inlineCode(f.file)}${f.test ? ` ("${oneLine(f.test)}")` : ""}`;
+  const where = `${inlineCode(f.file)}${f.test ? ` ("${mdText(f.test)}")` : ""}`;
   const was = f.old === null ? "" : ` Was ${inlineCode(f.old)}`;
   const now = f.new === null ? (f.old === null ? " Removed." : ", now removed.") : `${was ? "," : ""} now ${inlineCode(f.new)}.`;
-  const reason = f.reason && f.reason.trim() ? ` Why: ${oneLine(f.reason)}` : " **No reason given.**";
-  return `> - ${CHANGE_WORDS[f.change]} in ${where}.${was}${now}${reason}`;
+  const reason = f.reason && f.reason.trim() ? ` Why: ${mdText(f.reason)}` : " **No reason given.**";
+  return `> - ${changeWords(f.change)} in ${where}.${was}${now}${reason}`;
 }
 
 // The body's lines with the given shortening steps applied: `collapse` is
@@ -70,26 +134,26 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
   const add = (lines) => lines.length && sections.push(lines);
 
   const notReady = prReadiness(data, data.commit);
-  if (notReady.length) add(["**Not ready for a PR yet.** What's missing:", ...notReady.map((m) => `- ${oneLine(m)}`)]);
+  if (notReady.length) add(["**Not ready for a PR yet.** What's missing:", ...notReady.map((m) => `- ${mdText(m)}`)]);
 
   const s = data.summary;
   const scope = [];
   if (s.scope.trim()) scope.push(oneLine(s.scope));
   if (s.outOfScope.trim()) scope.push(`Out of scope: ${oneLine(s.outOfScope)}`);
   if (compactSummary) {
-    const lead = (label, text) => `- **${label}.** ${text}`;
+    const lead = (label, text) => `- **${label}.** ${mdText(text)}`;
     add([
       "## Summary",
-      lead("Why", oneLine(s.why)),
-      lead("What changed", oneLine(s.what)),
-      ...(scope.length ? [lead("Scope", `${scope.map((x) => x.replace(/.$/, "")).join(". ")}.`)] : []),
-      ...(s.tradeoffs.trim() ? [lead("Tradeoffs", oneLine(s.tradeoffs))] : []),
+      lead("Why", s.why),
+      lead("What changed", s.what),
+      ...(scope.length ? [lead("Scope", `${scope.map((x) => x.replace(/\.$/, "")).join(". ")}.`)] : []),
+      ...(s.tradeoffs.trim() ? [lead("Tradeoffs", s.tradeoffs)] : []),
     ]);
   } else {
-    add(["## Why", oneLine(s.why)]);
-    add(["## What changed", oneLine(s.what)]);
-    if (scope.length) add(["## Scope", ...scope.map((l, i) => (i < scope.length - 1 ? `${l}  ` : l))]);
-    if (s.tradeoffs.trim()) add(["## Tradeoffs", oneLine(s.tradeoffs)]);
+    add(["## Why", mdText(s.why)]);
+    add(["## What changed", mdText(s.what)]);
+    if (scope.length) add(["## Scope", ...scope.map((l, i) => `${mdText(l)}${i < scope.length - 1 ? "  " : ""}`)]);
+    if (s.tradeoffs.trim()) add(["## Tradeoffs", mdText(s.tradeoffs)]);
   }
 
   // Risk: the blast-radius risks, then the whole library's results.
@@ -100,7 +164,7 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
     risks = risks.filter((r) => keep.has(r.i));
   }
   const lw = libraryWords(data);
-  let lib = `- ${lw.summary}`;
+  let lib = lw.summary;
   if (data.library) {
     const l = data.library;
     lib += ` This change broke ${l.brokeIt.length || "none"}; ${l.alreadyBroken.length} ${l.alreadyBroken.length === 1 ? "was" : "were"} broken before it; ${l.unreliable.length} ${l.unreliable.length === 1 ? "passes" : "pass"} only sometimes.`;
@@ -109,13 +173,15 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
   lib += ` ${lw.setAside}`;
   add([
     "## Risk",
-    ...risks.map((r) => `- ${oneLine(r.risk)} (${confidenceWords(r.confidence)})`),
+    ...risks.map((r) => `- ${mdText(r.risk)} (${confidenceWords(r.confidence)})`),
     ...(dropped ? [`- ${plural(dropped, "more risk")} with lower confidence, listed on the proof page.`] : []),
-    lib,
+    `- ${mdText(lib)}`,
   ]);
 
-  // Verification: one line per item, passing ones collapsed from the end.
-  const passIdx = data.checklist.map((it, i) => (it.status === "PASS" ? i : -1)).filter((i) => i >= 0);
+  // Verification: one line per item. Only plain passes (checked at this
+  // commit, all evidence from it) collapse, from the end.
+  const plainPass = (it) => it.status === "PASS" && !itemStaleness(it, data.commit) && !olderEvidence(it);
+  const passIdx = data.checklist.map((it, i) => (plainPass(it) ? i : -1)).filter((i) => i >= 0);
   const folded = new Set(passIdx.slice(passIdx.length - collapse));
   const verify = data.checklist.filter((_, i) => !folded.has(i)).map((it) => itemLine(it, data.commit));
   if (folded.size) verify.push(`- ✅ ${folded.size} ${verify.length ? "more " : ""}${folded.size === 1 ? "check passes" : "checks pass"} (see the proof page)`);
@@ -127,21 +193,18 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
     if (n("passed-on-base")) parts.push(`${n("passed-on-base")} ${n("passed-on-base") === 1 ? "passes" : "pass"} without it, so ${n("passed-on-base") === 1 ? "it doesn't" : "they don't"} prove it`);
     verify.push(`- New and changed tests: ${parts.join("; ")}.`);
   }
+  if (!data.review) verify.push("- Not reviewed yet: no code review has run.");
   add(["## Verification", ...verify]);
-
-  if (data.releaseNotes && data.releaseNotes.trim())
-    add(
-      releaseOnPage
-        ? ["Release notes: on the proof page."]
-        : ["## Release notes", ...data.releaseNotes.replace(/\r\n/g, "\n").trim().split("\n").filter((l, i, a) => l.trim() || (a[i - 1] ?? "").trim())],
-    );
 
   const flagged = data.changedCases?.flagged ?? [];
   if (flagged.length) add(["> [!WARNING]", "> **Changes to agreed behaviour.** These existing checks now test something different:", ...flagged.map(flaggedLine)]);
 
+  if (data.releaseNotes && data.releaseNotes.trim())
+    add(releaseOnPage ? ["Release notes: on the proof page."] : ["## Release notes", ...releaseNotesLines(data.releaseNotes)]);
+
   add([
     page.url
-      ? `Proof page, with the walkthrough video and the evidence for each check: ${page.url}`
+      ? `Proof page, with the walkthrough video and the evidence for each check: ${linkTarget(page.url)}`
       : `The proof page isn't published. It is in the notes folder at ${inlineCode(page.path)}.`,
   ]);
 
@@ -154,8 +217,9 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
             "## Follow-ups",
             ...fu.map((f) => {
               const status = { draft: "drafted", approved: "approved", posted: "filed" }[f.status];
-              const key = f.key ? (f.url ? `[${oneLine(f.key)}](${f.url})` : oneLine(f.key)) : f.url ? `[link](${f.url})` : "";
-              return `- ${oneLine(f.title)} (${f.kind === "fix" ? "fix" : "follow-up"}, ${status}${key ? `: ${key}` : ""})`;
+              const label = f.key ? mdText(f.key) : "link";
+              const key = f.url ? `[${label}](${linkTarget(f.url)})` : f.key ? label : "";
+              return `- ${mdText(f.title)} (${f.kind === "fix" ? "fix" : "follow-up"}, ${status}${key ? `: ${key}` : ""})`;
             }),
           ],
     );

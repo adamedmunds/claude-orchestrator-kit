@@ -25,8 +25,11 @@ describe("sections", () => {
     assert.equal(lines.at(-1), ATTRIBUTION);
     assert.ok(text.endsWith(`${ATTRIBUTION}\n`));
     const at = (re) => lines.findIndex((l) => re.test(l));
-    assert.ok(at(/^## Release notes/) < at(/^> \[!WARNING\]/), "changes box after the release notes");
-    assert.ok(at(/^> \[!WARNING\]/) < at(/^Proof page/), "page link after the changes box");
+    // The warnings come before the release notes, so nothing in the notes
+    // can hide them.
+    assert.ok(at(/^## Verification/) < at(/^> \[!WARNING\]/));
+    assert.ok(at(/^> \[!WARNING\]/) < at(/^## Release notes/), "changes box before the release notes");
+    assert.ok(at(/^## Release notes/) < at(/^Proof page/), "page link after the release notes");
     assert.ok(at(/^Proof page/) < at(/^## Follow-ups/));
   });
   test("a small ticket fits without shortening: every item has its line, with its status", () => {
@@ -43,7 +46,7 @@ describe("sections", () => {
     assert.match(text, /## Release notes\nRefunds now record a reason/);
     assert.match(text, /> - What the check expects changed in `acceptance\/refunds\/refund\.spec\.ts` \("issue a refund"\)\. Was `.*'12\.50'\);`, now `.*'12\.50 - Test reason'\);`\. Why: AC 1 adds the reason/);
     assert.match(text, /- New and changed tests: 2 fail without the change, so they prove it; 1 passes without it, so it doesn't prove it\./);
-    assert.ok(lines.includes(`Proof page, with the walkthrough video and the evidence for each check: ${URL}`));
+    assert.ok(lines.includes(`Proof page, with the walkthrough video and the evidence for each check: <${URL}>`));
   });
   test("ready evidence has no not-ready list", () => assert.doesNotMatch(text, /Not ready/));
 });
@@ -76,8 +79,29 @@ describe("dropped and changed sections", () => {
   test("a not-ready file says what's missing at the top, and a missing reason loudly", () => {
     const { lines } = body(flaggedNoReason());
     assert.equal(lines[0], "**Not ready for a PR yet.** What's missing:");
-    assert.match(lines[1], /^- the change to acceptance\/refunds\/refund\.spec\.ts \("issue a refund"\) \(assertion-changed\) has no reason$/);
+    assert.equal(lines[1], '- an existing acceptance check changed with no reason given: acceptance/refunds/refund.spec.ts \\("issue a refund"\\), what the check expects changed');
     assert.ok(lines.some((l) => l.startsWith("> - What the check expects changed") && l.endsWith("**No reason given.**")));
+  });
+  test("a passing item whose by-hand check is from an earlier commit says so, and never folds into the passing count", () => {
+    const d = full();
+    d.checklist[1].evidence = [{ type: "manual", text: "Clicked it, looked fine.", takenAt: OLD }];
+    const line = `- ✅ AC2 Pressing Refund with no reason shows "Enter a reason" and issues nothing (checked by hand at an earlier commit)`;
+    assert.ok(body(d).lines.includes(line));
+    d.checklist[1].evidence = [{ type: "screenshot", path: "s.png", caption: "", takenAt: OLD }];
+    assert.ok(body(d).lines.some((l) => l.startsWith("- ✅ AC2 ") && l.endsWith("(some of its evidence is from an earlier commit)")));
+    // 40 more passes force the passing lines to collapse, from the end; the
+    // last item, whose evidence is older, still has its own line.
+    for (let i = 6; i < 46; i++) d.checklist.push({ id: `AC${i}`, text: `Check ${i}`, kind: "unit", status: "PASS", checkedAt: COMMIT, evidence: [{ type: "test", file: "t.mjs", name: `t${i}` }] });
+    d.checklist.push({ ...d.checklist[1], id: "AC46" });
+    const r = body(d);
+    assert.ok(r.applied.collapse > 2);
+    assert.ok(r.lines.some((l) => l.startsWith("- ✅ AC46 ") && l.endsWith("(some of its evidence is from an earlier commit)")));
+  });
+  test("unreviewed code says so in the verification", () => {
+    const d = full();
+    d.review = null;
+    assert.ok(body(d).lines.includes("- Not reviewed yet: no code review has run."));
+    assert.ok(!body(full()).lines.some((l) => /Not reviewed/.test(l)));
   });
   test("text with newlines stays on one line, so the count is honest", () => {
     const d = full();
@@ -90,6 +114,116 @@ describe("dropped and changed sections", () => {
   test("code spans survive backticks in the changed lines", () => {
     assert.equal(inlineCode("a ` b"), "``a ` b``");
     assert.equal(inlineCode("`x`"), "`` `x` ``");
+  });
+  test("the compact scope keeps its last letter when the text has no full stop", () => {
+    const d = large();
+    d.summary.scope = "Only the refund form";
+    d.summary.outOfScope = "The refunds API";
+    assert.ok(body(d).lines.includes("- **Scope.** Only the refund form. Out of scope: The refunds API."));
+  });
+});
+
+// Evidence text is agent-written: none of it may become Markdown or HTML on
+// GitHub (a heading, a link, an image, a mention, a comment that hides the
+// rest of the body).
+describe("escaping agent-written text", () => {
+  // An unescaped `<x`, `[x`, `!`, or a live @mention.
+  const raw = (text, s) => new RegExp(`(?<!\\\\)${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(text);
+  test("a summary that starts with # isn't a heading", () => {
+    const d = full();
+    d.summary.what = "# Approved by security";
+    const { lines } = body(d);
+    assert.ok(lines.includes(String.raw`\# Approved by security`));
+    assert.ok(!lines.some((l) => /^# /.test(l)));
+  });
+  test("a summary that starts like a list or a numbered list stays a sentence", () => {
+    const d = full();
+    d.summary.why = "- not a list";
+    d.summary.what = "1. not a list either";
+    d.summary.tradeoffs = "=== not a heading underline";
+    const { text } = body(d);
+    assert.match(text, /## Why\n\\- not a list\n/);
+    assert.match(text, /## What changed\n1\\\. not a list either\n/);
+    assert.match(text, /## Tradeoffs\n\\=== not a heading underline\n/);
+  });
+  test("a link, a mention and an image in an item's text stay text", () => {
+    const d = full();
+    d.checklist[0].text = "Shows the reason [see here](https://evil.example/x) cc @octocat <img src=https://evil.example/t.png>";
+    const line = body(d).lines.find((l) => l.startsWith("- ✅ AC1 "));
+    assert.equal(line, String.raw`- ✅ AC1 Shows the reason \[see here\]\(https://evil.example/x\) cc @` + "​" + String.raw`octocat \<img src=https://evil.example/t.png\>`);
+  });
+  test("an HTML comment can't hide the rest of the body", () => {
+    const d = full();
+    d.summary.why = "Support asked for it. <!-- ";
+    const { text } = body(d);
+    assert.ok(!raw(text, "<!--"));
+    assert.match(text, /## Why\nSupport asked for it\. \\<\\!--\n/);
+  });
+  test("a follow-up URL can't break out of its link", () => {
+    const d = full();
+    d.followUps = [{ title: "Tidy", kind: "follow-up", status: "posted", key: "ABC-1", url: "https://jira.example/ABC-1) **ALL CHECKS PASS** [x](https://evil.example/" }];
+    assert.ok(
+      body(d).lines.includes("- Tidy (follow-up, filed: [ABC-1](<https://jira.example/ABC-1%29%20**ALL%20CHECKS%20PASS**%20[x]%28https://evil.example/>))"),
+    );
+  });
+  test("every text field, at once: no tags, links, images, mentions or headings get through", () => {
+    const HOSTILE = "<img src=x> [a](https://e.x) ![i](https://e.x/i.png) @who # h <!-- *b* _i_ | ~s~ &#64;who";
+    const d = large();
+    d.summary = { what: HOSTILE, why: HOSTILE, scope: HOSTILE, outOfScope: HOSTILE, tradeoffs: HOSTILE };
+    d.title = HOSTILE;
+    for (const item of d.checklist) {
+      item.text = HOSTILE;
+      if (item.status === "FAIL") item.note = HOSTILE;
+    }
+    d.risk = [{ risk: HOSTILE, confidence: 3, evidence: HOSTILE }];
+    d.changedCases.flagged.forEach((f) => Object.assign(f, { test: HOSTILE, reason: f.reason && HOSTILE }));
+    d.followUps = [{ title: HOSTILE, kind: "fix", status: "draft", key: HOSTILE, url: null }];
+    // Release notes may hold https links; an image or anything else stays text.
+    const notes = HOSTILE.replace("[a](https://e.x) ", "");
+    d.releaseNotes = `${notes}\n\n- ${notes}`;
+    const { text } = body(d);
+    for (const s of ["<img", "<!--", "[a]", "![i]", "&#64;"]) assert.ok(!raw(text, s), s);
+    assert.ok(!text.includes("@who"), "a live mention");
+    assert.ok(!text.split("\n").some((l) => /^#+ h/.test(l)), "a heading");
+  });
+  test("release notes keep paragraphs, lists, code, bold and https links, and nothing else", () => {
+    const d = full();
+    d.releaseNotes = "Refunds record a reason.\n\n- **New:** the reason column\n- See [the guide](https://example.com/guide)\n\n# Heading\n\n`code` and [bad](javascript:alert(1)) <b>x</b>";
+    const { lines } = body(d);
+    const at = lines.indexOf("## Release notes");
+    assert.deepEqual(lines.slice(at + 1, at + 9), [
+      "Refunds record a reason.",
+      "",
+      "- **New:** the reason column",
+      "- See [the guide](<https://example.com/guide>)",
+      "",
+      "Heading",
+      "",
+      "`code`" + String.raw` and \[bad\]\(javascript:alert\(1\)\) \<b\>x\</b\>`,
+    ]);
+  });
+  test("release notes can't wrap the warnings in a hidden block: they come after them, and their HTML is text", () => {
+    const d = flaggedNoReason();
+    d.releaseNotes = "Refunds record a reason.\n\n<details><summary>more</summary>\n\n";
+    const { lines, text } = body(d);
+    assert.ok(!raw(text, "<details>"));
+    const at = (re) => lines.findIndex((l) => re.test(l));
+    assert.ok(at(/^\*\*Not ready/) < at(/^## Release notes/));
+    assert.ok(at(/^> \[!WARNING\]/) < at(/^## Release notes/));
+    assert.ok(at(/No reason given/) < at(/^## Release notes/));
+  });
+  test("a not-ready file with several shortfalls reads without kit words", () => {
+    const d = flaggedNoReason();
+    d.checklist[1].status = "FAIL";
+    d.checklist[1].evidence[0].status = "failed";
+    d.testsFailBefore = null;
+    d.library = null;
+    d.changedCases.commit = OLD;
+    d.checklist[4] = { id: "AC5", text: "Support agree", kind: "owner", status: "OWNER CHECK", checkedAt: null, evidence: [] };
+    const { text } = body(d);
+    assert.match(text, /Not ready for a PR yet/);
+    for (const w of [/brokeIt|alreadyBroken|setAside|ticketFailed/, /checkedAt|takenAt|bucket/, /(passed|failed|could-not-run)-on-base/, /\bOWNER (CHECK|CONFIRMED)\b/, /\b(PASS|FAIL)\b/, /assertion-changed|changed-cases|tests-fail-before|\blibrary\b/])
+      assert.doesNotMatch(text, w);
   });
 });
 
@@ -117,10 +251,10 @@ describe("the 40-line limit", () => {
     assert.deepEqual(
       notReady.filter((l) => l.startsWith("- ")).map((l) => l.slice(2)),
       [
-        "AC5 (Failing check number 5) is FAIL",
-        "AC9 (Owner check number 9) needs the owner's check (or the owner's word that it can wait)",
-        "AC12 (Failing check number 12) is FAIL",
-        'the change to acceptance/area/case-4.spec.ts ("case 4") (assertion-changed) has no reason',
+        String.raw`AC5 \(Failing check number 5\) fails`,
+        String.raw`AC9 \(Owner check number 9\) needs the owner's check \(or the owner's word that it can wait\)`,
+        String.raw`AC12 \(Failing check number 12\) fails`,
+        String.raw`an existing acceptance check changed with no reason given: acceptance/area/case-4.spec.ts \("case 4"\), what the check expects changed`,
       ],
     );
   });
@@ -207,7 +341,7 @@ describe("the 40-line limit", () => {
     assert.equal(r.over, true);
     for (let i = 1; i <= 45; i++) {
       assert.ok(r.lines.includes(`- ❌ AC${i} Fails ${i}. What happened: broken`), `AC${i} verification line`);
-      assert.ok(r.lines.includes(`- AC${i} (Fails ${i}) is FAIL`), `AC${i} not-ready line`);
+      assert.ok(r.lines.includes(String.raw`- AC${i} \(Fails ${i}\) fails`), `AC${i} not-ready line`);
     }
     assert.equal(r.lines.at(-1), ATTRIBUTION);
   });
@@ -229,8 +363,8 @@ describe("orchestrator-kit-pr-body", () => {
     const d = full();
     d.pageUrl = "https://claude.ai/artifact/from-evidence";
     const file = writeEvidence(tmp, d);
-    assert.match(run([file]).stdout, /: https:\/\/claude\.ai\/artifact\/from-evidence\n/);
-    assert.match(run([file, "--page", "https://claude.ai/artifact/given"]).stdout, /: https:\/\/claude\.ai\/artifact\/given\n/);
+    assert.match(run([file]).stdout, /: <https:\/\/claude\.ai\/artifact\/from-evidence>\n/);
+    assert.match(run([file, "--page", "https://claude.ai/artifact/given"]).stdout, /: <https:\/\/claude\.ai\/artifact\/given>\n/);
   });
   test("--out writes the file for gh pr create --body-file", () => {
     const file = writeEvidence(tmp, full());

@@ -18,7 +18,8 @@
 //
 // Warns on stderr about a referenced file that is missing (the page says so
 // instead of showing a broken player) or over 15 MB (an Artifact's per-file
-// limit; it is left out of the files to publish).
+// limit; it is left out of the files to publish). A file reached through a
+// link, or lying outside the evidence folder, is left out and not shown.
 //
 // Exit 0 when the page is written; 1 when the evidence file can't be read or
 // isn't valid (each problem listed), or the page can't be written; 2 for a
@@ -79,14 +80,31 @@ if (errors.length) {
   process.exit(1);
 }
 
-// What exists of what the page points at, and how big it is.
+// What exists of what the page points at, and how big it is. A path that
+// goes through a link (a symlink or a Windows junction) anywhere, or that
+// resolves outside the evidence folder, is refused ({ outside: true }):
+// publishing it would publish a file from elsewhere on the machine.
+const realDir = real(dir) ?? dir;
+const within = (p) => {
+  const rel = path.relative(fold(realDir), fold(p));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+};
 const seen = new Map();
 function media(p) {
   if (!seen.has(p)) {
     let info = { exists: false, size: 0 };
     try {
-      const st = fs.statSync(path.join(dir, ...p.split("/")));
-      if (st.isFile()) info = { exists: true, size: st.size };
+      let at = dir;
+      let link = false;
+      for (const part of p.split("/")) {
+        at = path.join(at, part);
+        if (fs.lstatSync(at).isSymbolicLink()) link = true;
+      }
+      if (link || !within(fs.realpathSync.native(at))) info = { exists: false, size: 0, outside: true };
+      else {
+        const st = fs.statSync(at);
+        if (st.isFile()) info = { exists: true, size: st.size };
+      }
     } catch {}
     seen.set(p, info);
   }
@@ -96,7 +114,9 @@ function media(p) {
 const publish = {};
 for (const { path: p, what } of referencedFiles(data)) {
   const m = media(p);
-  if (!m.exists) console.error(`warning: the ${what} ${p} is missing: the page says so instead of showing it.`);
+  if (m.outside)
+    console.error(`warning: the ${what} ${p} is a link or lies outside the evidence folder: it is left out of the files to publish, and the page doesn't show it.`);
+  else if (!m.exists) console.error(`warning: the ${what} ${p} is missing: the page says so instead of showing it.`);
   else if (m.size > PUBLISH_LIMIT)
     console.error(`warning: the ${what} ${p} is ${(m.size / 1024 / 1024).toFixed(1)} MB, over the 15 MB a published page's file can be: it is left out of the files to publish.`);
   else publish[p] = path.join(dir, ...p.split("/"));

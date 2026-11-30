@@ -7,8 +7,9 @@
 //
 // `data` must already be valid (validateEvidence). `media(path)` says
 // whether a file the page points at exists and how big it is
-// ({ exists, size }); a missing one is named on the page instead of
-// showing a broken player or image. `prUrl` links the PR number when known.
+// ({ exists, size, outside }); a missing one, or one the command refused
+// because it is a link or lies outside the evidence folder (outside), is
+// named on the page instead of showing a broken player or image. `prUrl` links the PR number when known.
 //
 // Everything in the evidence is agent-written text, so every piece of it is
 // HTML-escaped, and paths are URL-encoded before they go into src or href.
@@ -16,8 +17,9 @@
 // the video.
 import { prReadiness } from "./evidence-format.mjs";
 import {
-  CHANGE_WORDS,
   KIND_WORDS,
+  caveats,
+  changeWords,
   confidenceWords,
   entryIsOlder,
   itemStaleness,
@@ -121,16 +123,31 @@ export function renderProofPage(data, { media = () => ({ exists: true, size: 0 }
   const videoOf = (path) => videos.find((v) => v.path === path);
   const missing = (p) => !media(p).exists;
 
-  // A file the page shows or links, or a plain note that it's missing.
-  const missingNote = (p, what) => note("warn", `The ${esc(what)} <code>${esc(p)}</code> is missing, so it can't be shown.`);
+  // A plain note that a file the page would show can't be shown.
+  const missingNote = (p, what) =>
+    note(
+      "warn",
+      media(p).outside
+        ? `The ${esc(what)} <code>${esc(p)}</code> is a link or lies outside the evidence folder, so it isn't shown.`
+        : `The ${esc(what)} <code>${esc(p)}</code> is missing, so it can't be shown.`,
+    );
+  const gone = (p) => (media(p).outside ? "isn't in the evidence folder" : "is missing");
 
   const parts = [];
 
   // Header. Never all green while something is missing: the ✅ goes when
-  // the evidence isn't enough for a PR.
-  const verdict = notReady.length
-    ? `${t.line.replace(/^✅ /, "")}. Not ready for a PR: ${plural(notReady.length, "thing")} missing.`
-    : t.line;
+  // the evidence isn't enough for a PR, when some of it is from an earlier
+  // commit, or when the code hasn't been reviewed.
+  const warnings = caveats(data);
+  const green = !notReady.length && t.all && !warnings.length;
+  const verdict = green
+    ? `✅ ${t.line}`
+    : [
+        `${t.line}.`,
+        ...(notReady.length ? [`Not ready for a PR: ${plural(notReady.length, "thing")} missing.`] : []),
+        ...warnings,
+      ].join(" ");
+  const verdictClass = notReady.length || t.failing ? "bad" : green ? "ok" : "wait";
   const meta = [
     ["Verified at commit", `<code title="${esc(data.commit)}">${esc(short(data.commit))}</code>`],
     ["Branch", `<code>${esc(data.branch)}</code>`],
@@ -147,7 +164,7 @@ export function renderProofPage(data, { media = () => ({ exists: true, size: 0 }
   parts.push(`<header id="top" class="band head"><div class="wrap">
 <p class="ticket">${esc(data.ticket)}</p>
 <h1>${esc(data.title)}</h1>
-<p class="verdict ${notReady.length ? "bad" : t.all ? "ok" : t.failing ? "bad" : "wait"}">${esc(verdict)}</p>
+<p class="verdict ${verdictClass}">${esc(verdict)}</p>
 <div class="tally" aria-label="Checklist results">${segs}</div>
 <dl class="meta">${meta.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>
 </div></header>`);
@@ -173,7 +190,7 @@ export function renderProofPage(data, { media = () => ({ exists: true, size: 0 }
           flagged
             .map(
               (f) => `<article class="change">
-<p class="what"><strong>${esc(CHANGE_WORDS[f.change])}</strong> in <code>${esc(f.file)}</code>${f.test ? `, check "${esc(f.test)}"` : ""}</p>
+<p class="what"><strong>${esc(changeWords(f.change))}</strong> in <code>${esc(f.file)}</code>${f.test ? `, check "${esc(f.test)}"` : ""}</p>
 <div class="was"><p class="lbl">Before</p>${f.old === null ? "<p>(nothing)</p>" : code(f.old)}</div>
 <div class="now"><p class="lbl">Now</p>${f.new === null ? "<p>Removed.</p>" : code(f.new)}</div>
 ${f.reason && f.reason.trim() ? `<p class="reason"><strong>Why.</strong> ${esc(f.reason)}</p>` : note("bad", "❌ <strong>No reason given.</strong> A pull request can't open until the reason for this change is written.")}
@@ -203,12 +220,14 @@ ${f.reason && f.reason.trim() ? `<p class="reason"><strong>Why.</strong> ${esc(f
     switch (e.type) {
       case "acceptance": {
         const mark = e.status === "passed" ? "✅" : "❌";
-        const where = `<p class="src">Recorded check "${esc(e.test)}" in <code>${esc(e.spec)}</code>${e.results && !missing(e.results) ? `. <a href="${href(e.results)}">Step results</a>` : ""}</p>`;
+        const where = `<p class="src">Recorded check "${esc(e.test)}" in <code>${esc(e.spec)}</code>${
+          !e.results ? "" : missing(e.results) ? `. <span class="muted">Its step results file <code>${esc(e.results)}</code> ${gone(e.results)}.</span>` : `. <a href="${href(e.results)}">Step results</a>`
+        }</p>`;
         let watch = "";
         if (e.video) {
           const v = videoOf(e.video);
           watch = missing(e.video)
-            ? ` <span class="muted">(its video is missing)</span>`
+            ? ` <span class="muted">(its video ${gone(e.video)})</span>`
             : ` <a class="chapter" href="#${v.id}" data-seek="${(e.startMs / 1000).toFixed(2)}">Watch from ${clock(e.startMs)}</a>`;
         }
         const status = e.status === "passed" ? "" : ` <strong class="bad-text">(step ${esc(e.status)})</strong>`;

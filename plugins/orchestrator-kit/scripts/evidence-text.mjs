@@ -6,6 +6,7 @@
 // Every function takes data that validateEvidence (evidence-format.mjs)
 // already accepted.
 import { spawnSync } from "node:child_process";
+import { CHANGE_WORDS } from "./evidence-format.mjs";
 
 export const short = (sha) => (typeof sha === "string" ? sha.slice(0, 7) : "");
 
@@ -32,12 +33,10 @@ export const KIND_WORDS = {
   owner: "Checked by the owner",
 };
 
-export const CHANGE_WORDS = {
-  "step-renamed": "A step's name changed",
-  "assertion-changed": "What the check expects changed",
-  "step-removed": "A step was removed",
-  "case-removed": "A whole check was removed",
-  "case-renamed": "A check was renamed",
+// A flagged change in words, starting a sentence (the format's words).
+export const changeWords = (change) => {
+  const w = CHANGE_WORDS[change] ?? String(change);
+  return w.charAt(0).toUpperCase() + w.slice(1);
 };
 
 // An item counts as passing when it passed or the owner confirmed it.
@@ -60,15 +59,15 @@ export function statusWords(item) {
   }
 }
 
-// The checklist in numbers, and the header line: "✅ 5/5 checks pass" only
-// when every item passes.
+// The checklist in numbers, and the header line ("5/5 checks pass, ❌ 1
+// fails"). The page adds ✅ only when the whole page is green.
 export function tally(data) {
   const items = data.checklist;
   const passing = items.filter(isPassing).length;
   const failing = items.filter((i) => i.status === "FAIL").length;
   const owner = items.filter((i) => i.status === "OWNER CHECK").length;
   const all = passing === items.length;
-  const parts = [`${all ? "✅ " : ""}${passing}/${items.length} ${items.length === 1 ? "check passes" : "checks pass"}`];
+  const parts = [`${passing}/${items.length} ${items.length === 1 ? "check passes" : "checks pass"}`];
   if (failing) parts.push(`❌ ${failing} ${failing === 1 ? "fails" : "fail"}`);
   if (owner) parts.push(`${owner} ${owner === 1 ? "waits" : "wait"} for the owner`);
   return { passing, failing, owner, total: items.length, all, line: parts.join(", ") };
@@ -90,6 +89,26 @@ export function itemStaleness(item, commit) {
 // commit than its item was checked at (a re-run moved the item on).
 export function entryIsOlder(entry, item) {
   return Object.hasOwn(entry, "takenAt") && typeof item.checkedAt === "string" && entry.takenAt !== item.checkedAt;
+}
+
+// An item's evidence that can't be re-run and was made at an earlier commit
+// than the item was checked at, in words, or null: "checked by hand at an
+// earlier commit" when a by-hand check is among them.
+export function olderEvidence(item) {
+  const older = item.evidence.filter((e) => entryIsOlder(e, item));
+  if (!older.length) return null;
+  return older.some((e) => e.type === "manual") ? "checked by hand at an earlier commit" : "some of its evidence is from an earlier commit";
+}
+
+// What keeps a page or PR body from being all green even when it is ready
+// for a PR: evidence from an earlier commit, or no code review yet. Plain
+// sentences; [] when there is nothing.
+export function caveats(data) {
+  const out = [];
+  const older = data.checklist.filter((i) => olderEvidence(i)).map((i) => i.id);
+  if (older.length) out.push(`Some evidence for ${older.join(", ")} is from an earlier commit.`);
+  if (!data.review) out.push("The code hasn't been reviewed yet.");
+  return out;
 }
 
 // The library run in plain words: { summary, rows, setAside, stale }.

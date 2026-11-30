@@ -114,7 +114,10 @@ describe("not ready for a PR", () => {
   test("ready evidence has no not-ready list", () => assert.doesNotMatch(render(full()), /id="not-ready"/));
   test("a flagged change without a reason: the list says so, the header loses its ✅, and the change says the reason is missing", () => {
     const html = render(flaggedNoReason());
-    assert.match(visible(sectionOf(html, "not-ready")), /refund\.spec\.ts \("issue a refund"\) \(assertion-changed\) has no reason/);
+    assert.match(
+      visible(sectionOf(html, "not-ready")),
+      /an existing acceptance check changed with no reason given: acceptance\/refunds\/refund\.spec\.ts \("issue a refund"\), what the check expects changed/,
+    );
     const head = visible(sectionOf(html, "top"));
     assert.doesNotMatch(head, /✅/);
     assert.match(head, /Not ready for a PR: 1 thing missing/);
@@ -126,8 +129,8 @@ describe("not ready for a PR", () => {
     d.library = null;
     const list = sectionOf(render(d), "not-ready");
     assert.equal(list.match(/<li>/g).length, 3);
-    assert.match(visible(list), /AC4 .* is FAIL/);
-    assert.match(visible(list), /library hasn't run/);
+    assert.match(visible(list), /AC4 .* fails/);
+    assert.match(visible(list), /the full set of saved acceptance checks hasn't been run/);
   });
   test("the changes section shows old and new wording and the reason", () => {
     const s = visible(sectionOf(render(full()), "changes"));
@@ -153,6 +156,24 @@ describe("staleness", () => {
     d.checklist[0].evidence[1].takenAt = OLD;
     assert.match(visible(render(d)), /The list after the refund Taken at an earlier commit \(1111111\)/);
     assert.doesNotMatch(visible(render(full())), /Taken at an earlier commit/);
+  });
+  test("a pass resting on a by-hand check from an earlier commit takes the green ✅ off the header", () => {
+    const d = full();
+    d.checklist[1].evidence = [{ type: "manual", text: "Clicked it, looked fine.", takenAt: OLD }];
+    const html = render(d);
+    assert.ok(!ids(html).includes("not-ready"), "it is still ready for a PR");
+    const head = sectionOf(html, "top");
+    assert.match(head, /class="verdict wait"/);
+    assert.equal(visible(head).match(/5\/5 checks pass\. Some evidence for AC2 is from an earlier commit\./)?.length, 1);
+    assert.doesNotMatch(visible(head), /✅/);
+  });
+  test("unreviewed code takes the green ✅ off the header", () => {
+    const d = full();
+    d.review = null;
+    const head = sectionOf(render(d), "top");
+    assert.match(head, /class="verdict wait"/);
+    assert.match(visible(head), /5\/5 checks pass\. The code hasn't been reviewed yet\./);
+    assert.match(sectionOf(render(full()), "top"), /class="verdict ok">✅ 5\/5 checks pass</);
   });
   test("a library run at another commit says so", () => {
     const d = full();
@@ -199,10 +220,19 @@ describe("tests that prove it", () => {
     d.testsFailBefore = null;
     assert.match(visible(sectionOf(render(d), "tests")), /hasn't run yet/);
   });
-  test("no kit words reach the reader", () => {
-    const s = visible(render(full()));
-    for (const w of ["brokeIt", "alreadyBroken", "bucket", "checkedAt", "takenAt", "setAside", "passed-on-base", "failed-on-base", "OWNER CHECK", "OWNER CONFIRMED", "acceptance entry"])
-      assert.ok(!s.includes(w), w);
+  test("no kit words reach the reader, on a ready page or on one with several shortfalls", () => {
+    const d = flaggedNoReason();
+    d.checklist[1].status = "FAIL";
+    d.checklist[1].evidence[0].status = "failed";
+    d.testsFailBefore = null;
+    d.library = null;
+    d.changedCases.commit = OLD;
+    d.checklist[4] = { id: "AC5", text: "Support agree", kind: "owner", status: "OWNER CHECK", checkedAt: null, evidence: [] };
+    const notReady = render(d);
+    assert.ok(sectionOf(notReady, "not-ready").match(/<li>/g).length >= 5);
+    for (const s of [visible(render(full())), visible(notReady)])
+      for (const w of [/brokeIt|alreadyBroken|setAside|ticketFailed/, /checkedAt|takenAt|bucket/, /(passed|failed|could-not-run)-on-base/, /\bOWNER (CHECK|CONFIRMED)\b/, /\b(PASS|FAIL)\b/, /assertion-changed|changed-cases|tests-fail-before|\blibrary\b|acceptance entry/])
+        assert.doesNotMatch(s, w);
   });
 });
 
@@ -257,6 +287,17 @@ describe("video and chapters", () => {
   test("a video over 15 MB plays, with a note that a published page may not carry it", () => {
     const html = render(full(), { media: () => ({ exists: true, size: 16 * 1024 * 1024 }) });
     assert.match(visible(sectionOf(html, "video")), /This video is 16\.0 MB, more than a published page can carry\./);
+  });
+  test("a cited step results file that is missing is said, not linked", () => {
+    const html = render(full(), { media: (p) => ({ exists: p !== "results/refund-reason.json", size: 10 }) });
+    assert.match(visible(sectionOf(html, "checklist")), /Its step results file results\/refund-reason\.json is missing\./);
+    assert.doesNotMatch(html, /href="results\//);
+    assert.match(render(full()), /<a href="results\/refund-reason\.json">Step results<\/a>/);
+  });
+  test("a file the command refused as a link or outside the folder is said so, not shown", () => {
+    const html = render(full(), { media: (p) => (p === "screenshots/ac1-list.png" ? { exists: false, size: 0, outside: true } : { exists: true, size: 10 }) });
+    assert.match(visible(html), /The screenshot screenshots\/ac1-list\.png is a link or lies outside the evidence folder, so it isn't shown\./);
+    assert.doesNotMatch(html, /<img src="screenshots/);
   });
   test("missing screenshots and diagrams are said too", () => {
     const html = render(full(), { media: () => ({ exists: false, size: 0 }) });
@@ -375,6 +416,47 @@ describe("orchestrator-kit-proof-page", () => {
     const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
     assert.match(html, /<video id="video-1" src="videos\/refund-reason\.webm#t=0\.1"/);
     assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp")), []);
+  });
+  test("a file reached through a junction or a symlink out of the evidence folder is refused, not published", () => {
+    const outside = path.join(tmp, "outside");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "ac1-list.png"), "secret");
+    fs.writeFileSync(path.join(outside, "refund-reason.webm"), "secret");
+    const file = writeEvidence(tmp, full());
+    const dir = path.dirname(file);
+    // A junction needs no admin rights on Windows; elsewhere it is a symlink.
+    fs.symlinkSync(outside, path.join(dir, "screenshots"), "junction");
+    let fileLink = true;
+    fs.mkdirSync(path.join(dir, "videos"));
+    try {
+      fs.symlinkSync(path.join(outside, "refund-reason.webm"), path.join(dir, "videos", "refund-reason.webm"), "file");
+    } catch {
+      fileLink = false; // Windows without Developer Mode can't make file symlinks
+    }
+    const r = run(file, "--files-json");
+    assert.equal(r.status, 0, r.stderr);
+    const published = JSON.parse(r.stdout);
+    assert.ok(!("screenshots/ac1-list.png" in published));
+    assert.match(r.stderr, /warning: the screenshot screenshots\/ac1-list\.png is a link or lies outside the evidence folder/);
+    const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+    assert.doesNotMatch(html, /<img src="screenshots/);
+    if (fileLink) {
+      assert.ok(!("videos/refund-reason.webm" in published));
+      assert.match(r.stderr, /warning: the video videos\/refund-reason\.webm is a link or lies outside the evidence folder/);
+      assert.doesNotMatch(html, /<video/);
+    }
+    assert.ok(Object.values(published).every((p) => !p.startsWith(outside)));
+  });
+  test("a link is refused even when it points inside the evidence folder", () => {
+    const file = writeEvidence(tmp, full());
+    const dir = path.dirname(file);
+    fs.mkdirSync(path.join(dir, "real"));
+    fs.writeFileSync(path.join(dir, "real", "ac1-list.png"), "png");
+    fs.symlinkSync(path.join(dir, "real"), path.join(dir, "screenshots"), "junction");
+    const r = run(file, "--files-json");
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!("screenshots/ac1-list.png" in JSON.parse(r.stdout)));
+    assert.match(r.stderr, /screenshots\/ac1-list\.png is a link or lies outside the evidence folder/);
   });
   test("a file over 15 MB is warned about and left out of the files to publish", () => {
     const file = writeEvidence(tmp, testOnly());
