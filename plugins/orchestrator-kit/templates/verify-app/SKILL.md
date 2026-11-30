@@ -41,6 +41,8 @@ One read-only check that answers "is this instance worth driving?": a command or
 
 Use the app the way a person does. Find things by role, label or visible text first (`getByRole`, `getByLabel`, `getByText`); use `data-testid` only where there is nothing visible to go by. Check the result on screen, and the side effect too (the row written, the email sent) where there is one. Never drive an instance this run didn't start or health-check.
 
+The same rules hold in the acceptance library (`acceptance/`, run with `npm run acceptance` against the URL in `ACCEPTANCE_BASE_URL`): locators by role, label and visible text, assertions that compare the words on screen (`toHaveText('Refund issued: 12.50')`), not classes, ids or internal state, and `data-testid` only where this guide lists one.
+
 ### Default port and other ports
 
 <fill in>

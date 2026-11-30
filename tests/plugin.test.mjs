@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, PLUGIN } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, PLUGIN, VERIFIER } from "../plugins/orchestrator-kit/hooks/config.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const plugin = path.join(kit, "plugins", "orchestrator-kit");
@@ -449,8 +449,8 @@ describe("hooks/hooks.json", () => {
 
   test("is valid JSON with a hooks object", () => assert.equal(typeof hooks, "object"));
   test("the stop gate's matcher names the namespaced implementer, not the bare name", () => {
-    const stop = hooks.SubagentStop;
-    assert.ok(stop?.length, "no SubagentStop hook");
+    const stop = (hooks.SubagentStop ?? []).filter((g) => g.hooks.some((h) => h.command.includes("implementer-stop.mjs")));
+    assert.ok(stop.length, "no SubagentStop hook");
     for (const { matcher } of stop) {
       const re = new RegExp(matcher);
       assert.match(IMPLEMENTER, re);
@@ -459,10 +459,32 @@ describe("hooks/hooks.json", () => {
       assert.doesNotMatch(`${IMPLEMENTER}-2`, re);
     }
   });
+  test("the verifier's stop gate matches only the namespaced verifier", () => {
+    const groups = (hooks.SubagentStop ?? []).filter((g) => g.hooks.some((h) => h.command.includes("verifier-stop.mjs")));
+    assert.equal(groups.length, 1);
+    const re = new RegExp(groups[0].matcher);
+    assert.match(VERIFIER, re);
+    for (const other of ["verifier", "other-kit:verifier", `${VERIFIER}-2`, IMPLEMENTER]) assert.doesNotMatch(other, re);
+  });
+  test("SubagentStart records the start for the kit's implementer and verifier only", () => {
+    const groups = (hooks.SubagentStart ?? []).filter((g) => g.hooks.some((h) => h.command.includes("agent-start.mjs")));
+    assert.equal(groups.length, 1);
+    const re = new RegExp(groups[0].matcher);
+    for (const agent of [IMPLEMENTER, VERIFIER]) assert.match(agent, re);
+    for (const other of [ORCHESTRATOR, "implementer", "verifier", "other-kit:verifier"]) assert.doesNotMatch(other, re);
+  });
   test("every guard fails closed (onFailure: block)", () => {
     const guards = handlers.filter((h) => h.event === "PreToolUse");
-    assert.equal(guards.length, 3);
+    assert.equal(guards.length, 4);
     for (const h of guards) assert.equal(h.onFailure, "block", h.command);
+  });
+  test("the verifier guard runs on every file-writing tool, next to the other file guards", () => {
+    const h = handlers.find((x) => x.command.includes("/hooks/verifier-guard.mjs"));
+    assert.ok(h, "verifier-guard.mjs isn't wired");
+    assert.equal(h.event, "PreToolUse");
+    assert.equal(h.matcher, "Edit|Write|NotebookEdit");
+    assert.equal(h.onFailure, "block");
+    assert.equal(h.timeout, 10);
   });
   test("every command runs a script that exists in the plugin, through ${CLAUDE_PLUGIN_ROOT}", () => {
     for (const h of handlers) {
@@ -482,7 +504,38 @@ describe("hooks/hooks.json", () => {
         .replaceAll('\\"$CLAUDE_PROJECT_DIR/.claude/hooks/', '\\"${CLAUDE_PLUGIN_ROOT}/hooks/')
         .replaceAll('"matcher":"implementer"', `"matcher":"^${IMPLEMENTER}$"`),
     );
-    assert.deepEqual(hooks, moved);
+    // New since: the verifier guard, after the other file guards.
+    moved.PreToolUse[0].hooks.push({ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/verifier-guard.mjs"', timeout: 10, onFailure: "block" });
+    // New since: the start record and the verifier's stop gate.
+    const added = ["SubagentStart", "SubagentStop"].map((e) => [e, hooks[e].filter((g) => !JSON.stringify(g).includes("implementer-stop.mjs"))]);
+    for (const [event, groups] of added) assert.equal(groups.length, 1, event);
+    const { SubagentStart, ...rest } = hooks;
+    assert.deepEqual({ ...rest, SubagentStop: hooks.SubagentStop.filter((g) => JSON.stringify(g).includes("implementer-stop.mjs")) }, moved);
+  });
+});
+
+// The acceptance library's files, checked as text: running them needs
+// Playwright, which this repo doesn't install (the real run is in a scratch
+// copy of the sample app).
+describe("templates/acceptance", () => {
+  const read = (f) => fs.readFileSync(path.join(plugin, "templates", "acceptance", f), "utf8");
+  const config = read("playwright.config.ts");
+  const helper = read("_kit/ac.ts");
+  test("the config records video, takes its base URL from ACCEPTANCE_BASE_URL (no default), and writes under .results/", () => {
+    assert.match(config, /video: \{ mode: "on"/);
+    assert.match(config, /const baseURL = process\.env\.ACCEPTANCE_BASE_URL;\nif \(!baseURL\)\n\s+throw new Error/);
+    assert.match(config, /outputDir: "\.\/\.results\/test-output"/);
+    assert.match(config, /testIgnore: \["\*\*\/_kit\/\*\*", "\*\*\/\.results\/\*\*"\]/);
+  });
+  test("the helper exports test, expect and ac, and writes acceptance-results.json", () => {
+    for (const name of [/export \{ expect \}/, /export const test = base\.extend/, /export async function ac</]) assert.match(helper, name);
+    assert.match(helper, /"acceptance-results\.json"/);
+  });
+  test("the banner can't catch clicks, shift the layout, or be found by the page's locators", () => {
+    assert.match(helper, /pointer-events: none/);
+    assert.match(helper, /position: fixed/);
+    assert.match(helper, /attachShadow\(\{ mode: "closed" \}\)/);
+    assert.match(helper, /aria-hidden/);
   });
 });
 

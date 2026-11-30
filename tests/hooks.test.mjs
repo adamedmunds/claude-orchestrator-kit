@@ -8,7 +8,8 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check } from "../plugins/orchestrator-kit/hooks/command-rules.mjs";
-import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, VERIFIER } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { startFile } from "../plugins/orchestrator-kit/hooks/scope.mjs";
 import { spawnRetry } from "../plugins/orchestrator-kit/hooks/worktrees.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -36,7 +37,7 @@ after(() => {
   // file for an id this run handed out.
   const ids = [...agentIds.values()];
   for (const f of fs.readdirSync(os.tmpdir()))
-    if (/^orch-kit-(bounces|worktree)-/.test(f) && (f.includes(path.basename(tmp)) || ids.some((id) => f.endsWith(`-${id}`))))
+    if (/^orch-kit-(bounces|vbounces|worktree|start)-/.test(f) && (f.includes(path.basename(tmp)) || ids.some((id) => f.endsWith(`-${id}`) || f.endsWith(`-${id}.json`))))
       fs.rmSync(path.join(os.tmpdir(), f), { recursive: true, force: true });
 });
 
@@ -63,11 +64,16 @@ const gate = (r) => {
   assert.equal(r.stderr, "", "the stop gate writes nothing on stderr");
   if (!r.stdout) return "stop";
   const out = JSON.parse(r.stdout);
+  // A loud stop is a stop: allowed, with a message for the user (and the
+  // scope warnings file; see stop-gate.mjs's warnLoudly). loudMessage reads it.
+  if (out.decision === undefined && typeof out.systemMessage === "string") return "stop";
   assert.equal(out.decision, "block", r.stdout);
   assert.equal(typeof out.reason, "string");
   return "block";
 };
 const gateReason = (r) => (gate(r) === "block" ? JSON.parse(r.stdout).reason : "");
+// The message of a loud stop ("" for a quiet one or a bounce).
+const loudMessage = (r) => (gate(r) === "stop" && r.stdout ? JSON.parse(r.stdout).systemMessage : "");
 
 function repo(name, branch) {
   const dir = path.join(tmp, name);
@@ -1694,6 +1700,735 @@ describe("worktree script", () => {
       assert.equal(g(["branch", "--show-current"], path.join(proj, ".claude", "worktrees", "42")), "issue/42-fix");
     } finally {
       setCfg({});
+    }
+  });
+});
+
+// --- the acceptance library: only the verifier writes it -----------------------
+
+// The verifier writes acceptance scripts in a ticket worktree and evidence in
+// the main checkout's notes folder (runs/<run>/evidence/), nothing else.
+describe("verifier guard", () => {
+  const write = (agent_type, file_path, { cwd = main, project = main, tool = "Write", bin = null } = {}) => {
+    const input = { agent_type, tool_name: tool, tool_input: tool === "NotebookEdit" ? { notebook_path: file_path } : { file_path, content: "x" }, cwd };
+    return bin ? runIn(bin, "verifier-guard.mjs", input, project) : runHook("verifier-guard.mjs", input, { CLAUDE_PROJECT_DIR: project });
+  };
+  const v = (file_path, opts) => decision(write(VERIFIER, file_path, opts));
+  const evidence = path.join(main, "docs", "agents", "runs", "abc-1-refund", "evidence");
+
+  for (const [label, p, opts] of [
+    ["an acceptance spec in the ticket worktree", path.join(wt, "acceptance", "refunds", "refund.spec.mjs")],
+    ["a relative acceptance path from the worktree", "acceptance/refunds/refund.spec.mjs", { cwd: wt }],
+    ["the acceptance helper in the worktree", path.join(wt, "acceptance", "_kit", "ac.mjs")],
+    ["evidence in the main checkout's notes folder", path.join(evidence, "evidence.json")],
+    ["a nested evidence file", path.join(evidence, "video", "ac-2.webm")],
+    ["evidence, from a session in the worktree", path.join(evidence, "shot.png"), { cwd: wt, project: wt }],
+    ["an acceptance notebook", path.join(wt, "acceptance", "x.ipynb"), { tool: "NotebookEdit" }],
+  ])
+    test(`allows ${label}`, () => assert.equal(v(p, opts), "allow"));
+
+  for (const [label, p, opts] of [
+    ["code in the ticket worktree", path.join(wt, "src", "a.ts")],
+    ["code in the main checkout", path.join(main, "src", "a.ts")],
+    ["the main checkout's own acceptance folder", path.join(main, "acceptance", "x.spec.mjs")],
+    ["the brief", path.join(main, "docs", "agents", "runs", "abc-1-refund", "brief.md")],
+    ["the evidence folder's name as a file", evidence],
+    ["runs/evidence/ with no run folder", path.join(main, "docs", "agents", "runs", "evidence", "x.png")],
+    ["a worktree's copy of the notes folder", path.join(wt, "docs", "agents", "runs", "abc-1-refund", "evidence", "x.png")],
+    [".. out of acceptance", path.join(wt, "acceptance", "..", "src", "a.ts")],
+    ["a folder called acceptance deeper down", path.join(wt, "src", "acceptance", "a.ts")],
+    ["a sibling of acceptance", path.join(wt, "acceptance-old", "a.spec.mjs")],
+    ["a file outside the repo", path.join(tmp, "x.md")],
+    ["a notebook outside acceptance", path.join(wt, "src", "x.ipynb"), { tool: "NotebookEdit" }],
+  ])
+    test(`denies ${label}`, () => assert.equal(v(p, opts), "deny"));
+
+  test("the deny says what the verifier may write", () =>
+    assert.match(
+      reason(write(VERIFIER, path.join(wt, "src", "a.ts"))),
+      /writes only acceptance scripts \(acceptance\/ in a ticket worktree\) and evidence \(docs\/agents\/runs\/<ticket>-<slug>\/evidence\//,
+    ));
+
+  test("a junction inside acceptance/ can't lead a write out of it", (t) => {
+    const lib = path.join(wt, "acceptance");
+    const link = path.join(lib, "link");
+    fs.mkdirSync(lib, { recursive: true });
+    fs.mkdirSync(path.join(wt, "src"), { recursive: true });
+    try {
+      fs.symlinkSync(path.join(wt, "src"), link, "junction");
+    } catch {
+      fs.rmSync(lib, { recursive: true, force: true });
+      return t.skip("can't make links here");
+    }
+    try {
+      assert.equal(v(path.join(link, "a.ts")), "deny");
+    } finally {
+      fs.rmdirSync(link); // removes the junction, not its target
+      fs.rmSync(lib, { recursive: true, force: true });
+    }
+  });
+
+  for (const agent of [IMPLEMENTER, ORCHESTRATOR, "verifier", "other-kit:verifier", "claude", undefined])
+    test(`leaves ${agent ?? "the main session"} alone`, () => assert.equal(decision(write(agent, path.join(wt, "src", "a.ts"))), "allow"));
+
+  describe("not a kit repo: does nothing", () => {
+    const nokit = mkrepo("verifier-no-kit", { config: false });
+    const src = path.join(nokit, "src", "a.ts");
+    for (const bin of [null, noGit])
+      test(bin ? "git can't run" : "git works", () => silent(write(VERIFIER, src, { cwd: nokit, project: nokit, bin })));
+    test("unreadable hook input", () => silent(runIn(noGit, "verifier-guard.mjs", "{", nokit)));
+  });
+
+  describe("if it can't tell, it blocks", () => {
+    for (const raw of ["{", "null", "42"])
+      test(`unreadable hook input ${JSON.stringify(raw)} -> deny`, () => {
+        const r = runIn(noGit, "verifier-guard.mjs", raw);
+        assert.equal(decision(r), "deny");
+        assert.match(reason(r), /couldn't read the hook input/);
+      });
+    test("no file path -> deny", () => {
+      const r = runHook("verifier-guard.mjs", { agent_type: VERIFIER, tool_name: "Write", tool_input: {}, cwd: main }, { CLAUDE_PROJECT_DIR: main });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /couldn't tell which file/);
+    });
+    test("a file path that isn't text -> deny", () =>
+      assert.equal(decision(runHook("verifier-guard.mjs", { agent_type: VERIFIER, tool_input: { file_path: 5 }, cwd: main }, { CLAUDE_PROJECT_DIR: main })), "deny"));
+    test("git can't run: even an acceptance write is denied", () => {
+      const r = write(VERIFIER, path.join(wt, "acceptance", "a.spec.mjs"), { bin: noGit });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /git didn't run in .*\(.+\)\. Try it again\./);
+    });
+    test("git started but gave no answer: denied", () =>
+      assert.equal(decision(write(VERIFIER, path.join(wt, "acceptance", "a.spec.mjs"), { bin: brokenGit })), "deny"));
+    test("git fails (bad .git/config): denied", () => {
+      const cwt = path.join(corrupt, ".claude", "worktrees", "abc-2");
+      const r = write(VERIFIER, path.join(cwt, "acceptance", "a.spec.mjs"), { cwd: corrupt, project: corrupt });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /exit 128: fatal: bad config line/);
+    });
+    test("a broken config: denied, with the reason", () => {
+      const r = write(VERIFIER, path.join(badConfig, "acceptance", "a.spec.mjs"), { cwd: badConfig, project: badConfig });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /orchestrator-kit\.json can't be used/);
+    });
+    test("a kit folder outside any git repo: denied", () => {
+      const r = write(VERIFIER, path.join(plain, "acceptance", "a.spec.mjs"), { cwd: plain, project: plain });
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /isn't in a git repo/);
+    });
+  });
+});
+
+describe("implementer guard: the acceptance library", () => {
+  const v = (file_path, cwd = main, project = main) =>
+    runHook("implementer-guard.mjs", { agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path }, cwd }, { CLAUDE_PROJECT_DIR: project });
+  for (const [label, p, cwd, project] of [
+    ["in its ticket worktree", path.join(wt, "acceptance", "refunds", "refund.spec.mjs")],
+    ["by a relative path from the worktree", "acceptance/refunds/refund.spec.mjs", wt, wt],
+    ["the helper", path.join(wt, "acceptance", "_kit", "ac.mjs")],
+    ["in the main checkout", path.join(main, "acceptance", "x.spec.mjs")],
+    ["in a repo with no worktrees", path.join(solo, "acceptance", "x.spec.mjs"), solo, solo],
+  ])
+    test(`denies acceptance/ ${label}`, () => {
+      const r = v(p, cwd, project);
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /is in the acceptance library, which only the verifier writes/);
+    });
+  test("allows a folder called acceptance deeper down, and a sibling of acceptance/", () => {
+    assert.equal(decision(v(path.join(wt, "src", "acceptance", "a.ts"))), "allow");
+    assert.equal(decision(v(path.join(wt, "acceptance-notes.md"))), "allow");
+  });
+  test("other agents are left to their own guards", () =>
+    assert.equal(
+      decision(
+        runHook(
+          "implementer-guard.mjs",
+          { agent_type: VERIFIER, tool_input: { file_path: path.join(wt, "acceptance", "a.spec.mjs") }, cwd: main },
+          { CLAUDE_PROJECT_DIR: main },
+        ),
+      ),
+      "allow",
+    ));
+});
+
+// --- the verifier's files: real paths, evidence, odd spellings ----------------
+
+describe("guards: the verifier's files, however the path is spelled", () => {
+  const run = (file, agent_type, tool_input, { cwd = main, project = main, tool = "Write" } = {}) =>
+    runHook(file, { agent_type, tool_name: tool, tool_input, cwd }, { CLAUDE_PROJECT_DIR: project });
+  const impl = (file_path, opts) => run("implementer-guard.mjs", IMPLEMENTER, { file_path }, opts);
+  const ver = (file_path, opts) => run("verifier-guard.mjs", VERIFIER, { file_path }, opts);
+  const runs = path.join(main, "docs", "agents", "runs", "abc-1-refund");
+  const win = process.platform !== "win32" && "Windows only";
+
+  test("verifier: runs/<run>/<not evidence>/ is denied; the folder must be named evidence", () => {
+    assert.equal(decision(ver(path.join(runs, "notes", "x.md"))), "deny");
+    assert.equal(decision(ver(path.join(runs, "evidence-old", "x.md"))), "deny");
+    assert.equal(decision(ver(path.join(runs, "evidence", "x.md"))), "allow");
+  });
+
+  test("implementer: evidence is denied, in any run, with or without worktrees", () => {
+    for (const [p, project] of [
+      [path.join(runs, "evidence", "evidence.json"), main],
+      [path.join(main, "docs", "agents", "runs", "other-2-x", "evidence", "shot.png"), main],
+      [path.join(solo, "docs", "agents", "runs", "abc-1-x", "evidence", "evidence.json"), solo],
+    ]) {
+      const r = impl(p, { cwd: project, project });
+      assert.equal(decision(r), "deny", p);
+      assert.match(reason(r), /is ticket evidence, which only the verifier writes/);
+    }
+    assert.equal(decision(impl(path.join(runs, "brief-notes.md"))), "allow"); // the rest of the notes folder is fine
+  });
+
+  test("implementer: NotebookEdit into acceptance/ is denied", () => {
+    const r = run("implementer-guard.mjs", IMPLEMENTER, { notebook_path: path.join(wt, "acceptance", "x.ipynb") }, { tool: "NotebookEdit" });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /acceptance library/);
+  });
+
+  test("implementer: a relative path is placed from the call's cwd", () => {
+    const r = impl("x.spec.ts", { cwd: path.join(wt, "acceptance") });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /^acceptance\/x\.spec\.ts is in the acceptance library/);
+  });
+
+  test("implementer: file_path and notebook_path naming different files is denied; the same file is judged as usual", () => {
+    const r = run("implementer-guard.mjs", IMPLEMENTER, { file_path: path.join(wt, "src", "a.ts"), notebook_path: path.join(wt, "acceptance", "a.ipynb") });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /names two different files/);
+    const same = path.join(wt, "src", "a.ipynb");
+    assert.equal(decision(run("implementer-guard.mjs", IMPLEMENTER, { file_path: same, notebook_path: same })), "allow");
+  });
+
+  test("implementer: a junction into acceptance/ doesn't get a write through", (t) => {
+    const lib = path.join(wt, "acceptance");
+    const link = path.join(wt, "src-lib");
+    fs.mkdirSync(lib, { recursive: true });
+    try {
+      fs.symlinkSync(lib, link, "junction");
+    } catch {
+      fs.rmSync(lib, { recursive: true, force: true });
+      return t.skip("can't make links here");
+    }
+    try {
+      const r = impl(path.join(link, "refund.spec.ts"));
+      assert.equal(decision(r), "deny");
+      assert.match(reason(r), /acceptance library/);
+    } finally {
+      fs.rmdirSync(link);
+      fs.rmSync(lib, { recursive: true, force: true });
+    }
+  });
+
+  test("a \\\\?\\ path is the same file: implementer denied, verifier allowed", { skip: win }, () => {
+    const p = `\\\\?\\${path.join(wt, "acceptance", "refund.spec.ts")}`;
+    assert.equal(decision(impl(p)), "deny");
+    assert.equal(decision(ver(p)), "allow");
+    const e = `\\\\?\\${path.join(runs, "evidence", "x.png")}`;
+    assert.equal(decision(impl(e)), "deny");
+    assert.equal(decision(ver(e)), "allow");
+  });
+
+  test("a device or volume path can't be placed, so both deny it", { skip: win }, () => {
+    for (const p of ["\\\\.\\pipe\\x", "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\acceptance\\x.ts"]) {
+      assert.match(reason(impl(p)), /can't place/);
+      assert.match(reason(ver(p)), /can't place/);
+    }
+  });
+
+  test("matching ignores case on Windows", { skip: win }, () => {
+    const shout = (p) => p.toUpperCase();
+    assert.equal(decision(ver(shout(path.join(wt, "acceptance", "a.spec.ts")))), "allow");
+    assert.equal(decision(ver(path.join(wt, "Acceptance", "a.spec.ts"))), "allow");
+    assert.equal(decision(ver(path.join(main, "docs", "agents", "RUNS", "abc-1-x", "Evidence", "x.png"))), "allow");
+    assert.equal(decision(impl(path.join(wt, "ACCEPTANCE", "a.spec.ts"))), "deny");
+    assert.equal(decision(impl(shout(path.join(runs, "evidence", "x.png")))), "deny");
+  });
+
+  test("verifier: git listing no checkouts denies, even for an evidence path", () => {
+    const d = fakeCheckout("fake-no-list-verifier", (dir) => ({
+      "rev-parse": says(path.join(dir, ".git")),
+      worktree: says(""),
+    }));
+    const r = runIn(
+      brokenGit,
+      "verifier-guard.mjs",
+      { agent_type: VERIFIER, tool_name: "Write", tool_input: { file_path: path.join(d, "docs", "agents", "runs", "a-1-x", "evidence", "e.json") }, cwd: d },
+      d,
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /git listed no checkouts/);
+  });
+
+  describe("a custom notesDir", () => {
+    const repoDir = mkrepo("custom-notes");
+    const c = JSON.parse(fs.readFileSync(cfgFile(repoDir), "utf8"));
+    fs.writeFileSync(cfgFile(repoDir), JSON.stringify({ ...c, notesDir: "notes/" }));
+    g(["worktree", "add", "-q", path.join(repoDir, ".claude", "worktrees", "abc-9"), "-b", "feat/abc-9-x"], repoDir);
+    const at = { cwd: repoDir, project: repoDir };
+    test("the verifier writes evidence under it, not under the default", () => {
+      assert.equal(decision(ver(path.join(repoDir, "notes", "runs", "abc-9-x", "evidence", "e.json"), at)), "allow");
+      assert.equal(decision(ver(path.join(repoDir, "docs", "agents", "runs", "abc-9-x", "evidence", "e.json"), at)), "deny");
+    });
+    test("the implementer can't write evidence under it, but may write the rest of it", () => {
+      assert.match(reason(impl(path.join(repoDir, "notes", "runs", "abc-9-x", "evidence", "e.json"), at)), /ticket evidence/);
+      assert.equal(decision(impl(path.join(repoDir, "notes", "runs", "abc-9-x", "mockup.html"), at)), "allow");
+    });
+  });
+});
+
+// --- what an agent changed by any tool: the start record and the stop gates ---
+
+// A fresh repo on main with one ticket worktree, abc-1, and a tracked file
+// in each place that matters (`lib`: the acceptance folder's name).
+let scopeRepos = 0;
+function scopeRepo({ lib = "acceptance" } = {}) {
+  const d = mkrepo(`scope-${scopeRepos++}`);
+  fs.mkdirSync(path.join(d, "src"));
+  fs.writeFileSync(path.join(d, "src", "app.mjs"), "export const app = 1;\n");
+  fs.writeFileSync(path.join(d, "src", "other.mjs"), "export const other = 1;\n");
+  fs.mkdirSync(path.join(d, lib));
+  fs.writeFileSync(path.join(d, lib, "old.spec.ts"), "// a check\n");
+  g(["add", "."], d);
+  g(["commit", "-qm", "app"], d);
+  const w = path.join(d, ".claude", "worktrees", "abc-1");
+  g(["worktree", "add", "-q", w, "-b", "feat/abc-1-x"], d);
+  return { d, w };
+}
+let agents = 0;
+const agentId = () => AID(`scope-${agents++}`); // unique to this run, and cleaned up after it (see AID)
+const startHook = (project, agent_type, agent_id) =>
+  runHook("agent-start.mjs", { hook_event_name: "SubagentStart", agent_type, agent_id, cwd: project }, { CLAUDE_PROJECT_DIR: project });
+const stopHook = (file, project, input) => runHook(file, { hook_event_name: "SubagentStop", cwd: project, ...input }, { CLAUDE_PROJECT_DIR: project });
+const commitIn = (dir, msg = "x") => {
+  g(["add", "-A"], dir);
+  g(["commit", "-qm", msg], dir);
+};
+// A spawn prompt (the transcript's first user entry) naming `dir`.
+const sentTo = (dir) => transcript(JSON.stringify({ type: "user", message: { role: "user", content: `Brief: ...\nYour worktree: ${dir}\nGo.` } }));
+const scopeWarnings = (d) => {
+  const f = path.join(d, "docs", "agents", "runs", "scope-warnings.md");
+  return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+};
+
+describe("agent-start: the start record", () => {
+  test("records every checkout's HEAD and uncommitted files for the kit's implementer and verifier", () => {
+    const { d, w } = scopeRepo();
+    fs.writeFileSync(path.join(w, "src", "app.mjs"), "export const app = 2;\n");
+    for (const agent of [IMPLEMENTER, VERIFIER]) {
+      const id = agentId();
+      silent(startHook(d, agent, id));
+      const rec = JSON.parse(fs.readFileSync(startFile(d, id), "utf8"));
+      assert.equal(rec.checkouts.length, 2);
+      const wt = rec.checkouts.find((c) => path.resolve(c.dir) === path.resolve(w));
+      assert.match(wt.head, /^[0-9a-f]{40}$/);
+      assert.deepEqual(Object.keys(wt.dirty), ["src/app.mjs"]);
+    }
+  });
+  test("does nothing for other agents, without an agent id, or outside a kit repo", () => {
+    const { d } = scopeRepo();
+    const nokit = mkrepo(`scope-nokit-${scopeRepos++}`, { config: false });
+    for (const [project, agent, id] of [
+      [d, ORCHESTRATOR, agentId()],
+      [d, "verifier", agentId()],
+      [nokit, VERIFIER, agentId()],
+    ]) {
+      silent(startHook(project, agent, id));
+      assert.equal(fs.existsSync(startFile(project, id)), false, `${agent} in ${project}`);
+    }
+    silent(startHook(d, VERIFIER, undefined));
+  });
+  test("when it can't make the record (git won't run), it drops an old one and stays silent", () => {
+    const { d } = scopeRepo();
+    const id = agentId();
+    silent(startHook(d, VERIFIER, id));
+    assert.ok(fs.existsSync(startFile(d, id)));
+    silent(runIn(noGit, "agent-start.mjs", { agent_type: VERIFIER, agent_id: id, cwd: d }, d));
+    assert.equal(fs.existsSync(startFile(d, id)), false);
+  });
+  test("prunes start records more than a day old", () => {
+    const { d } = scopeRepo();
+    const old = startFile(d, agentId());
+    fs.writeFileSync(old, "{}");
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(old, twoDaysAgo, twoDaysAgo);
+    const fresh = startFile(d, agentId());
+    fs.writeFileSync(fresh, "{}");
+    silent(startHook(d, VERIFIER, agentId()));
+    assert.equal(fs.existsSync(old), false);
+    assert.ok(fs.existsSync(fresh));
+  });
+});
+
+describe("verifier stop gate: nothing changed but acceptance/ in its worktree, nothing in the main checkout", () => {
+  // A verifier run: start record, `work`, then the stop.
+  const verify = (work, { msg = (w) => `ALL PASS\nWORKTREE: ${w}`, record = true, before, repo, prompt } = {}) => {
+    const { d, w } = repo ?? scopeRepo();
+    before?.(d, w);
+    const id = agentId();
+    if (record) silent(startHook(d, VERIFIER, id));
+    work(d, w);
+    const r = stopHook("verifier-stop.mjs", d, {
+      agent_type: VERIFIER,
+      agent_id: id,
+      last_assistant_message: msg(w),
+      ...(prompt ? { agent_transcript_path: prompt(d, w) } : {}),
+    });
+    return { d, w, id, r, result: gate(r), why: gateReason(r), loud: loudMessage(r) };
+  };
+  const quiet = (v) => {
+    assert.equal(v.result, "stop", v.r.stdout);
+    assert.equal(v.r.stdout, "", "a quiet stop");
+  };
+
+  test("acceptance/ changes, committed and not, stop quietly", () =>
+    quiet(
+      verify((d, w) => {
+        fs.mkdirSync(path.join(w, "acceptance", "refunds"));
+        fs.writeFileSync(path.join(w, "acceptance", "refunds", "refund.spec.ts"), "// new\n");
+        commitIn(w, "test(acceptance): refund");
+        fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "// edited\n");
+      }),
+    ));
+  test("nothing changed stops quietly (API-only checks)", () => quiet(verify(() => {})));
+  test("a change made and put back is no change", () =>
+    quiet(
+      verify((d, w) => {
+        fs.writeFileSync(path.join(w, "src", "app.mjs"), "temp\n");
+        commitIn(w);
+        g(["revert", "--no-edit", "HEAD"], w);
+      }),
+    ));
+
+  for (const [label, work, p] of [
+    ["an uncommitted edit to src (sed -i)", (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), "src/app.mjs"],
+    ["a commit touching src", (d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), commitIn(w)), "src/app.mjs"],
+    ["a new lock file (npm i)", (d, w) => fs.writeFileSync(path.join(w, "package-lock.json"), "{}"), "package-lock.json"],
+    ["a deleted file", (d, w) => fs.rmSync(path.join(w, "src", "app.mjs")), "src/app.mjs"],
+    ["a sibling folder named like the library (acceptance-old/)", (d, w) => (fs.mkdirSync(path.join(w, "acceptance-old")), fs.writeFileSync(path.join(w, "acceptance-old", "a.spec.ts"), "x")), "acceptance-old/a.spec.ts"],
+    ["a root file named like the library (acceptance.config.js)", (d, w) => fs.writeFileSync(path.join(w, "acceptance.config.js"), "x"), "acceptance.config.js"],
+    ["a staged rename out of src (its source path counts)", (d, w) => g(["mv", "src/app.mjs", "acceptance/app.mjs"], w), "src/app.mjs"],
+  ])
+    test(`${label} is sent back, with how to put it back`, () => {
+      const v = verify(work);
+      assert.equal(v.result, "block", v.r.stdout);
+      assert.match(v.why, /You changed files you mustn't \(attempt 1 of 2\)/);
+      assert.ok(v.why.includes(`in ${v.w}: ${p}`), v.why);
+      assert.match(v.why, /Put (it|them) back as at your start \(`git -C '.*' checkout [0-9a-f]{40} -- '<path>'`/);
+    });
+
+  test("an uncommitted change in the main checkout: a loud stop naming it, with nothing to undo", () => {
+    const v = verify((d) => fs.writeFileSync(path.join(d, "src", "app.mjs"), "x\n"));
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /uncommitted changes in the main checkout appeared or changed during the run .*: src\/app\.mjs/);
+    assert.doesNotMatch(v.loud, /checkout [0-9a-f]{40}|Put (it|them) back|remove/);
+    assert.match(scopeWarnings(v.d), /main checkout[\s\S]*src\/app\.mjs/);
+  });
+  test("main moving on during the run (a merged PR pulled in, with a new check) isn't the verifier's", () =>
+    quiet(
+      verify((d) => {
+        fs.writeFileSync(path.join(d, "acceptance", "abc2.spec.ts"), "// from a merged PR\n");
+        fs.writeFileSync(path.join(d, "src", "app.mjs"), "merged\n");
+        commitIn(d, "Merge PR #2");
+      }),
+    ));
+  test("a nested repo made in the worktree (git init src/hide) is sent back", () => {
+    const v = verify((d, w) => {
+      g(["init", "-q", path.join(w, "src", "hide")], w);
+      fs.writeFileSync(path.join(w, "src", "hide", "x.mjs"), "x");
+    });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /src\/hide\//);
+  });
+  test("a bare file named acceptance isn't the library", () => {
+    const v = verify((d, w) => fs.writeFileSync(path.join(w, "acceptance"), "x"), { repo: scopeRepo({ lib: "specs" }) });
+    assert.equal(v.result, "block");
+    assert.ok(v.why.includes(`in ${v.w}: acceptance.`), v.why);
+  });
+  test("the brief is read from the first user entry, not a later message", () => {
+    const v = verify(() => {}, {
+      prompt: (d, w) => {
+        const w2 = path.join(d, ".claude", "worktrees", "abc-2");
+        g(["worktree", "add", "-q", w2, "-b", "feat/abc-2-z"], d);
+        return transcript(
+          JSON.stringify({ type: "user", message: { role: "user", content: `Verify ABC-1 in ${w}` } }),
+          JSON.stringify({ type: "user", message: { role: "user", content: `Also note ABC-2 lives in ${w2}` } }),
+        );
+      },
+    });
+    quiet(v);
+  });
+  test("a brief naming the worktree in Git Bash form still holds the WORKTREE line to it", { skip: process.platform !== "win32" && "Windows only" }, () => {
+    const v = verify(() => {}, {
+      msg: (w) => `ALL PASS\nWORKTREE: ${path.join(w, "..", "abc-3")}`,
+      prompt: (d, w) => {
+        g(["worktree", "add", "-q", path.join(d, ".claude", "worktrees", "abc-3"), "-b", "feat/abc-3-z"], d);
+        return sentTo(bash(w));
+      },
+    });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /but you were sent to .*abc-1/);
+  });
+
+  test("matching acceptance/ ignores case on Windows", { skip: process.platform !== "win32" && "Windows only" }, () =>
+    quiet(verify((d, w) => fs.writeFileSync(path.join(w, "Acceptance", "old.spec.ts"), "// edited\n"), { repo: scopeRepo({ lib: "Acceptance" }) })));
+
+  describe("files that already had uncommitted changes when it started", () => {
+    const implementersWork = (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "implementer's work\n");
+    test("left alone: a quiet stop", () => quiet(verify(() => {}, { before: implementersWork })));
+    for (const [label, work] of [
+      ["changed again", (d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "changed again\n")],
+      ["thrown away (git checkout -- .)", (d, w) => g(["checkout", "--", "."], w)],
+    ])
+      test(`${label}: not sent back to undo it, but a loud stop naming the path`, () => {
+        const v = verify(work, { before: implementersWork });
+        assert.equal(v.result, "stop");
+        assert.match(v.loud, /already had uncommitted changes when it started, so they may not be its doing: src\/app\.mjs/);
+        assert.match(scopeWarnings(v.d), new RegExp(`${VERIFIER} ${v.id} in .*abc-1[\\s\\S]*src/app\\.mjs`));
+      });
+    test("with a clean-state change too: sent back, restoring only its own change and told to leave the other", () => {
+      const v = verify((d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "changed again\n"), fs.writeFileSync(path.join(w, "src", "other.mjs"), "x\n")), {
+        before: implementersWork,
+      });
+      assert.equal(v.result, "block");
+      assert.ok(v.why.includes(`in ${v.w}: src/other.mjs. Put it back`), v.why);
+      assert.match(v.why, /These you must not touch \(they had uncommitted changes before you started, or they're in the main checkout\); say in your report that they changed: src\/app\.mjs\./);
+      assert.doesNotMatch(v.why, /src\/app\.mjs\. Put/);
+    });
+  });
+
+  test("without the WORKTREE line it's sent back to add it", () => {
+    const v = verify(() => {}, { msg: () => "ALL PASS" });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /End your report with a line `WORKTREE: <absolute path>` naming the ticket worktree you checked/);
+  });
+  test("naming the main checkout is sent back", () => {
+    const v = verify(() => {}, { msg: (w) => `ALL PASS\nWORKTREE: ${path.resolve(w, "..", "..", "..")}` });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /isn't a ticket worktree of this repo/);
+  });
+  test("a Git Bash path is fine", () => quiet(verify(() => {}, { msg: (w) => `ALL PASS\nWORKTREE: ${process.platform === "win32" ? bash(w) : w}` })));
+
+  test("a WORKTREE line that isn't the worktree its brief names is sent back; the right one passes", () => {
+    const other = (d) => {
+      const w2 = path.join(d, ".claude", "worktrees", "abc-12");
+      if (!fs.existsSync(w2)) g(["worktree", "add", "-q", w2, "-b", "feat/abc-12-y"], d);
+      return w2;
+    };
+    const wrong = verify(() => {}, { prompt: (d) => sentTo(other(d)) });
+    assert.equal(wrong.result, "block");
+    assert.match(wrong.why, /but you were sent to .*abc-12/);
+    quiet(verify(() => {}, { prompt: (d, w) => (other(d), sentTo(w)) }));
+  });
+
+  test("sent back at most maxVerifyBounces times, then a loud stop that says what's still wrong", () => {
+    const { d, w, id } = verify((d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"));
+    const again = () => stopHook("verifier-stop.mjs", d, { agent_type: VERIFIER, agent_id: id, last_assistant_message: `WORKTREE: ${w}` });
+    assert.equal(gate(again()), "block");
+    const last = again();
+    assert.match(loudMessage(last), /sent back 2 time\(s\), and it's still so: changed from a clean state: src\/app\.mjs/);
+    assert.match(scopeWarnings(d), /sent back 2 time\(s\)/);
+  });
+
+  test("with no start record: a loud stop, listing what it can see", () => {
+    const v = verify((d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n"), { record: false });
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /no start record/);
+    assert.match(v.loud, /whose they are is unknown: src\/app\.mjs/);
+    assert.match(scopeWarnings(v.d), /no start record/);
+  });
+
+  test("other agents, and repos without the kit, are left alone", () => {
+    const { d, w } = scopeRepo();
+    fs.writeFileSync(path.join(w, "src", "app.mjs"), "x\n");
+    silent(stopHook("verifier-stop.mjs", d, { agent_type: "verifier", agent_id: agentId(), last_assistant_message: "done" }));
+    const nokit = mkrepo(`scope-nokit-${scopeRepos++}`, { config: false });
+    silent(stopHook("verifier-stop.mjs", nokit, { agent_type: VERIFIER, agent_id: agentId(), last_assistant_message: "done" }));
+  });
+
+  test("if git can't run, it's sent back (fail closed)", () => {
+    const { d, w } = scopeRepo();
+    const r = runIn(noGit, "verifier-stop.mjs", { agent_type: VERIFIER, agent_id: agentId(), last_assistant_message: `WORKTREE: ${w}`, cwd: d }, d);
+    assert.equal(gate(r), "block");
+    assert.match(gateReason(r), /git didn't run/);
+  });
+});
+
+describe("implementer stop gate: the verifier's files are off limits, by any tool", () => {
+  const build = (work, { msg = (d, w) => `Done.\nWORKTREE: ${w}`, before, prompt, id = agentId(), repo, record = true } = {}) => {
+    const { d, w } = repo ?? scopeRepo();
+    before?.(d, w);
+    if (record) silent(startHook(d, IMPLEMENTER, id));
+    work(d, w);
+    const r = stopHook("implementer-stop.mjs", d, {
+      agent_type: IMPLEMENTER,
+      agent_id: id,
+      last_assistant_message: msg(d, w),
+      ...(prompt ? { agent_transcript_path: prompt(d, w) } : {}),
+    });
+    return { d, w, id, r, result: gate(r), why: gateReason(r), loud: loudMessage(r) };
+  };
+  const evidence = (d, run, text = "{}") => {
+    const e = path.join(d, "docs", "agents", "runs", run, "evidence");
+    fs.mkdirSync(e, { recursive: true });
+    fs.writeFileSync(path.join(e, "evidence.json"), text);
+  };
+
+  test("ordinary code changes pass quietly (verify passes)", () => {
+    const v = build((d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n"), commitIn(w)));
+    assert.equal(v.result, "stop");
+    assert.equal(v.r.stdout, "");
+  });
+  test("a commit touching acceptance/ (prettier --write .) is sent back", () => {
+    const v = build((d, w) => (fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "// reformatted\n"), commitIn(w)));
+    assert.equal(v.result, "block");
+    assert.match(v.why, /You changed files only the verifier changes \(attempt 1 of 2\):\n- in .*, the acceptance library: acceptance\/old\.spec\.ts/);
+  });
+  test("an uncommitted acceptance/ change is sent back", () => assert.equal(build((d, w) => fs.rmSync(path.join(w, "acceptance", "old.spec.ts"))).result, "block"));
+  test("an uncommitted acceptance/ change in the main checkout: a loud stop naming it, with nothing to undo", () => {
+    const v = build((d) => fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "x\n"));
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /acceptance\/ files in the main checkout changed during the run .*: acceptance\/old\.spec\.ts/);
+    assert.doesNotMatch(v.loud, /checkout [0-9a-f]{40}|Put (it|them) back|remove/);
+  });
+  test("main moving on during the run (a merged PR with a new check) isn't the implementer's", () => {
+    const v = build((d, w) => {
+      fs.writeFileSync(path.join(d, "acceptance", "abc2.spec.ts"), "// from a merged PR\n");
+      commitIn(d, "Merge PR #2");
+      fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n");
+      commitIn(w);
+    });
+    assert.equal(v.result, "stop");
+    assert.equal(v.r.stdout, "", "a quiet stop");
+  });
+  test("a clean pass still reports its warnings loudly (no start record)", () => {
+    const v = build((d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n"), { record: false });
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /no start record/);
+  });
+  test("writing its ticket's evidence is sent back", () => {
+    const v = build((d) => evidence(d, "abc-1-refund"));
+    assert.equal(v.result, "block");
+    assert.match(v.why, /the ticket evidence in .*: abc-1-refund\/evidence\/evidence\.json/);
+  });
+  test("deleting its ticket's evidence is sent back", () => {
+    const v = build((d) => fs.rmSync(path.join(d, "docs", "agents", "runs", "abc-1-refund", "evidence", "evidence.json")), {
+      before: (d) => evidence(d, "abc-1-refund"),
+    });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /abc-1-refund\/evidence\/evidence\.json/);
+  });
+  test("another ticket's evidence (its verifier at work meanwhile) isn't this implementer's", () =>
+    assert.equal(build((d) => evidence(d, "abc-12-other")).result, "stop"));
+  test("in the main checkout (no ticket), any run's evidence counts", () => {
+    const { d } = scopeRepo();
+    g(["worktree", "remove", "--force", path.join(d, ".claude", "worktrees", "abc-1")], d);
+    const v = build((d2) => evidence(d2, "xyz-3-anything"), { repo: { d, w: d } });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /xyz-3-anything\/evidence\/evidence\.json/);
+  });
+
+  describe("a BLOCKED report without the WORKTREE line is still checked", () => {
+    const blockedMsg = () => "BLOCKED: which currency?";
+    test("an acceptance/ change in the worktree its brief names is sent back", () => {
+      const v = build((d, w) => fs.writeFileSync(path.join(w, "acceptance", "old.spec.ts"), "x\n"), { msg: blockedMsg, prompt: (d, w) => sentTo(w) });
+      assert.equal(v.result, "block");
+      assert.match(v.why, /acceptance\/old\.spec\.ts/);
+    });
+    test("nothing changed: a quiet stop", () => {
+      const v = build(() => {}, { msg: blockedMsg, prompt: (d, w) => sentTo(w) });
+      assert.equal(v.result, "stop");
+      assert.equal(v.r.stdout, "");
+    });
+    test("no worktree named anywhere: the main checkout is checked, and the stop is loud about the rest", () => {
+      const v = build((d) => fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "x\n"), { msg: blockedMsg });
+      assert.match(v.loud, /acceptance\/old\.spec\.ts/);
+      const quietButUnsure = build(() => {}, { msg: blockedMsg });
+      assert.match(quietButUnsure.loud, /only the main checkout was checked/);
+    });
+  });
+
+  test("a WORKTREE line that isn't the worktree its brief names is sent back", () => {
+    const v = build(() => {}, { msg: (d) => `Done.\nWORKTREE: ${d}`, prompt: (d, w) => sentTo(w) });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /but you were sent to .*abc-1/);
+  });
+
+  test("a resumed implementer is judged on its new changes, not the verifier's commits in between", () => {
+    const repo = scopeRepo();
+    const id = agentId();
+    const first = build((d, w) => (fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n"), commitIn(w)), { repo, id });
+    assert.equal(first.result, "stop");
+    // The ticket's verifier then commits a check, and stops clean.
+    const vid = agentId();
+    silent(startHook(repo.d, VERIFIER, vid));
+    fs.writeFileSync(path.join(repo.w, "acceptance", "refund.spec.ts"), "// new check\n");
+    commitIn(repo.w, "test(acceptance): refund");
+    assert.equal(gate(stopHook("verifier-stop.mjs", repo.d, { agent_type: VERIFIER, agent_id: vid, last_assistant_message: `WORKTREE: ${repo.w}` })), "stop");
+    // The implementer, resumed (same id, no new SubagentStart), fixes src only.
+    fs.writeFileSync(path.join(repo.w, "src", "app.mjs"), "fixed\n");
+    commitIn(repo.w);
+    const resumed = stopHook("implementer-stop.mjs", repo.d, { agent_type: IMPLEMENTER, agent_id: id, last_assistant_message: `Done.\nWORKTREE: ${repo.w}` });
+    assert.equal(gate(resumed), "stop", resumed.stdout);
+    // ...but touching the check now is still its own change.
+    fs.writeFileSync(path.join(repo.w, "acceptance", "refund.spec.ts"), "// edited\n");
+    const again = stopHook("implementer-stop.mjs", repo.d, { agent_type: IMPLEMENTER, agent_id: id, last_assistant_message: `Done.\nWORKTREE: ${repo.w}` });
+    assert.equal(gate(again), "block");
+  });
+});
+
+describe("implementer guard: the acceptance folder itself is placed by its real path", () => {
+  test("a write into the folder acceptance/ really is (a junction) is denied", (t) => {
+    const { d, w } = scopeRepo();
+    const real = path.join(w, "specs-real");
+    fs.renameSync(path.join(w, "acceptance"), real);
+    try {
+      fs.symlinkSync(real, path.join(w, "acceptance"), "junction");
+    } catch {
+      return t.skip("can't make links here");
+    }
+    const r = runHook(
+      "implementer-guard.mjs",
+      { agent_type: IMPLEMENTER, tool_name: "Write", tool_input: { file_path: path.join(real, "x.spec.ts") }, cwd: d },
+      { CLAUDE_PROJECT_DIR: d },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /acceptance library/);
+    fs.rmdirSync(path.join(w, "acceptance"));
+  });
+});
+
+describe("guards: both paths, and network paths", () => {
+  test("implementer: the scope warnings file is off limits", () => {
+    const r = runHook(
+      "implementer-guard.mjs",
+      { agent_type: IMPLEMENTER, tool_name: "Write", tool_input: { file_path: path.join(main, "docs", "agents", "runs", "scope-warnings.md") }, cwd: main },
+      { CLAUDE_PROJECT_DIR: main },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /scope warnings file/);
+  });
+  const run = (file, agent_type, tool_input) =>
+    runHook(file, { agent_type, tool_name: "NotebookEdit", tool_input, cwd: main }, { CLAUDE_PROJECT_DIR: main });
+  test("verifier: file_path and notebook_path naming different files is denied; the same file is judged as usual", () => {
+    const r = run("verifier-guard.mjs", VERIFIER, { file_path: path.join(wt, "acceptance", "a.ipynb"), notebook_path: path.join(wt, "src", "a.ipynb") });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /names two different files/);
+    const same = path.join(wt, "acceptance", "a.ipynb");
+    assert.equal(decision(run("verifier-guard.mjs", VERIFIER, { file_path: same, notebook_path: same })), "allow");
+  });
+  test("verifier: a notebook_path alone is judged", () =>
+    assert.equal(decision(run("verifier-guard.mjs", VERIFIER, { notebook_path: path.join(wt, "src", "a.ipynb") })), "deny"));
+  test("implementer: a network path outside the repo's checkouts is denied, admin shares included", { skip: process.platform !== "win32" && "Windows only" }, () => {
+    const drive = wt.slice(0, 1);
+    for (const p of [
+      `\\\\localhost\\${drive}$${wt.slice(2)}\\acceptance\\x.spec.ts`,
+      `\\\\?\\UNC\\localhost\\${drive}$${wt.slice(2)}\\src\\a.ts`,
+      "\\\\nohost-orch-kit\\share\\a.ts",
+    ]) {
+      const r = run("implementer-guard.mjs", IMPLEMENTER, { file_path: p });
+      assert.equal(decision(r), "deny", p);
+      assert.match(reason(r), /can't place the network path/);
     }
   });
 });

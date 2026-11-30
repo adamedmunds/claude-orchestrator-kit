@@ -15,6 +15,12 @@
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/implementer-guard.mjs\"",
             "timeout": 10,
             "onFailure": "block"
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/verifier-guard.mjs\"",
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       },
@@ -30,6 +36,18 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "matcher": "^orchestrator-kit:(implementer|verifier)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-start.mjs\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "matcher": "^orchestrator-kit:implementer$",
@@ -39,6 +57,17 @@
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/implementer-stop.mjs\"",
             "timeout": 1200,
             "statusMessage": "Running the verify command before the implementer hands back..."
+          }
+        ]
+      },
+      {
+        "matcher": "^orchestrator-kit:verifier$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/verifier-stop.mjs\"",
+            "timeout": 120,
+            "statusMessage": "Checking the verifier changed nothing outside acceptance/..."
           }
         ]
       }

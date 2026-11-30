@@ -20,6 +20,12 @@
 //   - the implementer stop gate is wired in the plugin's hooks.json
 //   - the config's verifyCommand passes and ran at least one step
 //     (--skip-verify skips it: WARN), and what it needs is on the base branch
+//   - the acceptance library's config, helper and npm script are there, and
+//     on the base branch (with @playwright/test in its devDependencies);
+//     @playwright/test resolves from the repo root and its Chromium starts
+//     headless (launched and closed at once) (each FAIL when the config has
+//     "acceptance": true, WARN when the library isn't set up yet); the
+//     library itself isn't run (it needs the app running)
 //   - the config's conflictingPlugins are switched off for this repo (WARN)
 //   - machine setup is done (WARN)
 //
@@ -657,6 +663,124 @@ else {
       if (differ.length) warn(label, `${ref} has the guide, but not this checkout's version of ${differ.join(", ")}`, FIX);
       else pass(label, `${ref} has ${GUIDE_REL}/, the same as this checkout`);
     }
+  }
+}
+
+// --- acceptance library -------------------------------------------------------------
+// Set up, not run: the library needs the app running, so the doctor only
+// checks its files and npm script are there and that Playwright resolves.
+// A config with "acceptance": true (what kit-init writes) makes a missing
+// piece a FAIL; an older config without it only warns.
+{
+  const LIB = "Acceptance library";
+  const PW = "Playwright";
+  const INSTALL = "npm i -D @playwright/test, then npx playwright install chromium";
+  if (!config) for (const label of [LIB, PW]) warn(label, ...NEEDS_CONFIG);
+  else {
+    const required = config.acceptance === true;
+    const missing = [];
+    const configs = fs.statSync(path.join(root, "acceptance"), { throwIfNoEntry: false })?.isDirectory()
+      ? fs.readdirSync(path.join(root, "acceptance")).filter((f) => /^playwright\.config\.[cm]?[jt]s$/.test(f))
+      : [];
+    if (!configs.length) missing.push("acceptance/playwright.config.ts");
+    if (!["ac.ts", "ac.mjs", "ac.js"].some((f) => fs.existsSync(path.join(root, "acceptance", "_kit", f)))) missing.push("the helper acceptance/_kit/ac.ts");
+    if (typeof readJsonFile(path.join(root, "package.json")).data?.scripts?.acceptance !== "string") missing.push('the "acceptance" npm script');
+    const FIX = "run orchestrator-kit-init: it adds what's missing and keeps what's there";
+    if (!missing.length) pass(LIB, `acceptance/${configs[0]}, the helper and the "acceptance" npm script are there`);
+    else if (required) failed(LIB, `the config says this repo has the acceptance library ("acceptance": true), but it's missing ${missing.join(", ")}`, FIX);
+    else if (missing.length === 3) warn(LIB, "not set up yet: no acceptance/ library", `${FIX}, then set "acceptance": true in .claude/orchestrator-kit.json`);
+    else warn(LIB, `partly set up: missing ${missing.join(", ")}`, FIX);
+
+    if (!required && missing.length === 3) warn(PW, "not checked: no acceptance library yet", `set up the library first, then ${INSTALL}`);
+    else {
+      const pw = playwrightAt(root);
+      const bad = (detail, fix) => (required ? failed : warn)(PW, detail, fix);
+      if (pw.error) bad(`couldn't ask Node where Playwright is (${pw.error})`, INSTALL);
+      else if (!pw.version) bad(`@playwright/test doesn't resolve from ${root}`, INSTALL);
+      else if (pw.why) bad(`@playwright/test ${pw.version} is there, but its playwright-core can't be loaded (${pw.why})`, INSTALL);
+      else if (!pw.launched)
+        bad(`@playwright/test ${pw.version} is there, but its Chromium doesn't start headless, as the library runs it (${pw.launchError})`, "npx playwright install chromium");
+      else pass(PW, `@playwright/test ${pw.version}; its Chromium started headless and closed`);
+    }
+  }
+}
+
+// Playwright as the repo would load it, asked in a child process (so the
+// doctor never loads it): @playwright/test resolved from the repo root, its
+// version, and whether its playwright-core can launch Chromium headless, as
+// the library does (the headless shell, from PLAYWRIGHT_BROWSERS_PATH if
+// set); the browser is closed at once. { version, launched, launchError,
+// why } or { error }.
+function playwrightAt(dir) {
+  const script = `
+    const { createRequire } = require("module");
+    const fs = require("fs");
+    const path = require("path");
+    const out = {};
+    const line = (e) => String((e && e.message) || e).split("\\n").find((l) => l.trim()) || "";
+    (async () => {
+      let entry;
+      try {
+        entry = createRequire(path.join(${JSON.stringify(dir)}, "package.json")).resolve("@playwright/test");
+        out.version = createRequire(entry)("@playwright/test/package.json").version;
+      } catch {
+        return;
+      }
+      let chromium;
+      try {
+        chromium = createRequire(createRequire(entry).resolve("playwright"))("playwright-core").chromium;
+      } catch (e) {
+        out.why = line(e);
+        return;
+      }
+      // The browser the library really launches (headless: Chromium's
+      // headless shell), started and closed at once. Playwright's own
+      // timeout ends a launch that hangs, browser included.
+      try {
+        const browser = await chromium.launch({ timeout: 30000 });
+        await browser.close();
+        out.launched = true;
+      } catch (e) {
+        out.launchError = line(e);
+      }
+    })().finally(() => process.stdout.write(JSON.stringify(out)));`;
+  const r = spawnSync(process.execPath, ["-e", script], { cwd: dir, encoding: "utf8", timeout: 90 * 1000 });
+  try {
+    if (r.status === 0) return JSON.parse(r.stdout);
+  } catch {}
+  return { error: r.error?.message ?? (`${r.stderr ?? ""}`.trim().split(/\r?\n/)[0] || `exit ${r.status}`) };
+}
+
+// The library on the base branch: ticket worktrees are made from it, so a
+// library that's only in the main checkout isn't there for the verifier.
+{
+  const label = "Acceptance library on base branch";
+  const base = config?.protectedBranches?.[0];
+  const here = fs.statSync(path.join(root, "acceptance"), { throwIfNoEntry: false })?.isDirectory();
+  if (!config) warn(label, ...NEEDS_CONFIG);
+  else if (!config.acceptance && !here) warn(label, "not checked: no acceptance library yet", "set up the library first (orchestrator-kit-init)");
+  else if (!base) warn(label, "not checked: protectedBranches is empty, so there's no base branch", "add your main branch to protectedBranches");
+  else {
+    const ref = [`origin/${base}`, base].find((r) => git(["rev-parse", "--verify", "--quiet", `${r}^{commit}`], root) !== null);
+    const lacking = [];
+    if (ref) {
+      const files = (git(["ls-tree", "-r", "--name-only", ref, "--", "acceptance"], root) ?? "").split(/\r?\n/);
+      if (!files.some((f) => /^acceptance\/playwright\.config\.[cm]?[jt]s$/.test(f))) lacking.push("acceptance/playwright.config.ts");
+      if (!files.some((f) => /^acceptance\/_kit\/ac\.[cm]?[jt]s$/.test(f))) lacking.push("acceptance/_kit/ac.ts");
+      const pkgText = git(["show", `${ref}:package.json`], root);
+      let basePkg = null;
+      try {
+        basePkg = pkgText ? JSON.parse(pkgText.slice(pkgText.indexOf("{"))) : null;
+      } catch {}
+      if (typeof basePkg?.scripts?.acceptance !== "string") lacking.push('the "acceptance" script in package.json');
+      if (!basePkg?.devDependencies?.["@playwright/test"] && !basePkg?.dependencies?.["@playwright/test"])
+        lacking.push("@playwright/test in package.json's devDependencies");
+    }
+    const FIX = `commit acceptance/ and the package.json changes (the acceptance script, @playwright/test) to ${base} and push it; ticket worktrees are made from origin/${base}, so the verifier has no library until then`;
+    const bad = config.acceptance ? failed : warn;
+    if (!ref) bad(label, `the base branch ${base} has no commits here or on origin`, FIX);
+    else if (lacking.length) bad(label, `${ref} doesn't have ${lacking.join(", ")}`, FIX);
+    else pass(label, `${ref} has the acceptance library`);
   }
 }
 

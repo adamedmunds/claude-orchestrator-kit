@@ -34,6 +34,9 @@ const status = (dir) =>
     .filter(Boolean)
     .sort();
 const SUPERPOWERS = "superpowers@claude-plugins-official";
+// What kit-init adds for the acceptance library.
+const ACC = ["acceptance/.gitignore", "acceptance/_kit/ac.ts", "acceptance/playwright.config.ts"];
+const ACC_SCRIPT = '"acceptance": "playwright test --config acceptance/playwright.config.ts"';
 const tpl = (f) => fs.readFileSync(path.join(plugin, "templates", f), "utf8");
 // The verification guide template's files, as kit-init writes them.
 const GUIDE = ".claude/skills/verify-app";
@@ -75,7 +78,7 @@ describe("kit-init: just-me", () => {
   });
   test("writes exactly the config, project file, local settings and verify script, and adds npm scripts", () => {
     assert.deepEqual(changes(before, snapshot(dir)), {
-      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.local.json", ...GUIDE_FILES, "scripts/verify.mjs"],
+      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.local.json", ...GUIDE_FILES, ...ACC, "scripts/verify.mjs"].sort(),
       removed: [],
       changed: ["package.json"],
     });
@@ -85,14 +88,14 @@ describe("kit-init: just-me", () => {
     assert.equal(read(dir, ".claude/orchestrator-kit/project.md"), tpl("project.md"));
     assert.deepEqual(loadConfig(dir), { ...DEFAULTS, ...JSON.parse(tpl("orchestrator-kit.json")) });
   });
-  test("verify.mjs runs the repo's own test script; package.json only gains two lines", () => {
+  test("verify.mjs runs the repo's own test script; package.json only gains three lines", () => {
     assert.match(read(dir, "scripts/verify.mjs"), /^const steps = \[\n {2}\{ name: "unit tests", cmd: "npm test", limit: 240 \},\n\];$/m);
     const testLine = '    "test": "node --test \\"test/*.test.mjs\\""';
     assert.equal(
       read(dir, "package.json"),
       before["package.json"]
         .toString()
-        .replace(testLine, `${testLine},\n    "verify": "node scripts/verify.mjs",\n    "verify:full": "node scripts/verify.mjs --full"`),
+        .replace(testLine, `${testLine},\n    "verify": "node scripts/verify.mjs",\n    "verify:full": "node scripts/verify.mjs --full",\n    ${ACC_SCRIPT}`),
     );
     assert.equal(json(dir, "package.json").scripts.wt, undefined);
   });
@@ -102,8 +105,8 @@ describe("kit-init: just-me", () => {
     assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/", "/.playwright-mcp/"]);
     assert.ok(before[".gitignore"].equals(fs.readFileSync(path.join(dir, ".gitignore"))));
   });
-  test("git sees only what's meant to be committed: verify, package.json and the verification guide", () =>
-    assert.deepEqual(status(dir), [" M package.json", ...GUIDE_FILES.map((f) => `?? ${f}`), "?? scripts/verify.mjs"]));
+  test("git sees only what's meant to be committed: verify, package.json, the verification guide and the acceptance library", () =>
+    assert.deepEqual(status(dir), [" M package.json", ...[...GUIDE_FILES, ...ACC].map((f) => `?? ${f}`), "?? scripts/verify.mjs"].sort()));
   test("conflicting plugins are off in settings.local.json", () =>
     assert.deepEqual(json(dir, ".claude/settings.local.json"), { enabledPlugins: { [SUPERPOWERS]: false } }));
   test("tracked, unchanged files git can restore get no .bak", () =>
@@ -116,7 +119,7 @@ describe("kit-init: just-me", () => {
     const again = init(dir);
     ok(again);
     const lines = again.stdout.split("\n").filter((l) => /^ {2}[a-z]/.test(l));
-    assert.equal(lines.length, 7, again.stdout);
+    assert.equal(lines.length, 8, again.stdout);
     for (const l of lines) assert.match(l, /^ {2}skipped /);
     assert.deepEqual(changes(once, snapshot(dir)), { added: [], removed: [], changed: [] });
     assert.equal(exclude(dir), excludeOnce);
@@ -137,7 +140,7 @@ describe("kit-init: whole-repo", () => {
   });
   test("writes exactly the config, project file, shared settings and verify script, and updates package.json and .gitignore", () =>
     assert.deepEqual(changes(before, snapshot(dir)), {
-      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", ...GUIDE_FILES, "scripts/verify.mjs"],
+      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", ...GUIDE_FILES, ...ACC, "scripts/verify.mjs"].sort(),
       removed: [],
       changed: [".gitignore", "package.json"],
     }));
@@ -470,7 +473,7 @@ describe("kit-init: --force and backups", () => {
       permissions: { allow: ["Bash(ls)"] },
       enabledPlugins: { "other@market": true, [SUPERPOWERS]: false },
     });
-    assert.deepEqual(status(dir), [" M package.json", ...GUIDE_FILES.map((f) => `?? ${f}`), "?? scripts/verify.mjs"]);
+    assert.deepEqual(status(dir), [" M package.json", ...[...GUIDE_FILES, ...ACC].map((f) => `?? ${f}`), "?? scripts/verify.mjs"].sort());
     assert.deepEqual(fs.readdirSync(path.join(dir, ".claude")).filter((f) => f.includes(".bak")), []);
   });
 
@@ -480,10 +483,10 @@ describe("kit-init: --force and backups", () => {
     fs.writeFileSync(path.join(dir, "package.json"), before);
     const r = init(dir);
     ok(r);
-    const m = /^ {2}updated +package\.json \(added npm scripts: verify, verify:full; old file kept as (\.git\/orchestrator-kit-backups\/[\d-]+\/package\.json)\)$/m.exec(r.stdout);
+    const m = /^ {2}updated +package\.json \(added npm scripts: verify, verify:full, acceptance; old file kept as (\.git\/orchestrator-kit-backups\/[\d-]+\/package\.json)\)$/m.exec(r.stdout);
     assert.ok(m, r.stdout);
     assert.equal(read(dir, m[1]), before);
-    assert.deepEqual(status(dir), [" M package.json", ...GUIDE_FILES.map((f) => `?? ${f}`), "?? scripts/verify.mjs"]);
+    assert.deepEqual(status(dir), [" M package.json", ...[...GUIDE_FILES, ...ACC].map((f) => `?? ${f}`), "?? scripts/verify.mjs"].sort());
     // .git/info/exclude's backup is in the same run's folder, not .git/info.
     assert.deepEqual(fs.readdirSync(path.join(dir, ".git", "info")), ["exclude"]);
     assert.ok(fs.existsSync(path.join(dir, path.dirname(m[1]), ".git", "info", "exclude")));
@@ -551,6 +554,7 @@ describe("kit-init: safety", () => {
     const r = init(dir);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /Nothing was written[\s\S]*\.claude is a symlink or junction/);
+    assert.equal(r.stderr.split("is a symlink or junction").length - 1, 1, "the link is reported once");
     assert.deepEqual(fs.readdirSync(elsewhere), []);
     fs.rmdirSync(path.join(dir, ".claude")); // removes the junction, not its target
     assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
@@ -802,7 +806,7 @@ describe("kit-init: verify steps", () => {
     commitAll(dir);
     const r = init(dir);
     ok(r);
-    assert.equal(read(dir, "package.json"), text);
+    assert.equal(read(dir, "package.json"), text.replace('"verify": "make check"', `"verify": "make check",\n    ${ACC_SCRIPT}`));
     assert.match(r.stdout, /^ {2}skipped +scripts\/verify\.mjs \(the repo has its own verify script\)$/m);
     assert.match(r.stdout, /^WARNING: package\.json already has its own verify script \("make check"\); it and verify:full are left alone/m);
     assert.equal(fs.existsSync(path.join(dir, "scripts", "verify.mjs")), false);
@@ -866,7 +870,7 @@ describe("kit-init: package.json edited in place", () => {
     assert.equal(r.reformatted, true);
     assert.deepEqual(JSON.parse(r.text).scripts, Object.fromEntries(ADD));
   });
-  test("init on a CRLF + BOM package.json changes only the two lines, in the real file", () => {
+  test("init on a CRLF + BOM package.json changes only the three lines, in the real file", () => {
     const dir = repo();
     const text = `${BOM}{\r\n    "name": "sample-app",\r\n    "type": "module",\r\n    "scripts": {\r\n        "test": "node --test \\"test/*.test.mjs\\""\r\n    }\r\n}\r\n`;
     setPkg(dir, text);
@@ -875,7 +879,92 @@ describe("kit-init: package.json edited in place", () => {
     const testLine = '        "test": "node --test \\"test/*.test.mjs\\""';
     assert.equal(
       read(dir, "package.json"),
-      text.replace(testLine, `${testLine},\r\n        "verify": "node scripts/verify.mjs",\r\n        "verify:full": "node scripts/verify.mjs --full"`),
+      text.replace(testLine, `${testLine},\r\n        "verify": "node scripts/verify.mjs",\r\n        "verify:full": "node scripts/verify.mjs --full",\r\n        ${ACC_SCRIPT}`),
     );
+  });
+});
+
+describe("kit-init: the acceptance library", () => {
+  test("copies the templates into acceptance/, says so, and prints the install step", () => {
+    const dir = repo();
+    const r = init(dir);
+    ok(r);
+    for (const f of ACC) assert.equal(read(dir, f), tpl(f), f);
+    assert.match(r.stdout, /^ {2}wrote +acceptance\/ \(added \.gitignore, _kit\/ac\.ts, playwright\.config\.ts\)$/m);
+    assert.match(r.stdout, /Keep acceptance\/ out of the unit test runner's and the linter's globs/);
+    assert.match(read(dir, "acceptance/.gitignore"), /^\.results\/$/m);
+    assert.match(r.stdout, /Acceptance library: install its tools with `npm i -D @playwright\/test` then `npx playwright install chromium`, and commit acceptance\//);
+    assert.equal(json(dir, "package.json").scripts.acceptance, "playwright test --config acceptance/playwright.config.ts");
+  });
+
+  test("keeps existing files: an edited helper survives, a missing config is added back", () => {
+    const dir = repo();
+    ok(init(dir));
+    fs.writeFileSync(path.join(dir, "acceptance", "_kit", "ac.ts"), "// mine\n");
+    fs.rmSync(path.join(dir, "acceptance", "playwright.config.ts"));
+    fs.mkdirSync(path.join(dir, "acceptance", "refunds"));
+    fs.writeFileSync(path.join(dir, "acceptance", "refunds", "refund.spec.ts"), "// a check\n");
+    const r = init(dir, "--force");
+    ok(r);
+    assert.match(r.stdout, /^ {2}updated +acceptance\/ \(added playwright\.config\.ts; kept \.gitignore, _kit\/ac\.ts\)$/m);
+    assert.equal(read(dir, "acceptance/_kit/ac.ts"), "// mine\n");
+    assert.equal(read(dir, "acceptance/refunds/refund.spec.ts"), "// a check\n");
+    assert.equal(read(dir, "acceptance/playwright.config.ts"), tpl("acceptance/playwright.config.ts"));
+    assert.match(init(dir).stdout, /^ {2}skipped +acceptance\/ \(has \.gitignore, _kit\/ac\.ts, playwright\.config\.ts; kept\)$/m);
+  });
+
+  test("a repo's own acceptance script is kept, with a note", () => {
+    const dir = repo();
+    setPkg(dir, `${JSON.stringify({ name: "x", scripts: { test: "node --test", acceptance: "cypress run" } }, null, 2)}\n`);
+    commitAll(dir);
+    const r = init(dir);
+    ok(r);
+    assert.equal(json(dir, "package.json").scripts.acceptance, "cypress run");
+    assert.match(r.stdout, /^WARNING: package\.json already has an acceptance script \("cypress run"\); it's left alone/m);
+  });
+
+  test("with @playwright/test already a dependency, only the browser install is left", () => {
+    const dir = repo();
+    setPkg(dir, `${JSON.stringify({ name: "x", scripts: { test: "node --test" }, devDependencies: { "@playwright/test": "^1.50.0" } }, null, 2)}\n`);
+    commitAll(dir);
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /install its tools with `npx playwright install chromium`, and commit/);
+    assert.doesNotMatch(r.stdout, /npm i -D @playwright\/test/);
+  });
+
+  test("an acceptance file in the way stops it before anything is written", () => {
+    const dir = repo();
+    fs.writeFileSync(path.join(dir, "acceptance"), "not a folder\n");
+    const before = snapshot(dir);
+    const r = init(dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Nothing was written[\s\S]*acceptance exists but isn't a folder/);
+    assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+  });
+
+  test("whole-repo: a .gitignore hiding acceptance/ gets the git add -f line for its files", () => {
+    const dir = repo();
+    fs.appendFileSync(path.join(dir, ".gitignore"), "acceptance/\n");
+    commitAll(dir);
+    const r = init(dir, "--mode", "whole-repo");
+    ok(r);
+    assert.match(r.stdout, /^WARNING: \.gitignore ignores .*git add -f .*acceptance\/\.gitignore acceptance\/_kit\/ac\.ts acceptance\/playwright\.config\.ts$/m);
+  });
+
+  for (const mode of ["just-me", "whole-repo"])
+    test(`${mode}: the output folder is ignored by acceptance/.gitignore, not the mode's ignore file`, () => {
+      const dir = repo();
+      ok(init(dir, "--mode", mode));
+      fs.mkdirSync(path.join(dir, "acceptance", ".results", "test-output"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "acceptance", ".results", "test-output", "video.webm"), "x");
+      assert.ok(!status(dir).some((l) => l.includes(".results")), status(dir).join("\n"));
+      assert.doesNotMatch(exclude(dir) + read(dir, ".gitignore"), /results/);
+    });
+
+  test("the new config says the repo has the acceptance library", () => {
+    const dir = repo();
+    ok(init(dir));
+    assert.equal(loadConfig(dir).acceptance, true);
   });
 });

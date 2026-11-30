@@ -6,6 +6,8 @@ A drop-in workflow for Claude Code: one **orchestrator** session (Fable) takes t
 >
 > Setting up with the plugin: `/kit-machine-setup` once per device (the Fable effort level and `.env` deny rules in `~/.claude/settings.json`, shown before it writes), then `/kit-init` in each repo (just for you, the default, or the whole repo; it never edits CLAUDE.md, and puts the agents' workflow facts in `.claude/orchestrator-kit/project.md`). It also writes the repo's verification guide, `.claude/skills/verify-app/` (how to launch, health-check, drive and clean up the app, the ports, test account env var names and test commands, and a file per main feature), and proves it with a real run (`/kit-verify-guide`); the guide is committed in both modes, and `/kit-maintain-guide` re-checks it against the live app, reporting clean, changed or blocked. `orchestrator-kit-doctor` checks a repo's setup. The skills also answer to `/orchestrator-kit:kit-init` and `/orchestrator-kit:kit-machine-setup`.
 >
+> **Acceptance library.** `/kit-init` also adds `acceptance/`: a Playwright config (every test recorded on video, run against `ACCEPTANCE_BASE_URL`, output in the gitignored `acceptance/.results/`) and the `acceptance/_kit/ac.ts` helper, whose `ac(page, 'AC 2: …', async () => { … })` steps show their label as a banner in the recording and write each test's step timings to `acceptance-results.json`. Install its tools with `npm i -D @playwright/test` and `npx playwright install chromium`; run it with `npm run acceptance`. Only the verifier writes it. The plugin's `verifier-guard` hook lets the verifier's file tools write only `acceptance/` in a linked worktree (any of them: a file write doesn't say which ticket it's for) and the evidence folders (`<notesDir>/runs/<run>/evidence/`) in the main checkout; the implementer guard keeps the implementer's file tools out of both. Since Bash and PowerShell can write anything, the stop gates also check the result: a SubagentStart hook records each checkout as the agent starts, and the verifier is sent back if anything outside `acceptance/` changed in its ticket worktree (it ends its report with `WORKTREE: <path>`), the implementer if it changed `acceptance/` or its ticket's evidence (the main checkout is judged too). When a gate can't tell (no start record, files that already had uncommitted changes, the bounce budget used up), it lets the agent stop loudly: an entry in `<notesDir>/runs/scope-warnings.md`, which the orchestrator reads after every run, and a message to you. `npm test` runs the helper for real when `@playwright/test` resolves from the repo or from `ORCH_KIT_PLAYWRIGHT_DIR`.
+>
 > Skills for understanding code and writing about it: `/how`, `/why`, `/teach`, `/blast-radius`, `/technical-writing` and `/unslop`, plus `/principles`, an index of 24 engineering principles that the agents carry (each is also a `principle-*` skill). `orchestrator-kit-log-decision` appends a row to a ticket's decision log. These are adapted from Cursor's pstack plugin (MIT); see [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES).
 
 ```
@@ -88,7 +90,8 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
   "worktreeSetup": ["npm ci"],
   "ticketPattern": "^[a-z][a-z0-9]*-\\d+$",
   "branchPrefix": "feat/",
-  "conflictingPlugins": ["superpowers@claude-plugins-official"]
+  "conflictingPlugins": ["superpowers@claude-plugins-official"],
+  "acceptance": true
 }
 ```
 
@@ -107,6 +110,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 | `ticketPattern` | non-empty string (a regular expression) | Ticket keys, matched lowercased; also the worktree folder name. |
 | `branchPrefix` | string | Ticket branches are `<branchPrefix><ticket>-<slug>`. |
 | `conflictingPlugins` | list of non-empty strings | Plugins with their own workflow that repo setup (the plugin's `/kit-init`) switches off for the repo. Default: `["superpowers@claude-plugins-official"]`. The legacy install ignores it. |
+| `acceptance` | true/false | `true`: the repo has the acceptance library (`acceptance/`), so the plugin's doctor fails without it or without Playwright. Default `false` (the doctor only warns); the plugin's `/kit-init` writes `true`. The legacy install ignores it. |
 
 ## Parallel tickets
 

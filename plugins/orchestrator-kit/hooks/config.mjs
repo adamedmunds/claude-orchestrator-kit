@@ -18,6 +18,11 @@ import { inside, samePath } from "./worktrees.mjs";
 export const PLUGIN = "orchestrator-kit";
 export const ORCHESTRATOR = `${PLUGIN}:orchestrator`;
 export const IMPLEMENTER = `${PLUGIN}:implementer`;
+export const VERIFIER = `${PLUGIN}:verifier`;
+
+// The acceptance library's folder, at the root of every checkout (the main
+// checkout and each ticket worktree). Only the verifier writes it.
+export const ACCEPTANCE_DIR = "acceptance";
 
 // The config file, relative to the project root.
 export const CONFIG_FILE = path.join(".claude", "orchestrator-kit.json");
@@ -115,6 +120,10 @@ export const DEFAULTS = {
   // review loops) that pull the orchestrator off the kit's flow; repo setup
   // switches them off for the repo (enabledPlugins: false).
   conflictingPlugins: ["superpowers@claude-plugins-official"],
+  // true: the repo has the acceptance library (acceptance/, added by repo
+  // setup), and the doctor fails without it. Configs from before it existed
+  // lack the key, so the default is false (the doctor only warns).
+  acceptance: false,
 };
 
 export function projectRoot(input) {
@@ -181,6 +190,7 @@ const TYPES = {
   ticketPattern: [isText, "a non-empty string (a regular expression)"],
   branchPrefix: [(v) => typeof v === "string", "a string"],
   conflictingPlugins: [listOf(isText), "a list of plugin names (non-empty strings, like \"name@marketplace\")"],
+  acceptance: [(v) => typeof v === "boolean", "true or false"],
 };
 
 // A short spelling of a bad value for the error message.

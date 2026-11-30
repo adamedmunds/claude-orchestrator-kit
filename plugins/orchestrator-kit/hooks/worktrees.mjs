@@ -55,7 +55,7 @@ function why(r) {
 //     128: 128 is git's code for any fatal error (a bad line in .git/config,
 //     a config file being rewritten, out of memory), not only "not a repo".
 // git runs with LC_ALL/LANGUAGE=C so that message is never translated.
-function git(args, cwd) {
+export function git(args, cwd) {
   if (cwd && !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return null;
   const r = spawnRetry("git", args, {
     cwd,
@@ -107,4 +107,48 @@ export function inside(dir, target) {
   if (!dir) return false;
   const r = path.relative(path.resolve(dir), path.resolve(target));
   return r !== "" && !r.startsWith("..") && !path.isAbsolute(r); // isAbsolute: another drive
+}
+
+// --- where a tool's file path really points (the guards) --------------------
+
+// A path as a tool gave it, made comparable: on Windows the \\?\ and \\.\
+// prefixes are dropped (\\?\C:\x -> C:\x, \\?\UNC\host\share -> \\host\share).
+// Null when what's left isn't a drive or UNC path (a device or volume path
+// like \\.\pipe\x or \\?\Volume{...}\x), which can't be placed in a folder.
+export function plainPath(p) {
+  if (process.platform !== "win32") return p;
+  const m = /^[\\/]{2}[?.][\\/]([\s\S]*)$/.exec(p);
+  if (!m) return p;
+  if (/^UNC[\\/]/i.test(m[1])) return `\\\\${m[1].slice(4)}`;
+  if (/^[a-zA-Z]:([\\/]|$)/.test(m[1])) return m[1];
+  return null;
+}
+
+// `p` with links resolved: the real path of its deepest folder that exists,
+// plus the rest as given. A junction or symlink on the way (or a different
+// spelling of the same folder: case, 8.3 names, trailing dots) comes out as
+// the folder it really is.
+export function realPath(p) {
+  let head = path.resolve(p);
+  const rest = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(head), ...rest);
+    } catch {
+      const up = path.dirname(head);
+      if (up === head) return path.resolve(p);
+      rest.unshift(path.basename(head));
+      head = up;
+    }
+  }
+}
+
+// Whether `abs` (a real path) is evidence: <runs>/<run>/evidence/<file...>,
+// where `runs` is <main checkout>/<notesDir>/runs. Case-insensitive on Windows.
+export function isEvidence(main, notesDir, abs) {
+  const runs = realPath(path.join(main, notesDir, "runs"));
+  if (!inside(runs, abs)) return false;
+  const parts = path.relative(runs, abs).split(path.sep);
+  const evidence = process.platform === "win32" ? parts[1]?.toLowerCase() : parts[1];
+  return parts.length >= 3 && evidence === "evidence";
 }
