@@ -506,6 +506,8 @@ describe("hooks/hooks.json", () => {
     );
     // New since: the verifier guard, after the other file guards.
     moved.PreToolUse[0].hooks.push({ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/verifier-guard.mjs"', timeout: 10, onFailure: "block" });
+    // Changed since: the command guard may ask gh about a branch's open PR (the PR gates).
+    moved.PreToolUse[1].hooks[0].timeout = 30;
     // New since: the start record and the verifier's stop gate.
     const added = ["SubagentStart", "SubagentStop"].map((e) => [e, hooks[e].filter((g) => !JSON.stringify(g).includes("implementer-stop.mjs"))]);
     for (const [event, groups] of added) assert.equal(groups.length, 1, event);

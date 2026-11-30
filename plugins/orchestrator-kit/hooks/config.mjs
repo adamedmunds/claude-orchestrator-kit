@@ -129,6 +129,9 @@ export const DEFAULTS = {
   // page to share with teammates (work repos). Configs from before it
   // existed lack the key, so the default is "local".
   proofPages: "local",
+  // PRs opened before the PR gates (recorded by /kit-migrate): pushes to
+  // their branches aren't gated on evidence. Each { "number": 12, "branch": "feat/abc-12-x" }.
+  legacyPrs: [],
 };
 
 export function projectRoot(input) {
@@ -197,6 +200,10 @@ const TYPES = {
   conflictingPlugins: [listOf(isText), "a list of plugin names (non-empty strings, like \"name@marketplace\")"],
   acceptance: [(v) => typeof v === "boolean", "true or false"],
   proofPages: [(v) => v === "local" || v === "publish", '"local" or "publish"'],
+  legacyPrs: [
+    listOf((p) => isObject(p) && Number.isInteger(p.number) && p.number > 0 && isText(p.branch) && Object.keys(p).every((k) => k === "number" || k === "branch")),
+    'a list of PRs, each { "number": 12, "branch": "feat/abc-12-x" }',
+  ],
 };
 
 // A short spelling of a bad value for the error message.

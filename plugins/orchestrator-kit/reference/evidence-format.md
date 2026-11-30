@@ -197,4 +197,6 @@ The last run of the whole acceptance library, with failures outside this ticket'
 
 It lists everything that falls short, not just the first.
 
-The file can't show that its checklist is the whole of the brief's: an item left out is simply missing. The PR gates (build phase 8) also compare the checklist ids against the ticket's brief.
+The file can't show that its checklist is the whole of the brief's: an item left out is simply missing. So the PR gates (the command guard) also compare the checklist ids against the ticket's brief (`<notes folder>/runs/<ticket>-<slug>/brief.md`, the list under its `Done checklist` heading).
+
+The gates add two rules of their own. **Opening a PR** (`gh pr create`) needs the whole library to have run at `<head>` itself, and origin's copy of the branch to be at `<head>`. **Pushing to a branch with an open PR** accepts a library run at `<head>` or a commit before it on the branch (owner's decision, 2026-11-30: a review fix needn't re-run the whole library). Both quote the text they take from this file in their messages, since an agent wrote it. `ready` checks neither.

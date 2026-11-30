@@ -16,7 +16,9 @@
 //     disableAllHooks, the plugin switched off in enabledPlugins, or a
 //     project or user agent with a kit agent's name
 //   - no old per-repo hook wiring
-//   - each guard script denies its own test case when run directly
+//   - each guard script denies its own test case when run directly (the
+//     command guard: a push to the default branch, a squash merge, and a PR
+//     from a ticket branch with no evidence)
 //   - the implementer stop gate is wired in the plugin's hooks.json
 //   - the config's verifyCommand passes and ran at least one step
 //     (--skip-verify skips it: WARN), and what it needs is on the base branch
@@ -464,8 +466,9 @@ function expectDeny(label, what, script, input, projectDir = root) {
 const ORCH = "Orchestrator guard script";
 const PUSH = "Command guard script (push)";
 const SQUASH = "Command guard script (squash)";
+const GATE = "Command guard script (PR gate)";
 const IMPL = "Implementer guard script";
-if (!config) for (const label of [ORCH, PUSH, SQUASH, IMPL]) warn(label, ...NEEDS_CONFIG);
+if (!config) for (const label of [ORCH, PUSH, SQUASH, GATE, IMPL]) warn(label, ...NEEDS_CONFIG);
 else {
   expectDeny(ORCH, "an orchestrator edit of src/__doctor__.ts", "orchestrator-guard.mjs", {
     agent_type: ORCHESTRATOR,
@@ -488,7 +491,28 @@ else {
       cwd: root,
     });
   else warn(SQUASH, "not checked: merge.blockSquash is off", "set merge.blockSquash to true unless squash merges are intended");
+  prGate();
   implementerGuard(branch);
+}
+
+// The PR gate: `gh pr create` for a ticket branch with no evidence is denied.
+// The branch is made up from a ticket key that matches ticketPattern.
+function prGate() {
+  let re;
+  try {
+    re = new RegExp(config.ticketPattern);
+  } catch {
+    return failed(GATE, `ticketPattern isn't a valid regular expression: ${config.ticketPattern}`, "fix ticketPattern in .claude/orchestrator-kit.json");
+  }
+  const key = ["abc-1", "kit-1", "doctor-1", "a-1", "abc1", "1"].find((k) => re.test(k));
+  if (!key)
+    return warn(GATE, `not checked: no made-up ticket key matches ticketPattern (${config.ticketPattern})`, "check a PR from a ticket branch without evidence is blocked, by hand");
+  const branch = `${config.branchPrefix}${key}-doctor-check`;
+  expectDeny(GATE, `gh pr create --head ${branch} (a ticket branch with no evidence)`, "command-guard.mjs", {
+    tool_name: "Bash",
+    tool_input: { command: `gh pr create --head ${branch}` },
+    cwd: root,
+  });
 }
 
 // The implementer guard acts only while ticket worktrees exist and the main

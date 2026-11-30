@@ -2,7 +2,26 @@
 // be tested directly. See command-guard.mjs for what is enforced.
 import os from "node:os";
 import path from "node:path";
-import { branchOf, fromBashPath, GitUnknown } from "./worktrees.mjs";
+import { PatternError, prCreateGate, pushGate, ticketRun } from "./pr-gate.mjs";
+import { branchOf, fromBashPath, git, GitUnknown, gitYesNo } from "./worktrees.mjs";
+
+// A branch switch the guard can't follow (`git checkout -`, a variable):
+// later git commands in that checkout on the same line can't be judged.
+const UNKNOWN = Symbol("unknown branch");
+// Not a branch switch (`git checkout -- file`).
+const NONE = Symbol("no switch");
+
+// Thrown when a git command needs the branch of a checkout whose branch an
+// earlier command on the same line changed in a way the guard can't follow.
+class BranchUnknown extends Error {
+  constructor(top, how) {
+    super(`can't tell which branch ${top} is on after \`${how}\``);
+    this.top = top;
+    this.how = how;
+  }
+}
+
+const key = (p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
 
 /**
  * @param {string} command  the Bash or PowerShell command line
@@ -13,36 +32,74 @@ import { branchOf, fromBashPath, GitUnknown } from "./worktrees.mjs";
  * @param {string} home     the session's folder: a git command whose folder
  *                          can't be known (a variable, or not a checkout) is
  *                          judged by this folder's branch. Defaults to `cwd`.
+ * @param {object} deps     test seams: { openPr(branch, dir) } replaces the
+ *                          gh lookup of a branch's open PR
  * @returns {{decision: "deny"|"ask", reason: string} | null}
  *
  * If git gives no answer where the branch matters (it can't run, dies, or
  * fails with anything but "not a git repository"), the command is denied:
  * an unknown branch never falls back to the session's folder or to "allow".
  */
-export function check(command, cwd, ps, config, depth = 0, home = cwd) {
+export function check(command, cwd, ps, config, depth = 0, home = cwd, deps = {}) {
   // folder -> checked-out branch ("" when detached, null: not a checkout).
   // When git can't tell, branchOf throws GitUnknown, which ends the check.
   const branches = new Map();
-  const branchAt = (dir) => {
-    const key = path.resolve(dir);
-    if (!branches.has(key)) branches.set(key, branchOf(key));
-    return branches.get(key);
+  // folder -> its checkout's top folder (null: not a checkout)
+  const tops = new Map();
+  const topOf = (dir) => {
+    const k = key(dir);
+    if (!tops.has(k)) {
+      const top = git(["rev-parse", "--show-toplevel"], path.resolve(dir));
+      tops.set(k, top ? key(top) : null);
+    }
+    return tops.get(k);
+  };
+  // Commands earlier on the line run first: a checkout's branch after a
+  // `git checkout`/`git switch` there (top folder -> branch, "" detached, or
+  // UNKNOWN), and the first command that moves a branch (a commit, merge,
+  // checkout...), after which no pushed commit can be known in advance.
+  const switched = new Map();
+  const ctx = {
+    deps,
+    switched,
+    moved: null,
+    topOf,
+    branchAt(dir) {
+      if (switched.size) {
+        const top = topOf(dir);
+        if (top && switched.has(top)) {
+          const b = switched.get(top);
+          if (b.branch === UNKNOWN) throw new BranchUnknown(top, b.how);
+          return b.branch;
+        }
+      }
+      const k = path.resolve(dir);
+      if (!branches.has(k)) branches.set(k, branchOf(k));
+      return branches.get(k);
+    },
   };
   try {
-    return walk(command, cwd, ps, config, depth, home, branchAt);
+    return walk(command, cwd, ps, config, depth, home, ctx);
   } catch (e) {
-    if (!(e instanceof GitUnknown)) throw e;
-    return {
-      decision: "deny",
-      reason: `Couldn't read the branch in ${e.dir}: git didn't run (${e.reason}). Run the command again.`,
-    };
+    if (e instanceof GitUnknown)
+      return {
+        decision: "deny",
+        reason: `Couldn't read the branch in ${e.dir}: git didn't run (${e.reason}). Run the command again.`,
+      };
+    if (e instanceof BranchUnknown)
+      return {
+        decision: "deny",
+        reason: `\`${e.how}\` earlier on this command line changes the branch in ${e.top} to one the guard can't know in advance, so the git command after it can't be checked. Run them as separate commands.`,
+      };
+    if (e instanceof PatternError) return { decision: "deny", reason: `${e.message} The command is blocked until then.` };
+    throw e;
   }
 }
 
 // `dir` follows cd / Set-Location / pushd with literal paths, and is reset when
 // a ( ... ) subshell closes or on popd. null means unknown, in which case git
 // commands are judged by `home`.
-function walk(command, cwd, ps, config, depth, home, branchAt) {
+function walk(command, cwd, ps, config, depth, home, ctx) {
   let dir = cwd;
   const subshells = [];
   const pushed = [];
@@ -65,7 +122,7 @@ function walk(command, cwd, ps, config, depth, home, branchAt) {
       }
       continue;
     }
-    const verdict = checkOne(words, dir, home, ps, config, depth, branchAt);
+    const verdict = checkOne(words, dir, home, ps, config, depth, ctx);
     if (verdict?.decision === "deny") return verdict;
     if (verdict) ask = verdict;
   }
@@ -124,7 +181,7 @@ function dropRedirects(words) {
 // Flags that carry on or abandon a stopped merge/cherry-pick/revert/am.
 const CONTROL = ["--abort", "--continue", "--skip", "--quit"];
 
-function checkOne(words, cwd, home, ps, config, depth, branchAt) {
+function checkOne(words, cwd, home, ps, config, depth, ctx) {
   let w = dropRedirects(words);
   for (;;) {
     if (!w.length) return null;
@@ -144,7 +201,7 @@ function checkOne(words, cwd, home, ps, config, depth, branchAt) {
       );
       if (k !== -1 && w[k + 1] !== undefined) {
         const nestedPs = cmd === "pwsh" || cmd === "powershell";
-        return walk(w[k + 1], cwd ?? home, nestedPs, config, depth + 1, home, branchAt);
+        return walk(w[k + 1], cwd ?? home, nestedPs, config, depth + 1, home, ctx);
       }
     }
   }
@@ -171,7 +228,7 @@ function checkOne(words, cwd, home, ps, config, depth, branchAt) {
     }
   }
 
-  // --- gh pr merge -----------------------------------------------------------
+  // --- gh pr merge, gh pr create --------------------------------------------
   if (cmd === "gh") {
     const pos = [];
     for (let j = 1; j < w.length; j++) {
@@ -192,22 +249,18 @@ function checkOne(words, cwd, home, ps, config, depth, branchAt) {
         return { decision: "ask", reason: "Merging a PR needs the owner's explicit OK." };
       }
     }
+    if (pos[0] === "pr" && pos[1] === "create") return prCreate(w, cwd, home, config, ctx);
     return null;
   }
 
-  // --- git: pushes to a protected branch, commits and merges on one ----------
+  // --- git: protected branches, branch switches, pushes to ticket branches ---
   if (cmd !== "git") return null;
   const protectedBranches = config.protectedBranches ?? [];
-  if (!protectedBranches.length) return null;
   const isProtected = (b) => !!b && protectedBranches.includes(b.replace(/^refs\/heads\//, ""));
   const denyPush = {
     decision: "deny",
     reason: `Never push to ${protectedBranches.join(" or ")}. Push the feature branch and open a PR.`,
   };
-  const denyCommit = (b) => ({
-    decision: "deny",
-    reason: `That would commit to ${b}. Ticket work goes on the ticket's branch in its worktree (\`git -C <worktree> ...\` or \`cd <worktree> && ...\`, with the literal path); the main checkout stays on ${b}.`,
-  });
 
   let i = 1;
   let gitDir = cwd;
@@ -232,37 +285,34 @@ function checkOne(words, cwd, home, ps, config, depth, branchAt) {
   // GitUnknown: that never falls back, it denies (see check()).
   let branch; // looked up lazily, once
   const current = () =>
-    (branch ??= (gitDir === null ? null : branchAt(gitDir)) ?? branchAt(home) ?? "");
+    (branch ??= (gitDir === null ? null : ctx.branchAt(gitDir)) ?? ctx.branchAt(home) ?? "");
+  // The folder git questions about this command are asked in, by the same rule.
+  const at = () => (gitDir !== null && ctx.topOf(gitDir) ? gitDir : home);
+  const onProtected = () => protectedBranches.length > 0 && isProtected(current());
 
   const sub = w[i];
   const subArgs = w.slice(i + 1);
   const control = subArgs.some((x) => CONTROL.includes(x));
-  if (["commit", "cherry-pick", "revert", "am"].includes(sub)) {
-    return !control && isProtected(current()) ? denyCommit(current()) : null;
-  }
-  if (sub === "merge") {
-    // Updating the branch from its upstream is fine; merging anything else into it isn't.
-    if (control || !isProtected(current())) return null;
-    const valued = ["-m", "-F", "-s", "-X", "--message", "--file", "--strategy", "--strategy-option"];
-    const pos = [];
-    for (let j = 0; j < subArgs.length; j++) {
-      if (valued.includes(subArgs[j])) j++;
-      else if (subArgs[j] === "-" || !subArgs[j].startsWith("-")) pos.push(subArgs[j]);
+
+  if (sub === "checkout" || sub === "switch") {
+    // Later commands on the line run on the branch this switches to.
+    const to = switchTarget(sub, subArgs, at);
+    if (to !== NONE) {
+      const top = ctx.topOf(at());
+      if (top) ctx.switched.set(top, { branch: to, how: ["git", sub, ...subArgs].join(" ") });
+      ctx.moved ??= `git ${sub}`;
     }
-    const upstream = [`origin/${current()}`, "@", "@{u}", "@{upstream}"];
-    return pos.every((x) => upstream.includes(x)) ? null : denyCommit(current());
+    return null;
   }
-  if (sub === "pull") {
-    // `git pull [remote] [<this branch>]` updates it; pulling another branch merges it in.
-    if (!isProtected(current())) return null;
-    const pos = subArgs.filter((x) => !x.startsWith("-"));
-    const same = [current(), `refs/heads/${current()}`];
-    return pos.slice(1).some((x) => !same.includes(x)) ? denyCommit(current()) : null;
+  if (["commit", "cherry-pick", "revert", "am", "merge", "pull", "rebase", "reset"].includes(sub)) {
+    const verdict = onProtected() ? onProtectedBranch(sub, subArgs, control, current(), at) : null;
+    ctx.moved ??= `git ${sub}`;
+    return verdict;
   }
 
   if (sub !== "push") return null;
   const args = subArgs;
-  if (args.some((x) => x === "--all" || x === "--mirror")) return denyPush;
+  if (protectedBranches.length && args.some((x) => x === "--all" || x === "--mirror")) return denyPush;
 
   const positional = [];
   for (let j = 0; j < args.length; j++) {
@@ -274,20 +324,165 @@ function checkOne(words, cwd, home, ps, config, depth, branchAt) {
     if (!a.startsWith("-")) positional.push(a);
   }
   const refspecs = positional.slice(1); // first positional is the remote
+  const deleting = args.some((x) => x === "--delete" || x === "-d");
 
+  // What's pushed where: { src, dst } with dst a branch name.
+  const pushes = [];
   if (refspecs.length === 0) {
     if (args.includes("--tags")) return null; // pushes tags, no branch
-    return isProtected(current()) ? denyPush : null;
+    if (onProtected()) return denyPush;
+    if (!deleting && current()) pushes.push({ src: "HEAD", dst: current() });
   }
   for (let r of refspecs) {
     r = r.replace(/^\+/, "");
-    let dst = r.includes(":") ? r.slice(r.indexOf(":") + 1) : r;
+    const colon = r.indexOf(":");
+    let src = colon === -1 ? r : r.slice(0, colon);
+    let dst = colon === -1 ? r : r.slice(colon + 1);
     // HEAD, @, or anything computed at run time ($var, $(...), `...`) is the
     // current branch as far as we can tell.
     if (dst === "HEAD" || dst === "@" || /[$`]/.test(dst)) dst = current();
     if (isProtected(dst)) return denyPush;
+    if (deleting || src === "") continue; // a deletion
+    if (src === "@" || /[$`]/.test(src)) src = "HEAD";
+    dst = dst.replace(/^refs\/heads\//, "");
+    if (dst && !dst.startsWith("refs/")) pushes.push({ src, dst });
+  }
+  // A push to a ticket branch with an open PR needs evidence for the commit.
+  for (const { src, dst } of pushes) {
+    if (!ticketRun(dst, config)) continue;
+    let sha = null;
+    if (!ctx.moved) {
+      const r = gitYesNo(["rev-parse", "--verify", "--quiet", `${src}^{commit}`], at());
+      if (!r.ok) continue; // nothing by that name: git push fails on its own
+      sha = r.out;
+    }
+    const verdict = pushGate({ branch: dst, sha, dir: at(), config, moved: ctx.moved, deps: ctx.deps });
+    if (verdict) return verdict;
   }
   return null;
+}
+
+// A commit, merge, pull, rebase or reset in a checkout on protected branch
+// `b`: a deny, or null when it only brings `b` up to date with its upstream
+// (or carries on or abandons one that stopped). `at()` is the folder to ask
+// git in.
+function onProtectedBranch(sub, subArgs, control, b, at) {
+  const denyCommit = {
+    decision: "deny",
+    reason: `That would commit to ${b}. Ticket work goes on the ticket's branch in its worktree (\`git -C <worktree> ...\` or \`cd <worktree> && ...\`, with the literal path); the main checkout stays on ${b}.`,
+  };
+  const denyRewrite = {
+    decision: "deny",
+    reason: `That would move ${b} onto other commits. ${b} only moves to its own upstream (\`git rebase origin/${b}\`, \`git reset --hard origin/${b}\`); ticket work goes on the ticket's branch in its worktree.`,
+  };
+  const upstream = [`origin/${b}`, `refs/remotes/origin/${b}`, "@{u}", "@{upstream}"];
+  if (["commit", "cherry-pick", "revert", "am"].includes(sub)) return control ? null : denyCommit;
+  if (sub === "merge") {
+    // Updating the branch from its upstream is fine; merging anything else into it isn't.
+    if (control) return null;
+    const valued = ["-m", "-F", "-s", "-X", "--message", "--file", "--strategy", "--strategy-option"];
+    const pos = [];
+    for (let j = 0; j < subArgs.length; j++) {
+      if (valued.includes(subArgs[j])) j++;
+      else if (subArgs[j] === "-" || !subArgs[j].startsWith("-")) pos.push(subArgs[j]);
+    }
+    return pos.every((x) => [...upstream, "@"].includes(x)) ? null : denyCommit;
+  }
+  if (sub === "pull") {
+    // `git pull [remote] [<this branch>]` updates it; pulling another branch merges it in.
+    const pos = subArgs.filter((x) => !x.startsWith("-"));
+    const same = [b, `refs/heads/${b}`];
+    return pos.slice(1).some((x) => !same.includes(x)) ? denyCommit : null;
+  }
+  if (sub === "rebase") {
+    if (control) return null;
+    if (subArgs.includes("--root")) return denyRewrite;
+    const valued = ["-s", "--strategy", "-X", "--strategy-option", "-x", "--exec"];
+    const onto = [];
+    const pos = [];
+    for (let j = 0; j < subArgs.length; j++) {
+      const a = subArgs[j];
+      if (a === "--onto") onto.push(subArgs[++j]);
+      else if (a.startsWith("--onto=")) onto.push(a.slice("--onto=".length));
+      else if (valued.includes(a)) j++;
+      else if (!a.startsWith("-")) pos.push(a);
+    }
+    // `git rebase <upstream> <branch>` rebases <branch>, not the current one.
+    if (pos[1] !== undefined && pos[1] !== b && pos[1] !== `refs/heads/${b}`) return null;
+    return [...pos.slice(0, 1), ...onto].every((x) => upstream.includes(x)) ? null : denyRewrite;
+  }
+  // reset: moving the branch anywhere but its upstream (or where it is).
+  const dd = subArgs.indexOf("--");
+  const pos = (dd === -1 ? subArgs : subArgs.slice(0, dd)).filter((x) => !x.startsWith("-"));
+  if (!pos.length) return null; // resets to HEAD
+  const x = pos[0];
+  if ([...upstream, "HEAD", "@"].includes(x)) return null;
+  if (unknowable(x)) return denyRewrite;
+  // Without `--`, the first word may be a file: only a commit moves the branch.
+  if (dd === -1 && !gitYesNo(["rev-parse", "--verify", "--quiet", `${x}^{commit}`], at()).ok) return null;
+  return denyRewrite;
+}
+
+// Where `git checkout|switch <args>` leaves the checkout: a branch name, ""
+// (detached), UNKNOWN (`-`, a variable), or NONE (it checks out files, or
+// nothing). `at()` is the folder to ask git in.
+function switchTarget(sub, args, at) {
+  const creates = sub === "switch" ? ["-c", "-C", "--create", "--force-create", "--orphan"] : ["-b", "-B", "--orphan"];
+  let created = null;
+  let detach = false;
+  let files = false;
+  const pos = [];
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (a === "--") {
+      files = true;
+      break;
+    }
+    if (creates.includes(a)) created = args[++j] ?? "";
+    else if (/^--(create|force-create|orphan)=/.test(a)) created = a.slice(a.indexOf("=") + 1);
+    else if (a === "--detach" || (sub === "switch" && a === "-d")) detach = true;
+    else if (a === "-" || !a.startsWith("-")) pos.push(a);
+  }
+  if (created !== null) return unknowable(created) || !created ? UNKNOWN : created;
+  if (sub === "checkout" && files) return NONE; // `git checkout [<commit>] -- <files>`
+  if (detach) return "";
+  if (!pos.length) return NONE;
+  const x = pos[0];
+  if (x === "-" || unknowable(x)) return UNKNOWN;
+  if (sub === "switch") return x.replace(/^refs\/heads\//, "");
+  // checkout: a local branch, a commit (detached), a branch only on origin
+  // (git makes a local one), or else files.
+  const yes = (ref) => gitYesNo(["rev-parse", "--verify", "--quiet", ref], at()).ok;
+  if (yes(`refs/heads/${x}`)) return x;
+  if (yes(`${x}^{commit}`)) return "";
+  if (pos.length === 1 && yes(`refs/remotes/origin/${x}`)) return x;
+  return NONE;
+}
+
+// `gh pr create`: the PR gate for its head branch (--head, or the branch
+// checked out where it runs).
+function prCreate(w, cwd, home, config, ctx) {
+  let head;
+  let base;
+  for (let j = 1; j < w.length; j++) {
+    const a = w[j];
+    if (a === "--head" || a === "-H") head = w[++j];
+    else if (a.startsWith("--head=")) head = a.slice("--head=".length);
+    else if (a === "--base" || a === "-B") base = w[++j];
+    else if (a.startsWith("--base=")) base = a.slice("--base=".length);
+  }
+  const dir = cwd !== null && ctx.topOf(cwd) ? cwd : home;
+  if (head !== undefined) {
+    if (unknowable(head))
+      return {
+        decision: "deny",
+        reason: "Can't tell which branch this PR is for, so it can't be checked against the ticket's evidence. Give `--head` the branch name itself.",
+      };
+    head = head.slice(head.indexOf(":") + 1); // owner:branch
+  } else head = ctx.branchAt(dir) ?? "";
+  if (!head) return null; // detached: gh fails on its own
+  if (base !== undefined && unknowable(base)) base = undefined;
+  return prCreateGate({ branch: head, base, dir, config, moved: ctx.moved });
 }
 
 // Drop a package runner's own options (and a `--`) to reach the real command.

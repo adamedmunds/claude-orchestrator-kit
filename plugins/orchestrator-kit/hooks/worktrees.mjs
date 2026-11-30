@@ -68,6 +68,23 @@ export function git(args, cwd) {
   throw new GitUnknown(path.resolve(cwd ?? process.cwd()), why(r));
 }
 
+// For git commands that answer yes/no by their exit (rev-parse --verify
+// --quiet, merge-base --is-ancestor): { ok, out }, ok being exit 0 and out
+// its output (trimmed). Exit 1 is a plain "no". Anything else (git didn't
+// start, died, exited 128 or more, or `cwd` isn't a folder) throws
+// GitUnknown: the guards never read that as a "no".
+export function gitYesNo(args, cwd) {
+  if (cwd && !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
+    throw new GitUnknown(path.resolve(cwd), "the folder doesn't exist");
+  const r = spawnRetry("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" },
+  });
+  if (!r.error && (r.status === 0 || r.status === 1)) return { ok: r.status === 0, out: r.stdout.trim() };
+  throw new GitUnknown(path.resolve(cwd ?? process.cwd()), why(r));
+}
+
 // Absolute path of the main checkout, from any folder inside the repo or one
 // of its worktrees. Null outside a git repo; throws GitUnknown if git can't tell.
 export function mainRoot(from) {
