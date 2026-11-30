@@ -95,7 +95,7 @@ function git(args, cwd) {
 
 // An item id as written in a step's label or the draft, for comparing:
 // "AC 2", "ac2" and "AC-2" are the same item.
-const idKey = (s) => String(s).replace(/[\s-]+/g, "").toLowerCase();
+export const idKey = (s) => String(s).replace(/[\s-]+/g, "").toLowerCase();
 // The item id a step label claims: the text before its first colon, when it
 // looks like an id (letters then a number: "AC 2", "AC2", "R3.1"). null when
 // the step names no item.
@@ -121,7 +121,7 @@ function stableName(spec, titlePath) {
 }
 
 // Every acceptance-results.json under `dir`.
-function findResults(dir) {
+export function findResults(dir) {
   const found = [];
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
