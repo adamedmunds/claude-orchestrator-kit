@@ -1197,6 +1197,11 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
     ["conflictingPlugins", "superpowers@claude-plugins-official"],
     ["conflictingPlugins", [""]],
     ["conflictingPlugins", null],
+    ["proofPages", "Publish"],
+    ["proofPages", "artifact"],
+    ["proofPages", ""],
+    ["proofPages", true],
+    ["proofPages", null],
   ];
   let k = 0;
   for (const [key, value] of wrong)
@@ -1220,6 +1225,12 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
     assert.deepEqual(Object.keys(example).sort(), Object.keys(DEFAULTS).sort());
     const d = withConfig("readme-example", example);
     assert.doesNotThrow(() => loadConfig(d));
+  });
+  test("loadConfig: proofPages is local or publish; a config without it means local", () => {
+    assert.equal(DEFAULTS.proofPages, "local");
+    assert.equal(loadConfig(withConfig("proof-none", { notesDir: "docs/agents/" })).proofPages, "local");
+    for (const v of ["local", "publish"]) assert.equal(loadConfig(withConfig(`proof-${v}`, { proofPages: v })).proofPages, v);
+    assert.throws(() => loadConfig(withConfig("proof-bad", { proofPages: "Publish" })), /`proofPages` must be "local" or "publish", not "Publish"/);
   });
   test("loadConfig: worktreesDir outside the checkout is rejected with a clear message, inside is fine", () => {
     assert.throws(() => loadConfig(withConfig("wtdir-out", { worktreesDir: "../wts/" })), /`worktreesDir` must be a folder inside the main checkout.*not "\.\.\/wts\/"/);

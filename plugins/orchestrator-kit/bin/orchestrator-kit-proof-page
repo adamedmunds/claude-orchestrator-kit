@@ -1,0 +1,6 @@
+#!/bin/sh
+# Writes a ticket's proof page from its evidence.json (scripts/proof-page.mjs):
+#   orchestrator-kit-proof-page <evidence.json> [--out <file>] [--files-json]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-proof-page.cmd instead.
+exec node "$(dirname "$0")/../scripts/proof-page.mjs" "$@"

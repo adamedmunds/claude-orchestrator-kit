@@ -1,0 +1,6 @@
+#!/bin/sh
+# Prints a ticket's PR body from its evidence.json (scripts/pr-body.mjs):
+#   orchestrator-kit-pr-body <evidence.json> [--page <url-or-path>] [--out <file>]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-pr-body.cmd instead.
+exec node "$(dirname "$0")/../scripts/pr-body.mjs" "$@"

@@ -88,7 +88,7 @@ export function changes(before, after) {
 // @playwright/test when it resolves from the repo, or from the folder named by
 // ORCH_KIT_PLAYWRIGHT_DIR (one with node_modules/@playwright/test and its
 // Chromium installed); otherwise they're skipped, saying why. Returns where
-// @playwright/test is ({ cli, nodeModules }) or why it can't run ({ skip }).
+// @playwright/test is ({ cli, nodeModules, entry }) or why it can't run ({ skip }).
 export function findPlaywright() {
   const from = [kit, process.env.ORCH_KIT_PLAYWRIGHT_DIR].filter(Boolean);
   for (const dir of from) {
@@ -114,7 +114,7 @@ export function findPlaywright() {
     );
     const exe = probe.status === 0 ? probe.stdout.trim() : "";
     if (!exe || !fs.existsSync(exe)) return { skip: `@playwright/test is in ${dir}, but its Chromium isn't installed (npx playwright install chromium)` };
-    return { cli: path.join(pkgDir, "cli.js"), nodeModules: path.dirname(path.dirname(pkgDir)) };
+    return { cli: path.join(pkgDir, "cli.js"), nodeModules: path.dirname(path.dirname(pkgDir)), entry };
   }
   return {
     skip: "needs @playwright/test, which this repo doesn't install: set ORCH_KIT_PLAYWRIGHT_DIR to a folder that has it (and its Chromium) to run it",
