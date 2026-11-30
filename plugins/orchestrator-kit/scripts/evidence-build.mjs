@@ -50,7 +50,7 @@ const posix = (p) => p.split(path.sep).join("/");
 
 // Extensions allowed for copied files, by what they are.
 const VIDEO_EXTS = [".webm"];
-const IMAGE_EXTS = [".png", ".jpg", ".jpeg"];
+export const IMAGE_EXTS = [".png", ".jpg", ".jpeg"];
 
 // What's wrong with `file` as a file to publish with the evidence, or null:
 // it must be a plain file (not a link), inside `inside` when that's given
@@ -177,7 +177,7 @@ export function parseDecisions(text, problems, file = "the decision log") {
 // Checks the draft's shape: required keys there, no keys the draft format
 // doesn't have. The final file is checked against the format afterwards;
 // this catches what the build itself relies on, and typos.
-function checkDraft(draft, problems) {
+export function checkDraft(draft, problems) {
   const p = (where, msg) => problems.push(`draft ${where}: ${msg}`);
   if (!isObj(draft)) return p("(file)", "must be a JSON object");
   const keys = (obj, where, required, optional) => {

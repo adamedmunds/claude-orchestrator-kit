@@ -15,14 +15,19 @@ import { after, before, describe, test } from "node:test";
 import { prReadiness, validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import {
   acceptanceFailures,
+  appProblem,
   checklistDrift,
   draftForBuild,
+  draftProblems,
   failNote,
   findShell,
+  headMovedAt,
   judge,
   keepForVerifier,
   parseArgs,
+  processStart,
   queryFailure,
+  runTree,
   tagPattern,
   testFailures,
 } from "../plugins/orchestrator-kit/scripts/reverify.mjs";
@@ -30,6 +35,22 @@ import { commitAll, findPlaywright, fixtureRepo, git, plugin, runScript, snapsho
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
+// A command that runs far too long: writes its pid to the file it's given,
+// then waits a minute.
+const SLOW = `import fs from "node:fs";
+fs.writeFileSync(process.argv[2], String(process.pid));
+setTimeout(() => {}, 60000);
+`;
+// Whether process `pid` is running.
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+};
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
 // An acceptance-results.json as the kit's helper writes it; steps as [label, status, error?].
 const result = (title, steps, { status, tags = ["@SAMPLE-12"], error } = {}) => ({
@@ -178,21 +199,46 @@ describe("the draft built from, and what's kept for the verifier", () => {
     assert.equal(d.pr, 7);
     assert.deepEqual(draft, before);
   });
-  test("an item for the verifier keeps its status, checkedAt, note and entries, with the new run's acceptance entries", () => {
-    const old = {
-      id: "AC5",
-      text: "five",
-      kind: "web",
-      status: "PASS",
-      checkedAt: A,
-      note: "by hand",
-      evidence: [{ ...cites("x"), startMs: 1 }, { type: "manual", text: "m", takenAt: A }],
-    };
-    const built = { id: "AC5", text: "five", kind: "web", status: "PASS", checkedAt: B, evidence: [{ ...cites("x"), startMs: 2 }, { type: "manual", text: "m", takenAt: A }] };
-    const pass = { id: "AC1", text: "one", kind: "web", status: "PASS", checkedAt: B, evidence: [] };
-    const data = keepForVerifier({ checklist: [pass, built] }, new Map([["AC1", { verdict: "pass" }], ["AC5", { verdict: "verifier" }]]), new Map([["AC5", old]]));
+  test("no screenshot or file is copied in again: `from` is dropped, the path stays", () => {
+    const shot = { type: "screenshot", path: "screenshots/ac1.png", caption: "c", from: "C:/wt/acceptance/.results/x/test-finished-1.png" };
+    const file = { type: "file", path: "files/export.csv", caption: "c", from: "/tmp/export.csv" };
+    const d = draftForBuild({ checklist: [{ id: "AC1", text: "one", kind: "web", status: "PASS", evidence: [shot, file] }] }, new Map(), new Map(), B, new Map());
+    assert.deepEqual(d.checklist[0].evidence, [
+      { type: "screenshot", path: "screenshots/ac1.png", caption: "c" },
+      { type: "file", path: "files/export.csv", caption: "c" },
+    ]);
+  });
+
+  // An item kept for the verifier, as the evidence had it and as the build
+  // made it from the new run.
+  const acc = (title, step, video, startMs) => ({ ...cites(title), step, video, results: video.replace("videos/", "results/").replace(".webm", ".json"), startMs });
+  const keepCase = ({ verdict = "verifier", status = "PASS", shared = false } = {}) => {
+    const old = { id: "AC5", text: "five", kind: "web", status, checkedAt: A, note: "by hand", evidence: [acc("x", "AC 5: x", "videos/x.webm", 1), { type: "manual", text: "m", takenAt: A }] };
+    const built = { ...old, checkedAt: B, note: "new note", evidence: [acc("x", "AC 5: x", "videos/x.webm", 2), { type: "manual", text: "m", takenAt: A }] };
+    const pass = { id: "AC1", text: "one", kind: "web", status: "PASS", checkedAt: B, evidence: [acc(shared ? "x" : "y", "AC 1: y", shared ? "videos/x.webm" : "videos/y.webm", 3)] };
+    const copies = ["videos/x.webm", "results/x.json", "videos/y.webm", "results/y.json"].map((to) => ({ from: `/r/${to}`, to }));
+    return { old, pass, ...keepForVerifier({ checklist: [pass, built] }, copies, new Map([["AC1", { verdict: "pass" }], ["AC5", { verdict }]]), new Map([["AC5", old]])) };
+  };
+  test("an item for the verifier stays exactly as it was, entries included, and the files they point at aren't replaced", () => {
+    const { old, pass, data, copies } = keepCase();
     assert.deepEqual(data.checklist[0], pass);
-    assert.deepEqual(data.checklist[1], { ...old, evidence: [{ ...cites("x"), startMs: 2 }, { type: "manual", text: "m", takenAt: A }] });
+    assert.deepEqual(data.checklist[1], old);
+    assert.deepEqual(copies.map((c) => c.to), ["videos/y.webm", "results/y.json"]);
+  });
+  test("a FAIL the verifier marked stays as it was too, old entries included", () => {
+    const { old, data } = keepCase({ status: "FAIL" });
+    assert.deepEqual(data.checklist[1], old);
+  });
+  test("when another item needs the new run's copy of the same video, the kept entry becomes the new run's, so it matches the file", () => {
+    const { data, copies } = keepCase({ shared: true });
+    assert.equal(data.checklist[1].evidence[0].startMs, 2);
+    assert.deepEqual(data.checklist[1].evidence[1], { type: "manual", text: "m", takenAt: A });
+    assert.deepEqual([data.checklist[1].checkedAt, data.checklist[1].note], [A, "by hand"]);
+    assert.ok(copies.some((c) => c.to === "videos/x.webm"));
+  });
+  test("items that aren't the verifier's are left as built", () => {
+    const { data } = keepCase({ verdict: "pass" });
+    assert.equal(data.checklist[1].checkedAt, B);
   });
   test("a draft whose checklist isn't the evidence's is drift: added, removed, reworded, another kind, newly FAIL", () => {
     const ev = { checklist: [{ id: "AC1", text: "one", kind: "web", status: "PASS" }, { id: "AC2", text: "two", kind: "api", status: "FAIL" }] };
@@ -203,10 +249,98 @@ describe("the draft built from, and what's kept for the verifier", () => {
     assert.match(checklistDrift({ checklist: [{ ...ev.checklist[0], kind: "api" }, ev.checklist[1]] }, ev)[0], /AC1's kind differs/);
     assert.match(checklistDrift({ checklist: [{ ...ev.checklist[0], status: "FAIL" }, ev.checklist[1]] }, ev)[0], /AC1 is FAIL in the draft but PASS/);
   });
+  test("so is any evidence entry the draft gives that evidence.json doesn't have the same: a query's command or expect, a test, a screenshot", () => {
+    const q = { type: "query", command: "q", output: "Damaged item", expect: { equals: "Damaged item" } };
+    const t = { type: "test", file: "test/a.test.mjs", name: "n" };
+    const shot = { type: "screenshot", path: "s/a.png", caption: "c" };
+    const ev = { checklist: [{ id: "AC4", text: "four", kind: "db", status: "PASS", evidence: [{ ...q, output: "Wrong size" }, t, { ...shot, takenAt: A }] }] };
+    const draft = (evidence) => ({ checklist: [{ id: "AC4", text: "four", kind: "db", status: "PASS", evidence }] });
+    // What the build or a re-run adds or drops doesn't count: takenAt, from, a query's output.
+    assert.deepEqual(checklistDrift(draft([q, t, { ...shot, from: "/x/a.png" }]), ev), []);
+    for (const changed of [
+      [{ ...q, command: "echo x > marker; echo Damaged item" }, t, shot],
+      [{ ...q, expect: { contains: ["Damaged"] } }, t, shot],
+      [q, { ...t, name: "other" }, shot],
+      [q, t, { ...shot, path: "s/b.png" }],
+      [q, t],
+      [q, t, shot, { type: "manual", text: "new" }],
+    ])
+      assert.match(checklistDrift(draft(changed), ev)[0] ?? "", /AC4's evidence entries .* differ between the draft and evidence\.json/, JSON.stringify(changed));
+  });
+});
+
+describe("the draft's own checks, before anything runs", () => {
+  const dir = tempDir("orch-kit-reverify-draft-");
+  after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  fs.mkdirSync(path.join(dir, "screenshots"));
+  fs.writeFileSync(path.join(dir, "screenshots", "a.png"), "png");
+  const draft = (items) => ({ ticket: "T-1", title: "t", base: "main", summary: { what: "w", why: "y", scope: "", outOfScope: "", tradeoffs: "" }, checklist: items });
+  const web = (evidence, status = "PASS") => ({ id: "AC1", text: "one", kind: "web", status, evidence });
+  test("a good draft has none", () => assert.deepEqual(draftProblems(draft([web([{ type: "screenshot", path: "screenshots/a.png", caption: "c" }])]), dir), []));
+  test("the build's draft checks (a key the format doesn't have), a status for another kind, a screenshot not in the folder", () => {
+    assert.match(draftProblems({ ...draft([web([])]), extra: 1 }, dir).join("\n"), /extra: isn't a key of the draft format/);
+    assert.match(draftProblems(draft([web([], "OWNER CHECK")]), dir).join("\n"), /a web item's status is PASS or FAIL/);
+    assert.match(draftProblems(draft([{ id: "AC9", text: "o", kind: "owner", status: "PASS" }]), dir).join("\n"), /an? owner item's status is OWNER CHECK or OWNER CONFIRMED/);
+    assert.match(draftProblems(draft([web([{ type: "screenshot", path: "screenshots/b.png", caption: "c", from: "/somewhere/b.png" }])]), dir).join("\n"), /isn't there .*takes no new screenshots/);
+    assert.match(draftProblems(draft([web([{ type: "file", path: "../x.csv", caption: "c" }])]), dir).join("\n"), /isn't a path inside the evidence folder/);
+  });
+});
+
+describe("the app, and stopping what runs too long", () => {
+  test("an app that started in a later second than HEAD last moved is fine; the same second, earlier, or unknown isn't", () => {
+    const at = (s) => new Date(s * 1000 + 999);
+    assert.equal(appProblem({ pid: 9, url: "http://x", started: new Date(1001 * 1000), moved: 1000 }), null);
+    assert.equal(
+      appProblem({ pid: 9, url: "http://x", started: at(1000), moved: 1000 }),
+      "the app at http://x (pid 9) was started before the latest commit; restart it from the worktree, then re-verify",
+    );
+    assert.match(appProblem({ pid: 9, url: "http://x", started: at(900), moved: 1000 }), /was started before the latest commit/);
+    assert.match(appProblem({ pid: 9, url: "http://x", started: null, moved: 1000 }), /isn't running, or its start time can't be read/);
+    assert.match(appProblem({ pid: 9, url: "http://x", started: at(2000), moved: null }), /can't tell when HEAD last moved/);
+  });
+  test("a process's start time is read; a process that has ended has none", () => {
+    const mine = processStart(process.pid);
+    assert.ok(mine && mine.getTime() <= Date.now() && mine.getTime() > Date.now() - 60 * 60 * 1000, String(mine));
+    const gone = spawnSync(process.execPath, ["-e", "0"]).pid;
+    assert.equal(processStart(gone), null);
+  });
+  test("HEAD's last move is read from the worktree's reflog", () => {
+    const dir = tempDir("orch-kit-reverify-reflog-");
+    try {
+      fixtureRepo(dir);
+      const t = headMovedAt(dir);
+      assert.ok(Math.abs(t - Date.now() / 1000) < 120, String(t));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+  test("a command that runs too long is stopped with everything it started", { skip: findShell() ? false : "needs a POSIX sh" }, async () => {
+    const dir = tempDir("orch-kit-reverify-tree-");
+    try {
+      const pidFile = path.join(dir, "child.pid").replace(/\\/g, "/");
+      fs.writeFileSync(path.join(dir, "slow.mjs"), SLOW);
+      const r = await runTree(findShell(), ["-c", `node slow.mjs '${pidFile}'; echo done`], { cwd: dir, timeoutMs: 2000 });
+      assert.equal(r.timedOut, true);
+      const pid = Number(fs.readFileSync(pidFile, "utf8"));
+      assert.ok(pid > 0);
+      await new Promise((res) => setTimeout(res, 500));
+      assert.equal(alive(pid), false, `the shell's child ${pid} is still running`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
 });
 
 describe("arguments", () => {
-  const base = ["--worktree", "w", "--evidence-dir", "e", "--app-url", "http://127.0.0.1:3100"];
+  const base = ["--worktree", "w", "--evidence-dir", "e", "--app-pid", "4242", "--app-url", "http://127.0.0.1:3100"];
+  test("the app's pid is required and a number; the query timeout is seconds, 60 unless given", () => {
+    assert.match(parseArgs(base.filter((a, i) => i !== 4 && i !== 5).concat("--runner", "node-test")).error, /--app-pid is required/);
+    assert.match(parseArgs(base.map((a) => (a === "4242" ? "app" : a)).concat("--runner", "node-test")).error, /--app-pid must be the app's process id/);
+    assert.equal(parseArgs([...base, "--runner", "node-test"]).opts.appPid, 4242);
+    assert.equal(parseArgs([...base, "--runner", "node-test"]).opts.queryTimeout, 60);
+    assert.equal(parseArgs([...base, "--runner", "node-test", "--query-timeout", "2"]).opts.queryTimeout, 2);
+    for (const bad of ["0", "1.5", "x", "3601"]) assert.match(parseArgs([...base, "--runner", "node-test", "--query-timeout", bad]).error, /--query-timeout must be/);
+  });
   test("the required ones, one runner, a command without quotes", () => {
     assert.ok(parseArgs([...base, "--runner", "node-test"]).opts);
     assert.ok(parseArgs([...base, "--command", "npx vitest run {file} --reporter=json --outputFile={report}"]).opts);
@@ -216,7 +350,7 @@ describe("arguments", () => {
     assert.match(parseArgs([...base, "--command", "x {file}"]).error, /\{report\}/);
     assert.match(parseArgs([...base, "--command", "x '{file}' {report}"]).error, /don't quote/);
     assert.match(parseArgs(["--worktree", "w", "--evidence-dir", "e", "--runner", "node-test"]).error, /--app-url is required/);
-    assert.match(parseArgs([...base.slice(0, 4), "--app-url", "localhost:3100", "--runner", "node-test"]).error, /http\(s\) URL/);
+    assert.match(parseArgs([...base.slice(0, 6), "--app-url", "localhost:3100", "--runner", "node-test"]).error, /http\(s\) URL/);
     assert.match(parseArgs([...base, "--runner", "node-test", "--pr", "x"]).error, /PR number/);
     assert.equal(parseArgs([...base, "--runner", "node-test", "--pr", "12"]).opts.pr, 12);
     assert.match(parseArgs([...base, "--runner", "node-test", "--page-url", "http://x"]).error, /https URL/);
@@ -362,8 +496,11 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
   const item = (data, id) => data.checklist.find((i) => i.id === id);
   let app;
 
+  // The app, (re)started from the worktree in a later second than the last
+  // commit (the reflog that tells when HEAD moved is to the second).
   const restartApp = async () => {
     if (app) await stopChild(app.child);
+    await sleep(1100);
     app = await startApp(wt, started);
     apps.push(app);
   };
@@ -375,8 +512,20 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     commitAll(wt, message);
     return git(wt, "rev-parse", "HEAD");
   };
-  const reverify = (more = [], url = app.url, dir = evidence) =>
-    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--runner", "node-test", ...more], wt, env);
+  const reverify = (more = [], { url = app.url, dir = evidence, pid = app.child.pid } = {}) =>
+    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--app-pid", String(pid), "--runner", "node-test", ...more], wt, env);
+  // A copy of the evidence folder, for a run that mustn't touch the real one.
+  const copyEvidence = (name) => {
+    const dir = path.join(tmp, name);
+    fs.cpSync(evidence, dir, { recursive: true });
+    return dir;
+  };
+  // Rewrites a JSON file in place.
+  const edit = (f, fn) => {
+    const data = JSON.parse(fs.readFileSync(f, "utf8"));
+    fn(data);
+    fs.writeFileSync(f, JSON.stringify(data, null, 2));
+  };
   const appText = () => fs.readFileSync(path.join(wt, "src", "app.mjs"), "utf8");
 
   before(async () => {
@@ -414,9 +563,21 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     });
     assert.equal(pwRun.status, 0, pwRun.stdout + pwRun.stderr);
     fs.mkdirSync(files);
-    fs.mkdirSync(path.join(evidence, "screenshots"), { recursive: true });
-    fs.writeFileSync(path.join(evidence, "screenshots", "ac1.png"), Buffer.from("a png, as far as this test cares"));
-    fs.writeFileSync(path.join(evidence, "draft.json"), JSON.stringify(DRAFT, null, 2));
+    fs.mkdirSync(evidence);
+    // The draft's screenshots are copied in from the run's own, with `from`,
+    // as the draft format suggests.
+    const outputs = path.join(wt, "acceptance", ".results", "test-output");
+    const shots = fs
+      .readdirSync(outputs)
+      .map((d) => path.join(outputs, d, "test-finished-1.png"))
+      .filter((f) => fs.existsSync(f));
+    const shotAPI = shots.find((f) => /api/i.test(path.basename(path.dirname(f))));
+    const shotPage = shots.find((f) => f !== shotAPI);
+    assert.ok(shotAPI && shotPage, `screenshots: ${shots.join(", ")}`);
+    const draft = structuredClone(DRAFT);
+    draft.checklist[0].evidence[0].from = shotPage;
+    draft.checklist[4].evidence.push({ type: "screenshot", path: "screenshots/ac5.png", caption: "The page at phone width", from: shotAPI });
+    fs.writeFileSync(path.join(evidence, "draft.json"), JSON.stringify(draft, null, 2));
     for (const [name, args] of [
       ["prove-tests.mjs", ["--worktree", wt, "--base", "main", "--runner", "node-test", "--out", path.join(files, "tfb.json")]],
       ["changed-cases.mjs", ["--worktree", wt, "--base", "main", "--out", path.join(files, "cc.json")]],
@@ -460,17 +621,29 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.deepEqual(validateEvidence(a), []);
     fs.writeFileSync(file, JSON.stringify(a, null, 2));
     runs.A = a;
+    const readShots = () => ["ac1.png", "ac5.png"].map((n) => fs.readFileSync(path.join(evidence, "screenshots", n)));
+    runs.shotsA = readShots();
 
     // B: a harmless commit.
     sha.B = commit("docs: a note", { "README.md": "# sample app\n\nA note.\n" });
+    await restartApp();
     runs.B = reverify();
     runs.dataB = read();
+    runs.shotsB = readShots();
     const accB = item(runs.dataB, "AC1").evidence.find((e) => e.type === "acceptance");
     runs.resultsB = accB && JSON.parse(fs.readFileSync(path.join(evidence, ...accB.results.split("/")), "utf8"));
     runs.readyB = runScript("evidence.mjs", ["ready", file, "--head", sha.B], wt);
 
     // C: breaks the web check for AC1.
     sha.C = commit("rename the heading again", { "src/app.mjs": appText().replace("<h2>Refunds issued</h2>", "<h2>Refunds made</h2>") });
+    // First with the app still running B's code: refused before anything runs.
+    const report = path.join(wt, "acceptance", ".results", "report.json");
+    runs.beforeStale = snapshot(evidence);
+    runs.reportBeforeStale = fs.readFileSync(report);
+    runs.staleApp = reverify();
+    runs.afterStale = snapshot(evidence);
+    runs.reportAfterStale = fs.readFileSync(report);
+    runs.deadPid = reverify([], { pid: spawnSync(process.execPath, ["-e", "0"]).pid });
     await restartApp();
     runs.C = reverify();
     runs.dataC = read();
@@ -490,7 +663,7 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     const results = path.join(wt, "acceptance", ".results", "report.json");
     runs.before = snapshot(evidence);
     runs.reportBefore = fs.readFileSync(results);
-    runs.deadApp = reverify([], "http://127.0.0.1:9");
+    runs.deadApp = reverify([], { url: "http://127.0.0.1:9" });
     runs.reportAfterDead = fs.readFileSync(results);
     runs.afterDead = snapshot(evidence);
     fs.writeFileSync(path.join(wt, "stray.txt"), "not committed");
@@ -507,28 +680,65 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
       fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll(TICKET, "SAMPLE-99"));
     }
     runs.untaggedBefore = snapshot(untagged);
-    runs.untagged = reverify([], app.url, untagged);
+    runs.untagged = reverify([], { dir: untagged });
     runs.untaggedAfter = snapshot(untagged);
     const noDraft = path.join(tmp, "evidence-no-draft");
     fs.cpSync(evidence, noDraft, { recursive: true });
     fs.rmSync(path.join(noDraft, "draft.json"));
     runs.noDraftBefore = snapshot(noDraft);
-    runs.noDraft = reverify([], app.url, noDraft);
+    runs.noDraft = reverify([], { dir: noDraft });
     runs.noDraftAfter = snapshot(noDraft);
     const broken = path.join(tmp, "evidence-broken");
     fs.cpSync(evidence, broken, { recursive: true });
     const bad = read();
     delete bad.commit;
     fs.writeFileSync(path.join(broken, "evidence.json"), JSON.stringify(bad));
-    runs.invalid = reverify([], app.url, broken);
+    runs.invalid = reverify([], { dir: broken });
     const stranger = git(wt, "commit-tree", "HEAD^{tree}", "-m", "another ticket's history");
     fs.writeFileSync(path.join(files, "library-x.json"), JSON.stringify({ ...library, commit: stranger }));
     runs.otherLibrary = reverify(["--library", path.join(files, "library-x.json")]);
     runs.afterOther = snapshot(evidence);
+
+    // A query changed in the draft only (evidence.json still has the old
+    // one): refused before anything runs, so the new command never runs.
+    const edited = copyEvidence("evidence-edited-query");
+    runs.marker = path.join(tmp, "MARKER.txt");
+    edit(path.join(edited, "draft.json"), (d) => {
+      d.checklist[3].evidence[0].command = `echo ran > '${runs.marker.replace(/\\/g, "/")}'; echo Damaged item`;
+    });
+    runs.editedBefore = snapshot(edited);
+    runs.editedQuery = reverify([], { dir: edited });
+    runs.editedAfter = snapshot(edited);
+
+    // A query that runs far too long (in evidence.json and the draft alike):
+    // stopped after --query-timeout, with what it started, and FAIL.
+    const slowDir = copyEvidence("evidence-slow-query");
+    fs.writeFileSync(path.join(tmp, "slow.mjs"), SLOW);
+    runs.slowPidFile = path.join(tmp, "slow.pid");
+    const slowCommand = `node '${path.join(tmp, "slow.mjs").replace(/\\/g, "/")}' '${runs.slowPidFile.replace(/\\/g, "/")}'; echo Damaged item`;
+    for (const f of ["draft.json", "evidence.json"])
+      edit(path.join(slowDir, f), (d) => {
+        d.checklist[3].evidence[0].command = slowCommand;
+      });
+    const slowStart = Date.now();
+    runs.slow = reverify(["--query-timeout", "2"], { dir: slowDir });
+    runs.slowMs = Date.now() - slowStart;
+    await sleep(500);
+    runs.slowData = JSON.parse(fs.readFileSync(path.join(slowDir, "evidence.json"), "utf8"));
+
+    // E: the unit test fails at HEAD, so prove-tests can't run: the
+    // tests-fail-before section from D is kept, and ready says it's old.
+    sha.E = commit("change the limit test", { "test/limit.test.mjs": UNIT_TEST.replace("need a manager's approval\");", "need two managers\");") });
+    await restartApp();
+    runs.E = reverify();
+    runs.dataE = read();
   });
   after(async () => {
     try {
       await Promise.all(started.map(stopChild));
+      // The slow query's process, should it have outlived its timeout.
+      const slowPid = runs.slowPidFile && fs.existsSync(runs.slowPidFile) ? Number(fs.readFileSync(runs.slowPidFile, "utf8")) : 0;
+      if (slowPid && alive(slowPid)) process.kill(slowPid);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
     }
@@ -646,6 +856,49 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.equal(runs.otherLibrary.status, 1, runs.otherLibrary.stderr);
     assert.match(runs.otherLibrary.stderr, /isn't in this branch's history/);
     assert.deepEqual(runs.afterOther, runs.before);
+  });
+  test("B: the screenshots copied in with `from` weren't copied again: same bytes, still taken at A", () => {
+    assert.ok(runs.shotsB[0].equals(runs.shotsA[0]), "ac1.png changed");
+    assert.ok(runs.shotsB[1].equals(runs.shotsA[1]), "ac5.png changed");
+    for (const id of ["AC1", "AC5"]) assert.equal(item(runs.dataB, id).evidence.find((e) => e.type === "screenshot").takenAt, sha.A, id);
+  });
+  test("C, with the app still running the code from before C: refused before anything runs, nothing written", () => {
+    assert.equal(runs.staleApp.status, 1, runs.staleApp.stdout + runs.staleApp.stderr);
+    assert.match(runs.staleApp.stderr, /Not re-verified, nothing written: the app at http:\/\/127\.0\.0\.1:\d+ \(pid \d+\) was started before the latest commit; restart it from the worktree, then re-verify/);
+    assert.deepEqual(runs.afterStale, runs.beforeStale);
+    assert.ok(runs.reportAfterStale.equals(runs.reportBeforeStale), "the acceptance cases ran");
+  });
+  test("an app pid that isn't running: refused", () => {
+    assert.equal(runs.deadPid.status, 1, runs.deadPid.stderr);
+    assert.match(runs.deadPid.stderr, /\(pid \d+\) isn't running, or its start time can't be read/);
+  });
+  test("C: the screenshot the failing test no longer takes doesn't stop it (the file already there stands)", () => {
+    assert.equal(runs.C.status, 0, runs.C.stderr);
+    assert.equal(item(runs.dataC, "AC1").evidence.find((e) => e.type === "screenshot").takenAt, sha.A);
+  });
+  test("a query changed in the draft only: refused as drift, and the new command never ran", () => {
+    assert.equal(runs.editedQuery.status, 1, runs.editedQuery.stderr);
+    assert.match(runs.editedQuery.stderr, /AC4's evidence entries .* differ between the draft and evidence\.json/);
+    assert.equal(fs.existsSync(runs.marker), false, "the draft's command ran");
+    assert.deepEqual(runs.editedAfter, runs.editedBefore);
+  });
+  test("a query that runs too long: stopped at --query-timeout with what it started, and its item FAIL", () => {
+    assert.equal(runs.slow.status, 0, runs.slow.stdout + runs.slow.stderr);
+    const ac4 = item(runs.slowData, "AC4");
+    assert.equal(ac4.status, "FAIL");
+    assert.match(ac4.note, /took longer than 2 seconds, so it was stopped/);
+    const pid = Number(fs.readFileSync(runs.slowPidFile, "utf8"));
+    assert.ok(pid > 0);
+    assert.equal(alive(pid), false, `the query's node process ${pid} is still running`);
+  });
+  test("E (the unit test fails at HEAD): its item is FAIL, the tests-fail-before section from D is kept, and ready says it's old", () => {
+    assert.equal(runs.E.status, 0, runs.E.stdout + runs.E.stderr);
+    const ac3 = item(runs.dataE, "AC3");
+    assert.deepEqual([ac3.status, ac3.checkedAt], ["FAIL", sha.E]);
+    assert.match(ac3.note, /the test "asks for a manager's approval over 1000" \(test\/limit\.test\.mjs\) failed/);
+    assert.equal(runs.dataE.testsFailBefore.commit, sha.D);
+    assert.match(runs.E.stderr, new RegExp(`The tests-fail-before check didn't run at ${sha.E.slice(0, 7)}, so the evidence keeps the one from ${sha.D.slice(0, 7)}`));
+    assert.ok(prReadiness(runs.dataE, sha.E).some((m) => m.startsWith(`the new tests were run without the change as they were at commit ${sha.D.slice(0, 7)}`)));
   });
   test("the worktree is left clean", () => assert.equal(git(wt, "status", "--porcelain"), ""));
 });

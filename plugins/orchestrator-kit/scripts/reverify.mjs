@@ -5,22 +5,40 @@
 // check again what a script can, and rebuild the evidence at the new HEAD,
 // without sending the verifier back for what doesn't need it.
 //
-//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
+//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir>
+//       --app-url <url> --app-pid <pid>
 //       (--runner node-test | --command '<template>')
 //       [--library <library.json>] [--decisions <decisions.tsv>]
-//       [--pr <number>] [--page-url <url>]
+//       [--pr <number>] [--page-url <url>] [--query-timeout <seconds>]
 //
-// It refuses (exit 1, nothing run, nothing written) when the worktree has
-// uncommitted changes or isn't on the evidence's branch; when
-// <evidence-dir>/evidence.json is missing or invalid; when the verifier's
-// draft (<evidence-dir>/draft.json, where the evidence build expects it) is
-// missing, or its checklist isn't the evidence's (an item added or removed,
-// its words or kind changed, or newly marked FAIL: the verifier builds
-// first); and when something it needs to re-run isn't there (nothing answers
-// at --app-url, Playwright isn't installed, no shell for the queries). It
-// also stops with nothing written when none of the ticket's acceptance cases
-// ran at all, when changed-cases can't run or prove-tests can't start, and
-// whenever the build refuses. (When prove-tests runs but stops because a
+// It refuses (exit 1, nothing run, nothing written) when:
+//   - the worktree has uncommitted changes, or isn't on the evidence's branch;
+//   - <evidence-dir>/evidence.json is missing or invalid;
+//   - the verifier's draft (<evidence-dir>/draft.json, where the evidence
+//     build expects it) is missing, fails the build's own draft checks, or
+//     isn't what evidence.json was built from: an item added or removed, its
+//     words or kind changed, newly marked FAIL, or any evidence entry the
+//     draft gives (a test, a query's command or expect, a screenshot, ...)
+//     added, removed or changed. The verifier builds first. So only queries
+//     and tests evidence.json already has are ever run;
+//   - a screenshot or file the draft names isn't in the evidence folder
+//     (re-verifying takes no new screenshots: a draft entry's `from` is
+//     ignored, and the file already there stands, with its takenAt);
+//   - the app isn't the one to check: nothing answers at --app-url, or the
+//     process --app-pid (the ticket's dev server, whose PID the verification
+//     guide has the orchestrator keep when it starts it) isn't running, its
+//     start time can't be read, or it started before HEAD last moved in the
+//     worktree. An app started before the latest commit may still be running
+//     the old code, and would pass it as the new. HEAD last moved at the time
+//     of the worktree's newest HEAD reflog entry (`git reflog -1 --date=unix`,
+//     to the second; not the commit's date, which a pull or cherry-pick can
+//     leave in the past), and the app must have started in a later second.
+//     The start time comes from `ps -o lstart= -p <pid>` (macOS, Linux), or
+//     on Windows from Win32_Process's CreationDate through powershell.exe;
+//   - Playwright isn't installed, or there's no shell for the queries.
+// It also stops with nothing written when none of the ticket's acceptance
+// cases ran at all, when changed-cases can't run or prove-tests can't start,
+// and whenever the build refuses. (When prove-tests runs but stops because a
 // test fails at HEAD, the evidence keeps the tests-fail-before section it
 // had, which `ready` then reports as old, and stderr says why.)
 //
@@ -29,18 +47,22 @@
 //     the library's own config (acceptance/playwright.config.ts) against
 //     --app-url, as the verifier re-runs them, so the kit's helper records the
 //     commit; their results replace acceptance/.results/ as any run does;
-//   - the test files of the `unit` items' `test` entries, with --runner or
+//   - the test files of the items' `test` entries, with --runner or
 //     --command (the same as prove-tests takes), one file at a time;
 //   - every `query` entry of a PASS or FAIL item (never an owner item's): its
 //     command is run with `sh -c`, the POSIX shell the kit's commands assume
 //     (the Bash tool's). On Windows that is Git for Windows' sh: the one on
 //     the PATH, or else the one installed next to git. It runs in the
-//     worktree with this process's environment, stops after 60 seconds, and
-//     its output is what it printed on stdout, trimmed. A query that exits
-//     non-zero or runs out of time fails;
+//     worktree with this process's environment, is stopped after
+//     --query-timeout seconds (default 60), and its output is what it printed
+//     on stdout, trimmed. A query that exits non-zero or runs out of time
+//     fails;
 //   - prove-tests (--runner or --command) and changed-cases (with --evidence,
 //     so the reasons already written carry over), against origin/<base>, or
 //     <base> when there is no origin/<base>.
+// Whatever runs out of time is stopped with everything it started (on
+// Windows `taskkill /T /F`; elsewhere its own process group is killed), and
+// so is whatever is running when this command is interrupted.
 //
 // Then it rebuilds evidence.json through the evidence build (planBuild and
 // writeBuild in evidence-build.mjs), so every refusal of
@@ -51,10 +73,12 @@
 //     status it had at the commit it was last checked at;
 //   - nothing failed, but the item needs the verifier (it has a `manual`
 //     entry, or nothing that can be re-run), or the verifier marked it FAIL
-//     (re-verifying never turns a verifier's FAIL into a PASS): it keeps its
-//     status, checkedAt, note and entries, so `ready` keeps holding the PR
-//     back; only its acceptance entries are the new run's (the videos are
-//     re-recorded at the same paths). Listed on stdout.
+//     (re-verifying never turns a verifier's FAIL into a PASS): it stays as it
+//     was (status, checkedAt, note and entries), so `ready` keeps holding the
+//     PR back, and the videos and results files its entries point at are
+//     left as they were. Only when another item needs the new run's copy of
+//     one of those files does that entry become the new run's. Listed on
+//     stdout.
 // Owner confirmations, `pr`, `pageUrl`, reasons and the takenAt of entries
 // that can't be re-run carry over as the build carries them; --pr and
 // --page-url set the first two. The decisions carry over unless --decisions
@@ -68,22 +92,23 @@
 //
 // Exit codes: 0 the evidence was rebuilt (whatever the statuses), 1 it
 // couldn't be (nothing written), 2 usage.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { answers, CONFIG, CouldNotRun, findPlaywright } from "./classify-library.mjs";
-import { EVIDENCE_FILE, findResults, idKey, planBuild, stepItemId, writeBuild } from "./evidence-build.mjs";
-import { meetsExpect, needsVerifier, prReadiness, readEvidence, validateEvidence } from "./evidence-format.mjs";
+import { checkDraft, checkSource, EVIDENCE_FILE, findResults, idKey, IMAGE_EXTS, planBuild, stepItemId, writeBuild } from "./evidence-build.mjs";
+import { KINDS, meetsExpect, needsVerifier, prReadiness, readEvidence, validateEvidence } from "./evidence-format.mjs";
 import { excerptOf, readReport, ReportError, resultsForFile } from "./test-report.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
+export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> --app-pid <pid>
            (--runner node-test | --command '<template with {file} and {report}>')
-           [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]`;
+           [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]
+           [--query-timeout <seconds>]`;
 export const DRAFT_FILE = "draft.json";
-const QUERY_TIMEOUT_MS = 60 * 1000;
+const QUERY_TIMEOUT_S = 60;
 const TEST_TIMEOUT_MS = 20 * 60 * 1000;
 const ACCEPTANCE_TIMEOUT_MS = 30 * 60 * 1000;
 const RESULTS_DIR = "acceptance/.results";
@@ -153,9 +178,9 @@ export function acceptanceFailures(id, old, run) {
   return failures;
 }
 
-// What went wrong with a `unit` item's tests at HEAD ([] when nothing).
-// `runs` maps each test file to its run: { entry } (its report entry, null
-// when the report has no tests from it) or { error }.
+// What went wrong with an item's tests at HEAD ([] when nothing). `runs`
+// maps each test file to its run: { entry } (its report entry, null when the
+// report has no tests from it) or { error }.
 export function testFailures(entries, runs) {
   const failures = [];
   for (const e of entries.filter((x) => x?.type === "test")) {
@@ -175,10 +200,10 @@ export function testFailures(entries, runs) {
 }
 
 // What went wrong with a query's re-run, or null: `run` is { output, code,
-// timedOut, stderr }.
+// timedOut, stderr, seconds } (seconds: the time it was given).
 export function queryFailure(entry, run) {
   const cmd = `the query \`${entry.command}\``;
-  if (run.timedOut) return `${cmd} took longer than ${QUERY_TIMEOUT_MS / 1000} seconds`;
+  if (run.timedOut) return `${cmd} took longer than ${plural(run.seconds ?? QUERY_TIMEOUT_S, "second")}, so it was stopped`;
   if (run.code !== 0) return `${cmd} failed (exit ${run.code})${firstLine(run.stderr) ? `: ${firstLine(run.stderr)}` : ""}`;
   if (!meetsExpect(run.output, entry.expect))
     return `${cmd} printed ${JSON.stringify(run.output.length > 200 ? `${run.output.slice(0, 197)}...` : run.output)}, which doesn't meet its expect (${
@@ -215,9 +240,11 @@ export function failNote(why, head, old) {
 }
 
 // The draft to build from: the verifier's, with each failed item FAIL (and
-// its note saying why) and each re-run query's output as printed now.
-// `verdicts` maps item id -> { verdict, why }; `outputs` maps a draft query
-// entry (the object) -> its new output.
+// its note saying why), each re-run query's output as printed now, and no
+// `from` on any screenshot or file entry (re-verifying takes no new
+// screenshots: the file already in the evidence folder stands, and keeps its
+// takenAt). `verdicts` maps item id -> { verdict, why }; `outputs` maps a
+// draft query entry (the object) -> its new output.
 export function draftForBuild(draft, verdicts, outputs, head, oldById, extra = {}) {
   const d = structuredClone(draft);
   draft.checklist.forEach((item, i) => {
@@ -225,6 +252,7 @@ export function draftForBuild(draft, verdicts, outputs, head, oldById, extra = {
     const copy = d.checklist[i];
     (item.evidence ?? []).forEach((e, j) => {
       if (outputs.has(e)) copy.evidence[j].output = outputs.get(e);
+      if (e.type === "screenshot" || e.type === "file") delete copy.evidence[j].from;
     });
     if (v?.verdict === "fail") {
       copy.status = "FAIL";
@@ -235,37 +263,133 @@ export function draftForBuild(draft, verdicts, outputs, head, oldById, extra = {
   return d;
 }
 
-// The built file with every item that needs the verifier as it was: its
-// status, checkedAt, note and entries from the evidence before, but the new
-// run's acceptance entries (the videos at those paths were just re-recorded).
-export function keepForVerifier(data, verdicts, oldById) {
+// The built file with every item that needs the verifier as it was before:
+// status, checkedAt, note and entries. The files those entries point at
+// (videos, results files) are left as they were: the new run's copies of
+// them aren't made, unless another item's new entries point at the same
+// file, in which case the kept entry becomes the new run's for that test,
+// so no entry points at a file that isn't what it says. Returns { data,
+// copies }.
+export function keepForVerifier(data, copies, verdicts, oldById) {
+  const kept = (item) => verdicts.get(item.id)?.verdict === "verifier";
+  const files = (e) => (e?.type === "acceptance" ? [e.video, e.results].filter(Boolean) : []);
+  const needed = new Set(data.checklist.filter((i) => !kept(i)).flatMap((i) => i.evidence.flatMap(files)));
+  const keptFiles = new Set();
   const checklist = data.checklist.map((item) => {
-    if (verdicts.get(item.id)?.verdict !== "verifier") return item;
+    if (!kept(item)) return item;
     const old = oldById.get(item.id);
     const fresh = item.evidence.filter((e) => e.type === "acceptance");
-    return { ...old, evidence: [...fresh, ...old.evidence.filter((e) => e.type !== "acceptance")] };
+    const same = (a, b) => JSON.stringify(a.titlePath) === JSON.stringify(b.titlePath);
+    const evidence = old.evidence.map((e) => {
+      if (!files(e).some((f) => needed.has(f))) return e;
+      return fresh.find((f) => same(f, e) && f.step === e.step) ?? fresh.find((f) => same(f, e)) ?? e;
+    });
+    for (const f of evidence.flatMap(files)) keptFiles.add(f);
+    return { ...old, evidence };
   });
-  return { ...data, checklist };
+  return { data: { ...data, checklist }, copies: copies.filter((c) => needed.has(c.to) || !keptFiles.has(c.to)) };
 }
 
-// Why the draft's checklist isn't the evidence's ([] when it is): the same
-// ids, and for each the same words and kind; and no item the verifier has
-// marked FAIL since the last build (a re-verify may have made a PASS a FAIL,
-// never the other way).
+// An evidence entry as the draft gives it, for comparing a draft with the
+// evidence built from it: without what the build or a re-run adds or drops
+// (takenAt, from, a query's output), keys in order.
+function entryKey(e) {
+  const { takenAt, from, ...rest } = e;
+  if (rest.type === "query") delete rest.output;
+  const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+  return JSON.stringify(sorted(rest));
+}
+
+// Why the draft isn't what evidence.json was built from ([] when it is): the
+// same item ids, and for each the same words, kind and evidence entries
+// (all but the acceptance entries, which come from the results files); and
+// no item the verifier has marked FAIL since the last build (a re-verify may
+// have made a PASS a FAIL, never the other way).
 export function checklistDrift(draft, evidence) {
   const why = [];
   const ids = (list) => new Map(list.filter(isObj).map((i) => [i.id, i]));
   const d = ids(draft.checklist ?? []);
   const e = ids(evidence.checklist ?? []);
+  const entries = (item) => (Array.isArray(item.evidence) ? item.evidence : []).filter((x) => isObj(x) && x.type !== "acceptance").map(entryKey);
   for (const [id, item] of d) {
     const old = e.get(id);
     if (!old) why.push(`${id} is in the draft but not in evidence.json`);
     else if (old.text !== item.text) why.push(`${id}'s words differ between the draft and evidence.json`);
     else if (old.kind !== item.kind) why.push(`${id}'s kind differs between the draft and evidence.json (${item.kind}, ${old.kind})`);
     else if (item.status === "FAIL" && old.status !== "FAIL") why.push(`${id} is FAIL in the draft but ${old.status} in evidence.json`);
+    else if (JSON.stringify(entries(item)) !== JSON.stringify(entries(old)))
+      why.push(`${id}'s evidence entries (tests, queries, screenshots, ...) differ between the draft and evidence.json`);
   }
   for (const id of e.keys()) if (!d.has(id)) why.push(`${id} is in evidence.json but not in the draft`);
   return why;
+}
+
+// The build's own checks on the draft, before anything runs: its keys and
+// shape (the build's checkDraft), each item's status for its kind, and each
+// screenshot or file it names already in the evidence folder.
+export function draftProblems(draft, evidenceDir) {
+  const problems = [];
+  checkDraft(draft, problems);
+  if (!isObj(draft) || !Array.isArray(draft.checklist)) return problems;
+  for (const item of draft.checklist.filter(isObj)) {
+    if (!KINDS.includes(item.kind)) continue; // the build's checks say so
+    const allowed = item.kind === "owner" ? ["OWNER CHECK", "OWNER CONFIRMED"] : ["PASS", "FAIL"];
+    if (!allowed.includes(item.status)) problems.push(`draft ${item.id}: a ${item.kind} item's status is ${allowed.join(" or ")}, not ${JSON.stringify(item.status)}`);
+    for (const e of (Array.isArray(item.evidence) ? item.evidence : []).filter((x) => isObj(x) && (x.type === "screenshot" || x.type === "file"))) {
+      const p = String(e.path ?? "");
+      if (!p || p.includes("\\") || p.includes(":") || p.startsWith("/") || p.split("/").some((x) => x === "" || x === "." || x === ".."))
+        problems.push(`draft ${item.id}: ${JSON.stringify(e.path)} isn't a path inside the evidence folder`);
+      else {
+        const bad = checkSource(path.join(evidenceDir, ...p.split("/")), { inside: evidenceDir, exts: e.type === "screenshot" ? IMAGE_EXTS : null, what: `${item.id}: the evidence file` });
+        if (bad) problems.push(`${bad} (re-verifying takes no new screenshots or files: the verifier puts it back)`);
+      }
+    }
+  }
+  return problems;
+}
+
+// --- the app -----------------------------------------------------------------
+
+// When process `pid` started (a Date), or null when it isn't running or that
+// can't be read. ps on macOS and Linux; Win32_Process through PowerShell on
+// Windows.
+export function processStart(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    if (e.code !== "EPERM") return null;
+  }
+  let text;
+  if (process.platform === "win32") {
+    const cmd = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }`;
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+    text = r.status === 0 ? r.stdout.trim() : "";
+  } else {
+    const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 30000, env: { ...process.env, LC_ALL: "C" } });
+    text = r.status === 0 ? r.stdout.trim() : "";
+  }
+  const t = Date.parse(text);
+  return text && !Number.isNaN(t) ? new Date(t) : null;
+}
+
+// When HEAD last moved in `worktree` (unix seconds), from its newest HEAD
+// reflog entry, or null.
+export function headMovedAt(worktree) {
+  const r = git(["reflog", "-1", "--format=%gd", "--date=unix", "HEAD"], worktree);
+  const m = /@\{(\d+)\}/.exec(r.out);
+  return r.ok && m ? Number(m[1]) : null;
+}
+
+// Why the app process can't be trusted to run HEAD's code, or null. The
+// reflog is to the second, so the app must have started in a later second.
+export function appProblem({ pid, url, started, moved }) {
+  const app = `the app at ${url} (pid ${pid})`;
+  if (moved === null) return `can't tell when HEAD last moved in the worktree (no HEAD reflog), so can't tell whether ${app} runs the latest commit`;
+  if (started === null) return `${app} isn't running, or its start time can't be read: start the ticket's app from the worktree, then re-verify with its pid`;
+  if (Math.floor(started.getTime() / 1000) <= moved)
+    return `${app} was started before the latest commit; restart it from the worktree, then re-verify`;
+  return null;
 }
 
 // --- running things ----------------------------------------------------------
@@ -273,7 +397,7 @@ export function checklistDrift(draft, evidence) {
 // The POSIX shell for queries: `sh` on the PATH, or on Windows the sh of the
 // Git for Windows that runs git. null when there is none.
 export function findShell() {
-  const works = (sh) => spawnSync(sh, ["-c", "exit 0"], { encoding: "utf8", timeout: 20000 }).status === 0;
+  const works = (sh) => spawnSync(sh, ["-c", "exit 0"], { encoding: "utf8", timeout: 20000, windowsHide: true }).status === 0;
   if (works("sh")) return "sh";
   if (process.platform !== "win32") return null;
   const exec = git(["--exec-path"], process.cwd());
@@ -284,35 +408,98 @@ export function findShell() {
   return null;
 }
 
-function runQuery(shell, command, cwd) {
-  const r = spawnSync(shell, ["-c", command], { cwd, encoding: "utf8", timeout: QUERY_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, env: childEnv });
-  return {
-    output: String(r.stdout ?? "").trim(),
-    code: r.status,
-    timedOut: r.error?.code === "ETIMEDOUT" || (r.status === null && r.signal !== null),
-    stderr: `${r.stderr ?? ""}${r.error && r.error.code !== "ETIMEDOUT" ? r.error.message : ""}`,
-  };
+// Stops process `pid` and everything it started: taskkill /T on Windows; on
+// macOS and Linux its process group (it was started as a group's leader).
+export function killTree(pid) {
+  if (!pid) return;
+  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+  else
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
+    }
+}
+
+// What's running now, so an interruption of the command stops it too.
+const running = new Set();
+function stopOnSignals() {
+  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]])
+    process.on(signal, () => {
+      for (const pid of running) killTree(pid);
+      process.exit(code);
+    });
+}
+
+// Runs `command` with `args` and waits for it: { status, stdout, stderr,
+// timedOut, error }. Past `timeoutMs` it is stopped with everything it
+// started (a shell's children too), and waited for at most 5 more seconds.
+export function runTree(command, args, { cwd, env = childEnv, timeoutMs, shell = false }) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(command, args, { cwd, env, shell, windowsHide: true, detached: process.platform !== "win32" });
+    } catch (error) {
+      return resolve({ status: null, stdout: "", stderr: "", timedOut: false, error });
+    }
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let done = false;
+    let grace = null;
+    if (child.pid) running.add(child.pid);
+    child.stdout.setEncoding("utf8").on("data", (c) => (stdout += c));
+    child.stderr.setEncoding("utf8").on("data", (c) => (stderr += c));
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      running.delete(child.pid);
+      resolve({ stdout, stderr, timedOut, ...r });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child.pid);
+      // Something holding its output open past the kill: don't wait for it.
+      grace = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish({ status: null });
+      }, 5000);
+    }, timeoutMs);
+    child.on("error", (error) => finish({ status: null, error }));
+    child.on("close", (status) => finish({ status }));
+  });
+}
+
+async function runQuery(shell, command, cwd, seconds) {
+  const r = await runTree(shell, ["-c", command], { cwd, timeoutMs: seconds * 1000 });
+  return { output: String(r.stdout ?? "").trim(), code: r.status, timedOut: r.timedOut, seconds, stderr: `${r.stderr ?? ""}${r.error ? r.error.message : ""}` };
 }
 
 // Runs test file `rel` in `dir` as prove-tests does (--runner node-test with
 // the kit's reporter, or the --command template with {file} and {report}
 // passed through environment variables) and returns { entry } or { error }.
 const envRef = (name) => (process.platform === "win32" ? `"%${name}%"` : `"$${name}"`);
-function runTestFile(dir, rel, report, opts) {
+async function runTestFile(dir, rel, report, opts) {
   fs.rmSync(report, { force: true });
-  const common = { cwd: dir, encoding: "utf8", timeout: TEST_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 };
   const r = opts.command
-    ? spawnSync(opts.command.replaceAll("{file}", envRef("OKIT_FILE")).replaceAll("{report}", envRef("OKIT_REPORT")), {
-        ...common,
+    ? await runTree(opts.command.replaceAll("{file}", envRef("OKIT_FILE")).replaceAll("{report}", envRef("OKIT_REPORT")), [], {
+        cwd: dir,
         shell: true,
         env: { ...childEnv, OKIT_FILE: rel, OKIT_REPORT: report },
+        timeoutMs: TEST_TIMEOUT_MS,
       })
-    : spawnSync(
+    : await runTree(
         process.execPath,
         ["--test", `--test-reporter=${pathToFileURL(path.join(here, "node-test-json-reporter.mjs")).href}`, `--test-reporter-destination=${report}`, rel],
-        { ...common, env: childEnv },
+        { cwd: dir, timeoutMs: TEST_TIMEOUT_MS },
       );
-  if (r.error) return { error: r.error.code === "ETIMEDOUT" ? `it took over ${TEST_TIMEOUT_MS / 60000} minutes` : r.error.message };
+  if (r.timedOut) return { error: `it took over ${TEST_TIMEOUT_MS / 60000} minutes, so it was stopped` };
+  if (r.error) return { error: r.error.message };
   if (!fs.existsSync(report)) return { error: `it wrote no JSON report (exit ${r.status}): ${firstLine(tail(r, 5))}` };
   try {
     return { entry: resultsForFile(readReport(fs.readFileSync(report, "utf8")), rel) };
@@ -327,18 +514,17 @@ function runTestFile(dir, rel, report, opts) {
 export const tagPattern = (ticket) => `@${ticket.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`;
 
 // Runs the ticket's acceptance cases at HEAD against `url`, through the
-// library's config: { results, errors } or throws CouldNotRun.
-function runAcceptance({ worktree, ticket, url, cli }) {
+// library's config: { results, errors, exit } or throws CouldNotRun.
+async function runAcceptance({ worktree, ticket, url, cli }) {
   const report = path.join(worktree, ...RESULTS_DIR.split("/"), "report.json");
   const started = Date.now();
-  const r = spawnSync(process.execPath, [cli, "test", "--config", CONFIG, "--grep", tagPattern(ticket)], {
+  const r = await runTree(process.execPath, [cli, "test", "--config", CONFIG, "--grep", tagPattern(ticket)], {
     cwd: worktree,
-    encoding: "utf8",
-    timeout: ACCEPTANCE_TIMEOUT_MS,
-    maxBuffer: 256 * 1024 * 1024,
     env: { ...childEnv, ACCEPTANCE_BASE_URL: url },
+    timeoutMs: ACCEPTANCE_TIMEOUT_MS,
   });
-  if (r.error) throw new CouldNotRun(`running the ticket's acceptance cases failed: ${r.error.code === "ETIMEDOUT" ? `they took over ${ACCEPTANCE_TIMEOUT_MS / 60000} minutes` : r.error.message}\n${tail(r)}`);
+  if (r.timedOut) throw new CouldNotRun(`the ticket's acceptance cases took over ${ACCEPTANCE_TIMEOUT_MS / 60000} minutes, so they were stopped\n${tail(r)}`);
+  if (r.error) throw new CouldNotRun(`running the ticket's acceptance cases failed: ${r.error.message}\n${tail(r)}`);
   let rep;
   try {
     if (fs.statSync(report).mtimeMs < started - 2000) throw new Error("old");
@@ -360,7 +546,7 @@ function runAcceptance({ worktree, ticket, url, cli }) {
 
 // Runs a kit script and returns { status, stdout, stderr }.
 const runKit = (name, args, cwd) =>
-  spawnSync(process.execPath, [path.join(here, name), ...args], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: childEnv });
+  spawnSync(process.execPath, [path.join(here, name), ...args], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: childEnv, windowsHide: true });
 
 // --- the command -------------------------------------------------------------
 
@@ -369,12 +555,14 @@ export function parseArgs(argv) {
     "--worktree": "worktree",
     "--evidence-dir": "evidenceDir",
     "--app-url": "appUrl",
+    "--app-pid": "appPid",
     "--runner": "runner",
     "--command": "command",
     "--library": "library",
     "--decisions": "decisions",
     "--pr": "pr",
     "--page-url": "pageUrl",
+    "--query-timeout": "queryTimeout",
   };
   const opts = {};
   for (let i = 0; i < argv.length; i++) {
@@ -384,7 +572,7 @@ export function parseArgs(argv) {
     if (i + 1 >= argv.length || !argv[i + 1]) return { error: `${argv[i]} needs a value.` };
     opts[k] = argv[++i];
   }
-  for (const k of ["worktree", "evidenceDir", "appUrl"]) if (!opts[k]) return { error: `--${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)} is required.` };
+  for (const k of ["worktree", "evidenceDir", "appUrl", "appPid"]) if (!opts[k]) return { error: `--${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)} is required.` };
   const isUrl = (u, protocols) => {
     try {
       return protocols.includes(new URL(u).protocol);
@@ -393,6 +581,8 @@ export function parseArgs(argv) {
     }
   };
   if (!isUrl(opts.appUrl, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${opts.appUrl}".` };
+  if (!/^[1-9]\d*$/.test(opts.appPid)) return { error: `--app-pid must be the app's process id, not "${opts.appPid}".` };
+  opts.appPid = Number(opts.appPid);
   if (!!opts.runner === !!opts.command) return { error: "Give one of --runner node-test or --command '<template>'." };
   if (opts.runner && opts.runner !== "node-test") return { error: `--runner must be node-test, not "${opts.runner}" (use --command for vitest or jest).` };
   // prove-tests's rules for the template, so both runs take the same one.
@@ -404,6 +594,10 @@ export function parseArgs(argv) {
     opts.pr = Number(opts.pr);
   }
   if (opts.pageUrl !== undefined && !isUrl(opts.pageUrl, ["https:"])) return { error: `--page-url must be an https URL, not "${opts.pageUrl}".` };
+  if (opts.queryTimeout !== undefined) {
+    if (!/^[1-9]\d*$/.test(opts.queryTimeout) || Number(opts.queryTimeout) > 3600) return { error: `--query-timeout must be a whole number of seconds from 1 to 3600, not "${opts.queryTimeout}".` };
+    opts.queryTimeout = Number(opts.queryTimeout);
+  } else opts.queryTimeout = QUERY_TIMEOUT_S;
   return { opts };
 }
 
@@ -425,10 +619,11 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   } catch (e) {
     throw new Refused(`can't read the verifier's draft ${draftFile} (${e.code ?? e.message}): re-verifying rebuilds the evidence from it, so the verifier writes it first`);
   }
-  if (!isObj(draft) || !Array.isArray(draft.checklist)) throw new Refused(`${draftFile} isn't an evidence draft (no checklist)`);
+  const badDraft = draftProblems(draft, evidenceDir);
+  if (badDraft.length) throw new Refused(`the draft ${draftFile} can't be built from (${plural(badDraft.length, "problem")}):\n${badDraft.map((p) => `  - ${p}`).join("\n")}`);
   if (draft.ticket !== old.ticket) throw new Refused(`the draft is for ${draft.ticket}, but evidence.json is for ${old.ticket}`);
   const drift = checklistDrift(draft, old);
-  if (drift.length) throw new Refused(`the draft's checklist isn't the one in evidence.json (${drift.join("; ")}): the verifier builds the evidence from the new draft first (orchestrator-kit-evidence build)`);
+  if (drift.length) throw new Refused(`the draft isn't what evidence.json was built from (${drift.join("; ")}): the verifier builds the evidence from the new draft first (orchestrator-kit-evidence build)`);
 
   const head = git(["rev-parse", "--verify", "HEAD"], worktree);
   if (!head.ok) throw new Refused(`${worktree} isn't a git worktree with a commit: ${head.err}`);
@@ -449,10 +644,17 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   const baseRef = [`origin/${old.base}`, old.base].find((ref) => git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], worktree).ok);
   if (!baseRef) throw new Refused(`neither origin/${old.base} nor ${old.base} is a branch git knows in ${worktree}`);
 
+  // The app: running the latest commit's code, and answering.
+  const stale = appProblem({ pid: opts.appPid, url: opts.appUrl, started: processStart(opts.appPid), moved: headMovedAt(worktree) });
+  if (stale) throw new Refused(stale);
+  if (!(await answers(opts.appUrl))) throw new Refused(`nothing answers at ${opts.appUrl}: start the ticket's app (as the verification guide says), then run this again`);
+
   const oldById = new Map(old.checklist.map((i) => [i.id, i]));
   const items = draft.checklist.filter(isObj);
   const judged = items.filter((i) => i.kind !== "owner" && !String(i.status).startsWith("OWNER"));
   const hasAcceptance = old.checklist.some((i) => (i.evidence ?? []).some((e) => e.type === "acceptance"));
+  // The draft's entries are evidence.json's (the drift check above), so these
+  // are the queries and tests evidence.json already has.
   const queries = judged.flatMap((i) => (i.evidence ?? []).filter((e) => isObj(e) && e.type === "query"));
   const testFiles = [...new Set(judged.flatMap((i) => (i.evidence ?? []).filter((e) => isObj(e) && e.type === "test").map((e) => e.file)))];
 
@@ -464,7 +666,6 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
       if (e instanceof CouldNotRun) throw new Refused(`the ticket's acceptance cases can't be re-run: ${e.message}`);
       throw e;
     }
-    if (!(await answers(opts.appUrl))) throw new Refused(`nothing answers at ${opts.appUrl}: start the ticket's app (as the verification guide says), then run this again`);
   }
   const shell = queries.length ? findShell() : null;
   if (queries.length && !shell)
@@ -478,7 +679,7 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
     if (hasAcceptance) {
       say(`Running the ticket's acceptance cases (tagged @${old.ticket}) against ${opts.appUrl}...`);
       try {
-        run = runAcceptance({ worktree, ticket: old.ticket, url: opts.appUrl, cli });
+        run = await runAcceptance({ worktree, ticket: old.ticket, url: opts.appUrl, cli });
       } catch (e) {
         if (e instanceof CouldNotRun) throw new Refused(e.message);
         throw e;
@@ -491,12 +692,12 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
     }
 
     const testRuns = new Map();
-    testFiles.forEach((rel, i) => testRuns.set(rel, runTestFile(worktree, rel, path.join(tmp, `unit-${i}.json`), opts)));
+    for (const [i, rel] of testFiles.entries()) testRuns.set(rel, await runTestFile(worktree, rel, path.join(tmp, `unit-${i}.json`), opts));
 
     const outputs = new Map();
     const queryRuns = new Map();
     for (const q of queries) {
-      const r = runQuery(shell, q.command, worktree);
+      const r = await runQuery(shell, q.command, worktree, opts.queryTimeout);
       queryRuns.set(q, r);
       outputs.set(q, r.output);
     }
@@ -554,7 +755,7 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
     for (const n of plan.notes) if (!/^the library ran at /.test(n)) say(`Note: ${n}`);
     if (plan.problems.length)
       throw new Refused(`the evidence can't be rebuilt (${plural(plan.problems.length, "problem")}):\n${plan.problems.map((p) => `  - ${p}`).join("\n")}`);
-    let data = keepForVerifier(plan.data, verdicts, oldById);
+    let { data, copies } = keepForVerifier(plan.data, plan.copies, verdicts, oldById);
     if (!opts.decisions) data = { ...data, decisions: old.decisions };
     const invalid = validateEvidence(data);
     if (invalid.length) throw new Refused(`the rebuilt evidence wouldn't be valid: ${invalid.join("; ")}`);
@@ -566,15 +767,15 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
       say(`Library: ${opts.library ? `from ${opts.library}` : "kept from the evidence"}; it ran at ${short(lib.commit)}, ${n === 0 ? "which is HEAD" : `${plural(n, "commit")} before HEAD`}.`);
     }
 
-    writeBuild({ data, copies: plan.copies }, evidenceDir);
-    summary(data, verdicts, oldById, sha, file, print);
+    writeBuild({ data, copies }, evidenceDir);
+    summary(data, verdicts, sha, file, print);
     return 0;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-function summary(data, verdicts, oldById, sha, file, print) {
+function summary(data, verdicts, sha, file, print) {
   const at = short(sha);
   const pick = (v) => data.checklist.filter((i) => verdicts.get(i.id)?.verdict === v);
   const passed = pick("pass");
@@ -616,6 +817,7 @@ async function main(argv) {
     console.error(`${error}\n${USAGE}`);
     return 2;
   }
+  stopOnSignals();
   try {
     return await reverify(opts);
   } catch (e) {

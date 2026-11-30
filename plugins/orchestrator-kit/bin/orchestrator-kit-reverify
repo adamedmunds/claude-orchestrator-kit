@@ -1,6 +1,6 @@
 #!/bin/sh
 # Re-verifying a ticket after a new commit (scripts/reverify.mjs):
-#   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
+#   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> --app-pid <pid>
 #       (--runner node-test | --command '<template>') [--library <file>] [--decisions <file>]
 # Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
 # PowerShell runs orchestrator-kit-reverify.cmd instead.
