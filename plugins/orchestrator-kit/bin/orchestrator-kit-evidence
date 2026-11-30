@@ -1,0 +1,6 @@
+#!/bin/sh
+# The evidence.json format, and checking a file against it (scripts/evidence.mjs):
+#   orchestrator-kit-evidence format | check <file> | ready <file> --head <sha>
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-evidence.cmd instead.
+exec node "$(dirname "$0")/../scripts/evidence.mjs" "$@"

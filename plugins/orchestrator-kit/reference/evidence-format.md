@@ -1,0 +1,192 @@
+# `evidence.json`: format 1
+
+One file per ticket, at `<notes folder>/runs/<ticket>-<slug>/evidence/evidence.json` in the main checkout, next to the screenshots and videos it points at. The verifier writes it; the orchestrator regenerates it when it re-verifies. The proof page, the PR body and the PR gates read it, and nothing else is trusted: a check that isn't in this file didn't happen.
+
+Check a file with `orchestrator-kit-evidence check '<file>'`, and whether it is enough to open or update a PR at a commit with `orchestrator-kit-evidence ready '<file>' --head '<sha>'`. This page is printed by `orchestrator-kit-evidence format`.
+
+## Rules for the whole file
+
+- **Every key is listed below**; any other key is an error (so a typo can't hide a field). Keys marked *optional* may be left out; the others are required, with `null` where the text says so.
+- **Commits** are full SHAs (40 or 64 lowercase hex characters), never short ones or branch names.
+- **Times** are UTC ISO 8601, e.g. `2026-11-30T14:05:09Z` (milliseconds allowed).
+- **Paths inside the evidence folder** (screenshots, videos, results files, diagrams) are relative to the folder holding `evidence.json`, with forward slashes, no `..`: `videos/refund-a-payment.webm`. The proof page is published with these files at the same paths.
+- **Paths in the repo** (`spec`, a test's `file`) are relative to the repo root, forward slashes, no `..`: `acceptance/refunds/refund.spec.ts`.
+- Text is plain words for a reader who doesn't know the kit (design: anti-goals). Markdown is not rendered except in `releaseNotes`.
+
+## Top level
+
+| Key | Type | Meaning |
+|---|---|---|
+| `format` | `1` | This format's version. |
+| `ticket` | string | Ticket key, e.g. `ABC-123`. |
+| `title` | string | Ticket title in plain words. |
+| `branch` | string | The ticket branch. |
+| `base` | string | The branch it builds on (`main`, or an epic branch). |
+| `commit` | SHA | The commit this evidence covers: the ticket worktree's HEAD when it was written. |
+| `generatedAt` | time | When this file was written. |
+| `pr` | integer or `null` | PR number once the PR is open. |
+| `pageUrl` | string or `null` | The proof page's URL once published (`https://…`), or `null` (not published, or published to the notes folder). |
+| `summary` | object | See **Summary**. |
+| `releaseNotes` | string or `null` | What the project file says a PR's release notes must cover, written for this ticket; `null` when the project needs none. |
+| `checklist` | array | The done-checklist, one entry per item, in the brief's order. At least one. See **Checklist items**. |
+| `changedCases` | object or `null` | Changes to existing acceptance cases. `null` only before the changed-cases check has run. See **Changed cases**. |
+| `testsFailBefore` | object or `null` | The tests-fail-before check. `null` when the ticket adds or changes no unit or integration tests. See **Tests that prove it**. |
+| `library` | object or `null` | The last run of the whole acceptance library. `null` until it has run. See **Library**. |
+| `decisions` | array | Rows from the ticket's decision log (`decisions.tsv`), oldest first. May be empty. |
+| `review` | object or `null` | Code review summary; `null` before review. |
+| `risk` | array | Blast-radius risks. May be empty. |
+| `howItWorks` | object or `null` | *Optional.* Step-by-step diagrams, only for tickets that change how something works. |
+| `followUps` | array | *Optional.* Follow-up and fix tickets, drafted or filed. |
+
+## Summary
+
+`{ "what": "...", "why": "...", "scope": "...", "outOfScope": "...", "tradeoffs": "..." }`
+
+All strings. `what` and `why` must be non-empty; the others may be `""`, and an empty one is left off the page and the PR body.
+
+## Checklist items
+
+```json
+{
+  "id": "AC2",
+  "text": "Refunding £20 of a £50 payment leaves £30 refundable, shown on the payment page",
+  "kind": "web",
+  "status": "PASS",
+  "checkedAt": "3f9c…",
+  "note": "Refunded £20 from the payment page; it then showed £30 refundable.",
+  "evidence": [ … ]
+}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `id` | string | Unique in the file; the brief's item id (`AC2`). |
+| `text` | string | The item as the brief words it. |
+| `kind` | `unit` \| `web` \| `api` \| `db` \| `owner` | How it is checked: a unit/integration test, the website (acceptance script on video), the API, a read-only database query, or by the owner. |
+| `status` | `PASS` \| `FAIL` \| `OWNER CHECK` \| `OWNER CONFIRMED` | See below. |
+| `checkedAt` | SHA or `null` | The commit it was checked at. Required (a SHA) for `PASS` and `FAIL`; `null` or a SHA otherwise. |
+| `note` | string | *Optional.* What was done and seen, in a sentence or two. For a `FAIL`, what was expected and what happened. |
+| `evidence` | array | The evidence entries (below). |
+| `owner` | object | *Optional, and only for the `OWNER …` statuses.* See below. |
+
+**Statuses**
+- `PASS`: checked at `checkedAt` and it did what the item says. Needs at least one evidence entry.
+- `FAIL`: checked at `checkedAt` and it didn't. Needs a `note` or at least one evidence entry.
+- `OWNER CHECK`: only the owner can check it (the project file lists what only the owner can check). It holds a PR back unless `owner.deferred` is `true`: the owner said explicitly to check it later.
+- `OWNER CONFIRMED`: the owner checked it. Needs `owner.note`, `owner.confirmedAt` (the commit they checked) and `owner.confirmedOn` (when). A confirmation carries over to later commits; the page says when it is older than `commit`, and the orchestrator asks again only if a later change touched what was confirmed.
+
+**`owner`**: `{ "deferred": true }` on an `OWNER CHECK`; `{ "note": "...", "confirmedAt": "<SHA>", "confirmedOn": "<time>" }` on an `OWNER CONFIRMED`. No other keys.
+
+### Evidence entries
+
+Each has a `type`. The page shows them in the order given.
+
+| `type` | Keys | Re-run by the orchestrator? |
+|---|---|---|
+| `acceptance` | `spec` (repo path), `test` (test title), `step` (the `ac()` label), `status` (`passed` \| `failed` \| `interrupted`), `video` (evidence path or `null`), `startMs`, `endMs` (step times in the video, ms, `endMs` may be `null`), `results` (*optional*: evidence path of the copied `acceptance-results.json`) | yes: re-runs the spec |
+| `test` | `file` (repo path), `name` (full test name) | yes: through the tests-fail-before check and the test command |
+| `query` | `command` (the exact read-only command run, query included, as the verification guide gives it), `output` (what it printed, trimmed), `expect`: `{ "contains": ["…"] }` (every string must appear in the output) or `{ "equals": "…" }` (the trimmed output) | yes: runs `command` and checks `expect` |
+| `request` | `method`, `url`, `status` (HTTP status, integer), `request` and `response` (*optional*: body excerpts, strings) | no |
+| `screenshot` | `path` (evidence path), `caption` | no |
+| `file` | `path` (evidence path), `caption`: any other file, such as a downloaded CSV or a log | no |
+| `manual` | `text`: what was done by hand or through the browser tools, and what was seen | no: sends the verifier back |
+
+An item **needs the verifier again** on re-verification when it has a `manual` entry, or has no `acceptance`, `test` or `query` entry. `api` items always go through the acceptance library (Playwright's request API), so they re-run as `acceptance` entries; a `request` entry alongside shows the call.
+
+## Changed cases
+
+The diff of `acceptance/` against `origin/<base>`, made by the changed-cases check, not by hand.
+
+```json
+{
+  "commit": "<SHA the diff was taken at>",
+  "baseCommit": "<SHA of origin/<base>>",
+  "flagged": [
+    { "file": "acceptance/refunds/refund.spec.ts", "test": "refund a payment", "change": "assertion-changed",
+      "old": "await expect(page.getByText('Refunded')).toBeVisible();",
+      "new": "await expect(page.getByText('Refund issued')).toBeVisible();",
+      "reason": "AC 3 renames the confirmation message." }
+  ],
+  "maintenance": [
+    { "file": "acceptance/refunds/refund.spec.ts", "test": "refund a payment", "summary": "button found by its label instead of a test id" }
+  ]
+}
+```
+
+- `change` is one of `step-renamed`, `assertion-changed`, `step-removed`, `case-removed`, `case-renamed`. `old` and `new` are strings or `null` (`new` is `null` for a removal).
+- `reason` is the verifier's one line on why the agreed behaviour changed; `null` until written. A PR can't open while one is `null` or empty.
+- `test` is `null` when the change is outside any one test (say, a whole file removed).
+- `maintenance` entries: `file`, `test` (string or `null`), `summary`. Changes to how a check gets somewhere (locators, navigation, waits), folded away on the page.
+
+## Tests that prove it
+
+The tests-fail-before check: the branch's new and changed test files run against the base.
+
+```json
+{
+  "commit": "<SHA the test files came from>",
+  "baseCommit": "<SHA they were run against>",
+  "command": "npx vitest run <file> --reporter=json --outputFile=<report>",
+  "tests": [
+    { "file": "src/refunds.test.ts", "name": "refunds > leaves the rest refundable", "bucket": "failed-on-base", "excerpt": "expected 30 to equal 50" }
+  ]
+}
+```
+
+`bucket` is one of:
+- `failed-on-base`: an assertion failed on the base, so the test proves the change;
+- `could-not-run-on-base`: the test errored before reaching its assertions on the base (the code it tests is new, or the file couldn't load), which proves less;
+- `passed-on-base`: it passes without the change: fine for a refactor, a warning for a feature.
+
+`excerpt` is the line or two of output that put it in its bucket (`""` for `passed-on-base`).
+
+## Library
+
+The last run of the whole acceptance library, with failures outside this ticket's checklist re-run 3 times on the branch and on the base.
+
+```json
+{
+  "commit": "<SHA the library ran at>",
+  "baseCommit": "<SHA of origin/<base> used for the re-runs, or null if nothing was re-run>",
+  "ranAt": "<time>",
+  "total": 42, "passed": 40, "failed": 2,
+  "brokeIt": [],
+  "alreadyBroken": [ { "file": "acceptance/export/csv.spec.ts", "test": "exports a CSV", "branch": { "passed": 0, "runs": 3 }, "base": { "passed": 0, "runs": 3 }, "fixTicket": "ABC-140" } ],
+  "unreliable": [ { "file": "acceptance/search/live.spec.ts", "test": "results update as you type", "branch": { "passed": 2, "runs": 3 }, "base": { "passed": 3, "runs": 3 }, "fixTicket": null } ],
+  "setAside": 3
+}
+```
+
+- `total`, `passed`, `failed`: counts from the run, not counting set-aside (`@flaky`) cases. `passed + failed` is at most `total` (the rest were skipped).
+- `brokeIt`: passes on the base, fails on the branch: this ticket broke it, and a PR can't open while this has entries.
+- `alreadyBroken`: fails on the base too. `unreliable`: passed sometimes, on either side; tagged `@flaky`.
+- Each case: `file`, `test`, `branch` and `base` (`{ "passed": n, "runs": n }`, or `null` for a side that wasn't run), `fixTicket` (ticket key, or `null` while it's only drafted in `followUps`).
+- `setAside`: how many cases in the whole library are tagged `@flaky`, this ticket's and older ones. The page always shows it.
+- A ticket holding the migration slot can't compare against the base (unless the verification guide gives a separate base database), so its outside failures go in `brokeIt`.
+
+## Decisions, review, risk
+
+- `decisions[]`: `{ "ts", "phase", "decision", "why", "principle", "evidence", "result" }`, all strings, as in the decision log (`ts` is its time).
+- `review`: `{ "rounds": n, "fixed": [ { "severity": "red" | "yellow", "summary": "...", "principle": "..." } ], "notes": ["..."] }`. `fixed` holds the 🔴 (`red`) and 🟡 (`yellow`) findings that were fixed; `notes` the 🟢 ones left open. `principle` is *optional*.
+- `risk[]`: `{ "risk": "...", "confidence": 1-5, "evidence": "..." }`, the blast-radius ladder: 1 said so, 2 pointed at code, 3 walked through, 4 ran it, 5 reproduced in the app.
+
+## How it works now (optional)
+
+`{ "title": "...", "steps": [ { "caption": "...", "image": "<evidence path>" | null, "text": "..." } ] }`, at least one step. Each step builds on the last; `image` is usually an SVG in the evidence folder.
+
+## Follow-ups (optional)
+
+`[ { "title": "...", "kind": "fix" | "follow-up", "status": "draft" | "approved" | "posted", "key": "<ticket key>" | null, "url": "https://…" | null } ]`. Fix tickets from the library (`alreadyBroken`, `unreliable`) are drafted here and filed only once the owner approves.
+
+## Ready for a PR
+
+`orchestrator-kit-evidence ready` (and the PR gates) say a file is enough to open or update a PR at commit `<head>` when:
+
+1. the file is valid (everything above);
+2. `commit` is `<head>`;
+3. every item is `PASS` checked at `<head>`, `OWNER CONFIRMED` (at any commit), or `OWNER CHECK` with `owner.deferred`;
+4. `changedCases` is present, taken at `<head>`, and every flagged change has a reason;
+5. `testsFailBefore`, when present, was run with the test files from `<head>`;
+6. `library` is present and its `brokeIt` is empty (it may have run at an earlier commit: the whole library re-runs before the PR opens and again only when a base merge touches the ticket's areas).
+
+It lists everything that falls short, not just the first.
