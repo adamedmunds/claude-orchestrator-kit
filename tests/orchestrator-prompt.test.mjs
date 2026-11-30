@@ -92,14 +92,20 @@ describe("the orchestrator's flow: what it must do", () => {
   test("apps restart after every new commit, before the verifier or a re-verify", () => {
     const apps = section(orch, "Apps");
     assert.match(apps, /\*\*Restart it after every new commit on the branch\*\*, before the verifier or a re-verify runs/);
-    assert.match(apps, /`orchestrator-kit-reverify` and the verifier's `orchestrator-kit-evidence build` check every app process: one `--app-url` per process the guide starts for the ticket/);
+    assert.match(apps, /`orchestrator-kit-reverify` and the verifier's `orchestrator-kit-evidence build` check every app process: one `--app-url` per app process the tests reach/);
+    assert.match(apps, /one `--service-url` per service of the shared local stack that the verification guide lists/);
+    assert.match(apps, /A `--service-url` is trusted without checks, so never give the ticket's own app as one; a port given as both is refused/);
     assert.match(apps, /the first is the URL the acceptance cases run against/);
-    assert.match(apps, /made with an older `acceptance\/_kit\/ac\.ts`, or that talked to a local port that isn't one of the `--app-url`s/);
+    assert.match(apps, /made with an older `acceptance\/_kit\/ac\.ts`, or answered on a local port that isn't one of the `--app-url`s or `--service-url`s/);
     assert.match(apps, /A refusal names its cause: a tracked file written after the app started .*or HEAD's log written after the app started .*The fix is the same: restart, run again, build\./);
     assert.match(apps, /`--app-url 'none'`, alone, only when the ticket has no acceptance results and no library run at HEAD/);
-    assert.match(section(orch, "Re-verifying"), /Give `--app-url '<another app process URL>'` again for each other process the guide starts for the ticket .*the first `--app-url` is the one the acceptance cases run against/);
-    assert.match(verifier, /one `--app-url` per process the guide starts for the ticket, the ticket's URL first/);
-    assert.match(verifier, /made with an older `acceptance\/_kit\/ac\.ts`, or that talked to a local port that isn't one of the `--app-url`s/);
+    assert.match(section(orch, "Re-verifying"), /Give `--app-url '<another app process URL>'` again for each other app process the tests reach .*the first `--app-url` is the one the acceptance cases run against/);
+    assert.match(section(orch, "Re-verifying"), /Add `--service-url '<each shared-stack service URL the verification guide lists>'`, once per service/);
+    assert.doesNotMatch(orch + verifier, /"[^"]*was started before the latest commit[^"]*"/, "an old refusal message quoted word for word");
+    assert.match(verifier, /one `--app-url` per app process the tests reach, the ticket's URL first/);
+    assert.match(verifier, /one `--service-url` per service of the shared local stack that the verification guide lists/);
+    assert.match(verifier, /A `--service-url` is trusted without checks, so never give the ticket's own app as one/);
+    assert.match(verifier, /made with an older `acceptance\/_kit\/ac\.ts`, or that talked to a local port that isn't one of the `--app-url`s or `--service-url`s/);
     assert.match(verifier, /a test that calls another local app process needs that process's URL given too, restarted like the rest/);
     assert.match(verifier, /Give the build `--app-url 'none'`, alone, only when the ticket has no acceptance results and no library run at HEAD/);
   });
@@ -262,12 +268,8 @@ describe("the prompts' kit commands", () => {
       return out;
     });
     test(`${name}: options named on their own`, () => assert.ok(alone.length >= (name === "orchestrator" ? 5 : 2)));
-    // `evidence build --app-url` is built on its own branch; this checks it
-    // once both are merged.
-    const pending = (owner, span) =>
-      owner === "orchestrator-kit-evidence" && span.startsWith("--app-url") && !has(usage(owner), "--app-url") && "evidence build's --app-url isn't on this branch yet";
     for (const { span, owner } of alone)
-      test(`${name}: ${span.slice(0, 50)} (${owner ?? "no command before it"})`, { skip: pending(owner, span) }, () => {
+      test(`${name}: ${span.slice(0, 50)} (${owner ?? "no command before it"})`, () => {
         const flag = /^--[a-z][a-z-]*/.exec(span)[0];
         // A kit command's option is checked against its usage; one with no
         // command before it must be some kit command's. gh's and git's aren't.
