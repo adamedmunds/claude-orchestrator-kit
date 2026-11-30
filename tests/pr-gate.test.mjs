@@ -186,6 +186,34 @@ describe("gh pr create", () => {
     });
     assert.match(judge(CREATE).reason, /this ticket broke "lists payments"/);
   });
+  // Library failures that couldn't be compared with the base (base null).
+  const notCompared = (test, override) => ({ file: `acceptance/x/${test.replaceAll(" ", "-")}.spec.ts`, test, branch: { passed: 0, runs: 3 }, base: null, fixTicket: null, ...(override ? { override } : {}) });
+  const WORD = { note: "Another team's page.", givenAt: TIP, givenOn: "2026-11-30T14:05:09Z" };
+  const withBroke = (...cases) =>
+    evidence((d) => {
+      d.library.failed += cases.length;
+      d.library.total += cases.length;
+      d.library.brokeIt.push(...cases);
+    });
+  test("library failures that couldn't be compared, each overridden by the owner: allowed, for the PR and a push", () => {
+    withBroke(notCompared("lists payments", WORD), notCompared("exports a CSV", WORD));
+    assert.equal(judge(CREATE).reason, "");
+    assert.equal(decision(`git -C ${W} push origin HEAD`, main, { openPr: prOpen(7) }), "allow");
+  });
+  test("one not overridden: blocked, naming it", () => {
+    withBroke(notCompared("lists payments", WORD), notCompared("exports a CSV"));
+    const r = judge(CREATE);
+    assert.equal(r.decision, "deny");
+    assert.match(r.reason, /- "exports a CSV" \("acceptance\/x\/exports-a-CSV\.spec\.ts"\) fails on this branch and couldn't be compared with "main", so it counts as broken by this ticket; only the owner can say it isn't this ticket's/);
+    assert.doesNotMatch(r.reason, /lists payments/);
+  });
+  test("a compared failure: blocked even when every other is overridden; an override on it makes the file invalid", () => {
+    const broke = { file: "acceptance/x/y.spec.ts", test: "adds a thing", branch: { passed: 0, runs: 3 }, base: { passed: 3, runs: 3 }, fixTicket: null };
+    withBroke(notCompared("lists payments", WORD), broke);
+    assert.match(judge(CREATE).reason, /this ticket broke "adds a thing"/);
+    withBroke({ ...broke, override: WORD });
+    assert.match(judge(CREATE).reason, /isn't valid .*brokeIt\[0\]\.override: a failure that was compared with the base can't be overridden/);
+  });
   test("the whole library ran at an earlier commit: blocked (opening a PR needs it at the tip)", () => {
     evidence((d) => (d.library.commit = EARLIER));
     assert.match(judge(CREATE).reason, /last ran at commit .{7}, not the latest commit, .{7}: run it again before the PR opens/);
