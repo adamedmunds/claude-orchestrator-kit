@@ -17,11 +17,20 @@
 // re-run). `setAside` is how many cases are tagged @flaky; a case tagged
 // with the ticket's key is never set aside, @flaky or not.
 //
-// A base app that is down, or the branch's app given as the base, would make
-// every failure look already broken. So --base-url must differ from
-// --branch-url (a usage error otherwise), both apps must answer HTTP, and one
-// case that passed in the main run (not the ticket's own) is first run once
-// against the base: if it fails there, nothing is sorted and it exits 1.
+// The report must be from one run of the whole library: a run filtered with
+// --grep, a file or folder, --project, --shard, --last-failed and the like
+// leaves failures out, so it is refused (exit 1). Playwright records the
+// command line in the report.
+//
+// A base app that is down, isn't the base, or is a copy of the branch's app
+// would make failures look already broken. So --base-url must differ from
+// --branch-url (a usage error otherwise), both apps must answer HTTP, and two
+// checks run once against the base first: a case that passed in the main
+// run (not the ticket's own) must pass there (if not, nothing is sorted and
+// it exits 1), and one of the ticket's own cases that passed must fail there
+// (they check what the ticket added). When there's no case for either check,
+// or all of the ticket's own pass on the base too, the base can't be told
+// apart from the branch: it isn't compared against, and stderr says why.
 //
 // Every other failure is re-run --runs times against the ticket's app
 // (--branch-url) and --runs times against the base's app (--base-url), with
@@ -36,10 +45,11 @@
 //   anything else (passed sometimes, on either side,
 //   or passed every re-run after failing once)      -> unreliable
 //
-// With --base-url none or --migration-slot (a ticket holding the migration
+// With --base-url none, --migration-slot (a ticket holding the migration
 // slot, whose base runs would use a database that already has its
-// migration), nothing runs against the base: every outside failure goes in
-// brokeIt with base: null, and the command says it couldn't compare.
+// migration), or a base that can't be told apart from the branch (above),
+// nothing is compared against the base: every outside failure goes in
+// brokeIt with base: null, and the command says why on stderr.
 // --base-commit is the commit the base app runs (a SHA, or a ref such as
 // origin/main, resolved in the worktree); it is recorded as `baseCommit`, and
 // needed whenever the base runs.
@@ -128,9 +138,9 @@ const hasTag = (c, tag) => c.tags.some((t) => t.toLowerCase() === tag.toLowerCas
 const failedIn = (c) => c.runs.includes("failed");
 const passedIn = (c) => !failedIn(c) && c.runs.includes("passed");
 
-// The counts from the main run, the failures to re-run, and a passing case
-// to check the base app with. Cases tagged @flaky before the run are left
-// out of the counts (setAside counts them), except the ticket's own: a
+// The counts from the main run, the failures to re-run, and the cases that
+// check the base app is the base. Cases tagged @flaky before the run are
+// left out of the counts (setAside counts them), except the ticket's own: a
 // ticket can't set aside its own checks. The ticket's own failures are
 // counted, not re-run.
 export function countRun(cases, ticket) {
@@ -145,9 +155,62 @@ export function countRun(cases, ticket) {
     ticketFailed: own.length,
     setAside: cases.length - counted.length,
     outside: failed.filter((c) => !own.includes(c)),
-    // Not the ticket's own: those may check what only the branch has.
+    // Passed, and not the ticket's own (those may check what only the
+    // branch has): should pass on the base too.
     control: counted.find((c) => passedIn(c) && !isOwn(c)) ?? null,
+    // The ticket's own that passed: what the ticket added, so at least one
+    // should fail on the base.
+    ownPassed: counted.filter((c) => passedIn(c) && isOwn(c)),
   };
+}
+
+// Command-line options that don't change which tests run or how often, and
+// whether each takes a value.
+const WHOLE_RUN_OPTIONS = {
+  "--config": true,
+  "-c": true,
+  "--reporter": true,
+  "--workers": true,
+  "-j": true,
+  "--output": true,
+  "--trace": true,
+  "--timeout": true,
+  "--headed": false,
+  "--quiet": false,
+  "-q": false,
+  "--forbid-only": false,
+  "--fully-parallel": false,
+  "--pass-with-no-tests": false,
+};
+// Options that pick tests (or cut the run short) and take a value, so the
+// value isn't mistaken for a file argument.
+const FILTER_OPTIONS_WITH_VALUE = ["--grep", "-g", "--grep-invert", "--project", "--shard", "--max-failures", "--repeat-each", "--retries", "--test-list", "--test-list-invert", "--global-timeout"];
+
+// Why a report isn't from one run of the whole library, in plain words: []
+// when it is. Read from the command line Playwright records in the report
+// (config.argv) and its config. Fails closed: a report that doesn't record
+// its command line can't be shown to be whole.
+export function partialRun(report) {
+  const c = report?.config ?? {};
+  if (!Array.isArray(c.argv)) return ["the report doesn't record the command it was run with (a newer @playwright/test does), so it can't be shown to cover the whole library"];
+  const at = c.argv.indexOf("test");
+  if (at < 0) return [`it wasn't made by \`playwright test\` (${c.argv.slice(1).join(" ")})`];
+  const why = [];
+  const args = c.argv.slice(at + 1);
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    const name = a.startsWith("--") && a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+    if (Object.hasOwn(WHOLE_RUN_OPTIONS, name)) {
+      if (WHOLE_RUN_OPTIONS[name] && name === a) i++;
+    } else if (a.startsWith("-")) {
+      why.push(`it was run with ${a}${FILTER_OPTIONS_WITH_VALUE.includes(name) && name === a && i + 1 < args.length ? ` ${args[i + 1]}` : ""}`);
+      if (FILTER_OPTIONS_WITH_VALUE.includes(name) && name === a) i++;
+    } else why.push(`it was run on ${a} only`);
+  }
+  if (c.shard) why.push(`it was shard ${c.shard.current} of ${c.shard.total}`);
+  if (c.grepInvert) why.push("its config leaves tests out (grepInvert)");
+  if (c.maxFailures > 0) why.push(`its config stops after ${c.maxFailures} failure${c.maxFailures === 1 ? "" : "s"} (maxFailures)`);
+  return why;
 }
 
 // Which row a re-run case goes in. `branch` and `base` are { passed, runs };
@@ -265,20 +328,35 @@ export function sameApp(a, b) {
 }
 
 // The `library` section for a main run's report, re-running its outside
-// failures. Returns { library, toTag, compared, notes } and throws
-// CouldNotRun. `rerunner` and `probe` stand in for rerun() and answers() in
-// tests.
+// failures. Returns { library, toTag, compared, why } and throws
+// CouldNotRun. `why` says why the base wasn't compared against (null when it
+// was). `rerunner` and `probe` stand in for rerun() and answers() in tests.
 //
-// A base app that is down, or isn't the base at all, would make every
-// failure look already broken. So before the re-runs both apps must answer,
-// and one case that passed in the main run (not the ticket's own) must pass
-// against the base too.
+// The report must be one run of the whole library (partialRun): a filtered
+// run would leave failures out.
+//
+// A base app that is down, isn't the base, or is another copy of the
+// branch's app would make failures look already broken. So before the
+// re-runs both apps must answer, and two checks run once against the base:
+//   - a case that passed in the main run, not the ticket's own, must pass
+//     there too (if it fails, this exits: something other than the base is
+//     at that URL);
+//   - of the ticket's own cases that passed (up to 5), at least one must fail
+//     there: they check what the ticket added.
+// When either check has no case to use, or every one of the ticket's own
+// cases passes on the base too (a refactor, or a copy of the branch's app),
+// the base can't be told apart, so it isn't compared against: every outside
+// failure goes in brokeIt with base null, and `why` says so.
 export async function classifyLibrary({ worktree, report, ticket, branchUrl, baseUrl, baseCommit = null, runs = 3, migrationSlot = false, rerunner = rerun, probe = answers }) {
   const commit = git(["rev-parse", "HEAD"], worktree);
   if (!commit) throw new CouldNotRun(`${worktree} isn't a git worktree with a commit`);
+  const partial = partialRun(report);
+  if (partial.length)
+    throw new CouldNotRun(`the report isn't from one run of the whole library (${partial.join("; ")}): run the whole library (npm run acceptance, with no filter), then classify its report`);
   const cases = readCases(report);
   const counts = countRun(cases, ticket);
-  const compare = !migrationSlot && baseUrl !== null;
+  let compare = !migrationSlot && baseUrl !== null;
+  let why = migrationSlot ? "this ticket holds the migration slot" : baseUrl === null ? "no base app was given" : null;
   let base = null;
   if (compare && counts.outside.length) {
     if (!baseCommit) throw new CouldNotRun("--base-commit is needed to re-run against the base");
@@ -287,7 +365,7 @@ export async function classifyLibrary({ worktree, report, ticket, branchUrl, bas
   }
   const library = {
     commit,
-    baseCommit: base,
+    baseCommit: null,
     ranAt: ranAt(report),
     total: counts.total,
     passed: counts.passed,
@@ -298,7 +376,6 @@ export async function classifyLibrary({ worktree, report, ticket, branchUrl, bas
     unreliable: [],
     setAside: counts.setAside,
   };
-  const notes = [];
   if (counts.outside.length) {
     // Playwright first: it's local, and cheap to check.
     const cli = rerunner === rerun ? findPlaywright(worktree) : undefined;
@@ -306,16 +383,34 @@ export async function classifyLibrary({ worktree, report, ticket, branchUrl, bas
     for (const [what, url] of [["the ticket's app", branchUrl], ...(compare ? [["the base app", baseUrl]] : [])])
       if (!(await probe(url))) throw new CouldNotRun(`nothing answers at ${url} (${what}): start it, then run this again`);
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-library-"));
+    const unconfirmed = (reason) => {
+      compare = false;
+      why = `couldn't confirm the app at ${baseUrl} is the base: ${reason}`;
+    };
     try {
-      if (compare && counts.control) {
+      if (compare) {
         const c = counts.control;
-        const check = rerunner({ worktree, cases: [c], url: baseUrl, runs: 1, scratch, side: "control", cli }).get(c.key);
-        if (check.passed < check.runs)
-          throw new CouldNotRun(
-            `the base app at ${baseUrl} doesn't pass "${c.test}" (${c.file}), a check that passes on the branch: is it running the base (${baseCommit})? Nothing was sorted.`,
-          );
-      } else if (compare)
-        notes.push(`no case outside this ticket's own passed in the main run, so the base app at ${baseUrl} was only checked to answer, not to pass a check`);
+        if (!c) unconfirmed("no case outside this ticket's own passed in the main run, so none could show it passes what the branch passes");
+        else {
+          const check = rerunner({ worktree, cases: [c], url: baseUrl, runs: 1, scratch, side: "control", cli }).get(c.key);
+          if (check.passed < check.runs)
+            throw new CouldNotRun(
+              `the base app at ${baseUrl} doesn't pass "${c.test}" (${c.file}), a check that passes on the branch: is it running the base (${baseCommit})? Nothing was sorted.`,
+            );
+        }
+      }
+      if (compare) {
+        const own = counts.ownPassed.slice(0, 5);
+        if (!own.length) unconfirmed("none of this ticket's own cases passed in the main run, so none could show it differs from the branch");
+        else {
+          const res = rerunner({ worktree, cases: own, url: baseUrl, runs: 1, scratch, side: "reverse", cli });
+          if (own.every((c) => res.get(c.key).passed === res.get(c.key).runs))
+            unconfirmed(
+              `every one of this ticket's own cases that passed on the branch passes there too (${own.map((c) => `"${c.test}"`).join(", ")}). That is expected of a refactor, and also of a copy of the branch's app`,
+            );
+        }
+      }
+      if (compare) library.baseCommit = base;
       const branchRuns = rerunner({ worktree, cases: counts.outside, url: branchUrl, runs, scratch, side: "branch", cli });
       const baseRuns = compare ? rerunner({ worktree, cases: counts.outside, url: baseUrl, runs, scratch, side: "base", cli }) : null;
       for (const c of counts.outside) {
@@ -327,7 +422,7 @@ export async function classifyLibrary({ worktree, report, ticket, branchUrl, bas
       fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
     }
   }
-  return { library, toTag: library.unreliable, compared: compare, notes };
+  return { library, toTag: library.unreliable, compared: compare, why };
 }
 
 // When the main run started: the report's start time, as a UTC time.
@@ -408,7 +503,7 @@ async function main(argv) {
     console.error(`Couldn't sort the library's failures: ${e.message}`);
     return 1;
   }
-  const { library, toTag, compared, notes } = result;
+  const { library, toTag, compared, why } = result;
   const text = `${JSON.stringify(library, null, 2)}\n`;
   if (opts.out) writeAtomic(opts.out, text);
   else process.stdout.write(text);
@@ -419,12 +514,11 @@ async function main(argv) {
   );
   if (!compared)
     console.error(
-      `Couldn't compare against ${opts.baseCommit ?? "the base"} (${opts.migrationSlot ? "this ticket holds the migration slot" : "no base app"}): ${
+      `Couldn't compare against ${opts.baseCommit ?? "the base"} (${why}): ${
         outside ? "every failure outside this ticket's own cases is counted as broken by this ticket" : "but nothing outside this ticket's own cases failed"
       }.`,
     );
   for (const k of ["brokeIt", "alreadyBroken", "unreliable"]) if (library[k].length) console.error(`${k}: ${library[k].map((c) => `"${c.test}" (${c.file})`).join(", ")}`);
-  for (const n of notes) console.error(`Note: ${n}.`);
   if (toTag.length) {
     console.error("Tag these cases @flaky in acceptance/ (add the tag to each test's tag list), and draft a fix ticket for each:");
     for (const c of toTag) console.error(`  - ${c.file}: "${c.test}"`);
