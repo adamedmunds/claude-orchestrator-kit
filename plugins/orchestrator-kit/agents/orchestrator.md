@@ -91,6 +91,17 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 
 Keep each ticket's `ledger.md` up to date as you go: each slice, gate results, review rounds used so far, decisions and accepted deviations.
 
+## Publishing the proof page
+
+A ticket's evidence is `<notes folder>/runs/<ticket>-<slug>/evidence/evidence.json` in the main checkout, beside the screenshots and videos it points at. Each time it is written or rewritten, publish its proof page and write its PR body from it. Run the kit's commands from the Bash tool, with each argument in single quotes.
+
+1. **Make the page:** `orchestrator-kit-proof-page '<absolute path of evidence.json>' --files-json`. It writes `index.html` next to the evidence and prints the files to publish with it, as a JSON object. Its warnings (stderr) name any file the page points at that is missing or over 15 MB. Re-run the check that makes a missing file, or tell the owner.
+2. **Publish it** with the Artifact tool: `file_path` the `index.html`, `files` the JSON the command printed, the title `<ticket> proof`, and the `icon` `checklist`. The page is private; sharing it is the owner's call.
+3. **Republish to the same page** on every later run for the ticket, so its link never changes. In the same session, publish the same `file_path` again. In a later session, read the evidence's `pageUrl` with the Artifact tool's `read` action first, then publish with that `url`.
+4. **Record the page's URL as `pageUrl`** in the evidence: through the verifier's draft, or when you rebuild the evidence on a re-run. Later runs and the PR body read it from there.
+5. **Without the Artifact tool,** publish nothing. The page stays in the notes folder, and the PR body says where.
+6. **Write the PR body:** `orchestrator-kit-pr-body '<absolute path of evidence.json>' --out '<notes folder>/runs/<ticket>-<slug>/pr-body.md'` (absolute path), then `gh pr create --base <base> --head <branch> --body-file '<that file>'`, or `gh pr edit <number> --body-file '<that file>'` for an open PR. The body is at most 40 lines. A warning on stderr means the failing checks, owner checks and changes to agreed behaviour alone are longer; the body keeps all of them.
+
 ## Understanding the code
 
 In step 1 (Understand), use the `orchestrator-kit:how` skill for how the code the ticket touches works today, and the `orchestrator-kit:why` skill for why it is that way. Run `orchestrator-kit:why` before changing code another team owns, and put what it says must keep working in the brief. Write the brief, the PR body and your messages to the owner through the `orchestrator-kit:technical-writing` and `orchestrator-kit:unslop` skills.
