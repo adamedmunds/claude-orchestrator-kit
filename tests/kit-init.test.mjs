@@ -530,7 +530,7 @@ describe("kit-init: safety", () => {
       const before = snapshot(dir);
       const r = init(dir, "--force");
       assert.equal(r.status, 1);
-      assert.match(r.stderr, /this repo has the old per-repo kit \(.*\); migrate it \(coming in a later phase\) instead of running kit-init/i);
+      assert.match(r.stderr, /this repo has the old per-repo kit \(.*\); migrate it with \/kit-migrate \(orchestrator-kit-migrate\) instead of running kit-init/i);
       assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
     });
 

@@ -1,7 +1,8 @@
 Third-party notices
 ===================
 
-This repository includes material adapted from the following project.
+This repository is under the MIT License (see LICENSE). It includes material
+adapted from the following project, under its own MIT License, below.
 
 -------------------------------------------------------------------------------
 pstack (Cursor plugin)
@@ -28,6 +29,13 @@ Files adapted from pstack's skills/ folder:
       (exhaust-the-design-space, migrate-callers-then-delete-legacy-apis,
       guard-the-context-window and encode-lessons-in-structure filled out;
       build-the-lever says where a tool lives and keeps an implementer in scope)
+  plugins/orchestrator-kit/agents/orchestrator.md, "Principles" section
+  plugins/orchestrator-kit/agents/reviewer.md, "Principles" section
+      (the naming rule from poteto-mode/SKILL.md: each decision or finding
+      names the principle that shaped it; the reviewer's form is new)
+  plugins/orchestrator-kit/agents/implementer.md, "Principles" section
+  plugins/orchestrator-kit/agents/verifier.md, "Principles" section
+      (which principle groups each agent carries, from the same index)
 
 Files adapted from pstack's show-me-your-work skill:
 

@@ -9,6 +9,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, PLUGIN, VERIFIER } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { latestText } from "../plugins/orchestrator-kit/scripts/legacy-kit.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const plugin = path.join(kit, "plugins", "orchestrator-kit");
@@ -43,8 +44,10 @@ describe("manifests", () => {
     const files = ["agents", "hooks", "scripts", "templates", "bin"].flatMap((d) =>
       fs.readdirSync(path.join(plugin, d), { recursive: true }).map((f) => path.join(plugin, d, f)).filter((f) => fs.statSync(f).isFile()),
     );
-    // kit-init names guard-config.json only to spot the old per-repo kit.
-    for (const f of files)
+    // kit-init names guard-config.json only to spot the old per-repo kit;
+    // kit-migrate and the old kit's version manifest are about the old kit.
+    const aboutOldKit = ["kit-migrate.mjs", "legacy-kit.json"];
+    for (const f of files.filter((x) => !aboutOldKit.includes(path.basename(x))))
       assert.doesNotMatch(fs.readFileSync(f, "utf8"), path.basename(f) === "kit-init.mjs" ? /npm run wt/ : /guard-config|npm run wt/, f);
     assert.match(fs.readFileSync(path.join(plugin, "scripts", "kit-init.mjs"), "utf8"), /old per-repo kit/);
   });
@@ -494,11 +497,13 @@ describe("hooks/hooks.json", () => {
       assert.ok(fs.existsSync(path.join(plugin, m[1])), `missing: ${m[1]}`);
     }
   });
-  // The plugin's hooks are the legacy install's, moved: same events,
+  // The plugin's hooks are the old per-repo kit's, moved: same events,
   // matchers, timeouts, onFailure and status message, with the scripts run
   // from the plugin and the stop gate matching the namespaced implementer.
-  test("wires the same hooks as the legacy template/.claude/settings.json", () => {
-    const legacy = readJson(path.join(kit, "template", ".claude", "settings.json")).hooks;
+  // The old kit's last settings.json comes from the version manifest
+  // (template/ itself was removed in phase 10).
+  test("wires the same hooks as the old kit's last .claude/settings.json", () => {
+    const legacy = JSON.parse(latestText(".claude/settings.json")).hooks;
     const moved = JSON.parse(
       JSON.stringify(legacy)
         .replaceAll('\\"$CLAUDE_PROJECT_DIR/.claude/hooks/', '\\"${CLAUDE_PLUGIN_ROOT}/hooks/')
