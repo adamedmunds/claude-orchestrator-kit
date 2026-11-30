@@ -256,6 +256,8 @@ describe("the build and the app the results ran against", () => {
     // ran against another URL for the same app.
     t.runCases({ app, record: null });
     t.refusedBuild("noRecord", app.url);
+    t.runCases({ app, record: { baseURL: app.url, servers: [] } });
+    t.refusedBuild("noServers", app.url);
     t.runCases({ app, record: { baseURL: `http://localhost:${app.port}`, servers: [{ address: "127.0.0.1", port: app.port, seen: "page" }] } });
     t.refusedBuild("otherBase", app.url);
 
@@ -327,6 +329,7 @@ describe("the build and the app the results ran against", () => {
   test("results that don't say when they started: refused", () => refused(runs, "noStart", /don't say when the test started/));
   test("results that don't record the app they ran against: refused, saying to update the helper", () =>
     refused(runs, "noRecord", /don't record which app they ran against \(update the repo's acceptance\/_kit\/ from the kit, then re-run\)/));
+  test("results whose record names no server: refused", () => refused(runs, "noServers", /don't record which app they ran against/));
   test("results that ran against another URL: refused", () => refused(runs, "otherBase", /ran against http:\/\/localhost:\d+, not --app-url http:\/\/127\.0\.0\.1:\d+/));
   test("the app started after the commit and before the cases ran: it builds", () => {
     built(runs.fresh);
