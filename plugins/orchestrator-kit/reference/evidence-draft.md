@@ -1,0 +1,160 @@
+# The evidence draft
+
+The verifier doesn't write `evidence.json` by hand. It writes a **draft**: the part only it knows, as JSON. Then `orchestrator-kit-evidence build` adds everything a script can make and writes `evidence.json`. This page is printed by `orchestrator-kit-evidence draft-format`; `orchestrator-kit-evidence format` prints the finished file's format, which the draft follows wherever this page doesn't say otherwise.
+
+Keep the draft next to the evidence, as `draft.json` in the ticket's evidence folder, and update it as you check items. Each build replaces `evidence.json` completely, so the draft must always hold every item.
+
+## What the build fills in
+
+- `format`, `branch` (the worktree's branch), `commit` (the worktree's HEAD) and `generatedAt`.
+- `checkedAt` on every `PASS` and `FAIL` item: the worktree's HEAD.
+- `takenAt` on every `request`, `screenshot`, `file` and `manual` entry that doesn't have one: the worktree's HEAD for a new entry. An entry that is the same observation as in the `evidence.json` already there (the same screenshot or file path, the same words, the same request and response) keeps the commit it was made at, so a rebuild never passes an old screenshot off as new; a file copied in with `from` that differs from the one there is new. Give `takenAt` yourself only for an entry made at an earlier commit that still stands.
+- **Acceptance entries**, from the `acceptance-results.json` files under `--acceptance` (the library's `acceptance/.results` folder). Only tests tagged with the ticket (`@ABC-123`) are read, and each must have run at the worktree's HEAD with nothing uncommitted (the acceptance helper records both in the results file). Each `ac()` step goes on the item its label names: the label's text before the first colon is the item id, so `AC 2: the refund shows as issued` goes on `AC2` (spaces, hyphens and case don't matter). One step covers one item: a step whose label names no id (`Sign in: ...`, `AC 1 and AC 2: ...`, or no colon) is left out and listed on stderr. Each test's video (a `.webm` in the results folder) and results file are copied into the evidence folder as `videos/<name>.webm` and `results/<name>.json`; an item's acceptance entries come before its other entries.
+- `testsFailBefore`, `changedCases` and `library`, from the files `prove-tests`, `changed-cases` and `classify-library` wrote (`--tests-fail-before`, `--changed-cases`, `--library`). Left out, the section is `null`.
+
+**The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the evidence folder (`orchestrator-kit-classify-library ... --out '<evidence folder>/library.json'`; it refuses a report that isn't the whole library as committed); (4) build, with `--acceptance` pointing at the same run's results. If you change `acceptance/` after step 3, commit, re-run just the ticket's cases (`-- --grep '@ABC-123'`), and build again with the `library.json` you already have.
+- `decisions`, from the ticket's decision log (`--decisions`, the `decisions.tsv` that `orchestrator-kit-log-decision` writes).
+
+## The draft's keys
+
+| Key | Required? | Meaning |
+|---|---|---|
+| `ticket` | yes | The ticket key, e.g. `ABC-123`. Its tag (`@ABC-123`) picks the acceptance results. |
+| `title` | yes | The ticket title in plain words. |
+| `base` | yes | The branch it builds on (`main`, or an epic branch). |
+| `summary` | yes | `{ "what", "why", "scope", "outOfScope", "tradeoffs" }`, as in the format. |
+| `checklist` | yes | One entry per checklist item, in the brief's order (below). |
+| `releaseNotes` | no | As in the format; `null` when left out. |
+| `reasons` | no | One line per flagged change to an existing acceptance case (below). |
+| `review`, `risk`, `howItWorks`, `followUps` | no | As in the format. `review` is `null` and `risk` is `[]` when left out. |
+| `pr`, `pageUrl` | no | As in the format. Left out, the values in the `evidence.json` already there are kept (or `null`). |
+
+Any other key is an error, so a typo can't hide a field.
+
+### Checklist items
+
+`{ "id", "text", "kind", "status", "note", "evidence", "owner" }`: as in the format, without `checkedAt` (the build sets it). `note`, `evidence` (default `[]`) and `owner` may be left out.
+
+- `status` is what you found: `PASS` or `FAIL` for `unit`, `web`, `api` and `db` items, `OWNER CHECK` for `owner` items. A `PASS` must agree with its evidence: an item whose acceptance step failed can't be `PASS`, and nor can one whose test failed later on, or failed on an earlier attempt (the build refuses).
+- A `web` or `api` item marked `PASS` needs an acceptance step named after it. An `api` item is checked in the library through Playwright's request API: in the example below, `AC2` rests on the step `AC 2: no reason answers 400`, and its `request` entry only shows the call. A `web` item checked through the browser tools instead (the fallback) needs a `manual` entry saying what was done and seen.
+- Leave an owner item at `OWNER CHECK`, with no `owner`. When the `evidence.json` already there says the owner confirmed it, or said it can wait, the build keeps that, as long as the item's id, text and kind are unchanged; if the text or kind changed, it is `OWNER CHECK` again and the build says so. Give `owner` only to record the owner's word yourself.
+
+### Evidence entries
+
+Write only the entries a script can't make. Each is as in the format, without `takenAt` (unless it is from an earlier commit):
+
+| `type` | Keys |
+|---|---|
+| `test` | `file`, `name`: the unit or integration test that proves a `unit` item |
+| `query` | `command`, `output`, `expect`: the read-only query that proves a `db` item, as the verification guide gives it |
+| `request` | `method`, `url`, `status`, and optionally `request`, `response` |
+| `screenshot`, `file` | `path` (in the evidence folder, e.g. `screenshots/ac1-list.png`), `caption`, and optionally `from` |
+| `manual` | `text`: what was done by hand or through the browser tools, and what was seen |
+
+A `screenshot` or `file` must already be at `path` in the evidence folder, or have `from`, the absolute path of a file for the build to copy there (a screenshot under `acceptance/.results`, say). Either way it must be a plain file, not a link, and a screenshot must be `.png`, `.jpg` or `.jpeg`. There are no `acceptance` entries in a draft: they come from the results files.
+
+### Reasons for flagged changes
+
+`changed-cases` flags each change to agreed behaviour in an existing acceptance case. Give each one a reason:
+
+`{ "file": "acceptance/refunds/refund.spec.ts", "test": "issue a refund", "change": "assertion-changed", "reason": "AC 1 adds the reason to each line of the list." }`
+
+`file`, `test` (or `null`) and `change` are copied from the flagged entry; add `old` (copied too) when one test has two flagged changes of the same kind. A reason the last build had for exactly the same change is kept when the draft doesn't give one.
+
+## Building
+
+From the Bash tool, each argument in single quotes:
+
+```sh
+orchestrator-kit-evidence build --draft '<evidence folder>/draft.json' --worktree '<ticket worktree>' \
+  --evidence-dir '<evidence folder>' --acceptance '<ticket worktree>/acceptance/.results' \
+  --tests-fail-before '<file>' --changed-cases '<file>' --library '<evidence folder>/library.json' --decisions '<decision log>'
+orchestrator-kit-evidence check '<evidence folder>/evidence.json'
+```
+
+The build refuses, writing nothing and listing every problem, when:
+
+- the worktree has uncommitted changes (gitignored output, such as `acceptance/.results/`, doesn't count): commit your `acceptance/` changes first;
+- an acceptance result for the ticket didn't run at HEAD, ran with uncommitted changes, or is for a spec that isn't in HEAD: re-run the ticket's cases after committing;
+- a test behind a `PASS` failed (even after the step that names the item), or one of its attempts failed and a retry passed;
+- a step names an item id the draft doesn't have;
+- a `web` or `api` item is `PASS` with no step named after it (and, for `web`, no `manual` entry);
+- the draft has a key the draft format doesn't, or misses a required one;
+- a file to copy in isn't there, is a link, has the wrong type, or (a video) isn't inside the results folder;
+- the finished file wouldn't pass `orchestrator-kit-evidence check` (a `PASS` on a failed step, a `unit` item's `PASS` without a `test` entry, ...).
+
+## A full example
+
+```json
+{
+  "ticket": "SAMPLE-12",
+  "title": "Refund reason on the refund form",
+  "base": "main",
+  "summary": {
+    "what": "The refund form asks for a reason, and each issued refund shows it.",
+    "why": "Support staff couldn't tell why a refund was made without asking the person who made it.",
+    "scope": "The refund form, the refunds API and the list of issued refunds.",
+    "outOfScope": "Editing the reason of a refund already issued.",
+    "tradeoffs": "The reason is free text, not a fixed list, until support agree the list."
+  },
+  "releaseNotes": "Refunds now record a reason, shown in the list of issued refunds.",
+  "checklist": [
+    {
+      "id": "AC1",
+      "text": "Refunding 12.50 with the reason \"Damaged item\" shows \"12.50 - Damaged item\" in the list of issued refunds",
+      "kind": "web",
+      "status": "PASS",
+      "note": "Typed 12.50 and the reason, pressed Refund; the list showed the new line.",
+      "evidence": [
+        { "type": "screenshot", "path": "screenshots/ac1-list.png", "caption": "The list after the refund" }
+      ]
+    },
+    {
+      "id": "AC2",
+      "text": "POST /api/refunds with { \"amount\": \"5\" } and no reason answers 400 { \"error\": \"Enter a reason\" }",
+      "kind": "api",
+      "status": "PASS",
+      "evidence": [
+        { "type": "request", "method": "POST", "url": "http://localhost:3101/api/refunds", "status": 400,
+          "request": "{\"amount\":\"5\"}", "response": "{\"error\":\"Enter a reason\"}" }
+      ]
+    },
+    {
+      "id": "AC3",
+      "text": "A reason longer than 200 characters is refused with \"Keep the reason under 200 characters\"",
+      "kind": "unit",
+      "status": "PASS",
+      "evidence": [
+        { "type": "test", "file": "test/refunds.test.mjs", "name": "refuses a reason over 200 characters" }
+      ]
+    },
+    {
+      "id": "AC4",
+      "text": "Each refund's reason is stored with it",
+      "kind": "db",
+      "status": "PASS",
+      "evidence": [
+        { "type": "query", "command": "psql \"$DATABASE_URL\" -tAc \"select reason from refunds order by id desc limit 1\"",
+          "output": "Damaged item", "expect": { "equals": "Damaged item" } }
+      ]
+    },
+    {
+      "id": "AC5",
+      "text": "Support agree the wording \"Enter a reason\"",
+      "kind": "owner",
+      "status": "OWNER CHECK",
+      "note": "Ask support whether \"Enter a reason\" reads well on the form."
+    }
+  ],
+  "reasons": [
+    { "file": "acceptance/refunds/refund.spec.ts", "test": "issue a refund", "change": "assertion-changed",
+      "reason": "AC 1 adds the reason to each line of the list." }
+  ],
+  "review": { "rounds": 2, "fixed": [ { "severity": "yellow", "summary": "A reason of only spaces was accepted" } ], "notes": [] },
+  "risk": [
+    { "risk": "Old refunds have no reason; the list shows them without one", "confidence": 4, "evidence": "Ran the list with a refund made before the change" }
+  ]
+}
+```
+
+Here the acceptance library's test tagged `@SAMPLE-12` has the steps `AC 1: the reason shows in the list of issued refunds` and `AC 2: no reason answers 400`, which the build puts on `AC1` and `AC2` with the video's times.

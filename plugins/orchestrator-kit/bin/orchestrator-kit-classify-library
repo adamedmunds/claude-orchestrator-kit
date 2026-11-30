@@ -1,0 +1,6 @@
+#!/bin/sh
+# Sorts the failures of a whole acceptance-library run into broke-it,
+# already-broken and unreliable (scripts/classify-library.mjs).
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-classify-library.cmd instead.
+exec node "$(dirname "$0")/../scripts/classify-library.mjs" "$@"

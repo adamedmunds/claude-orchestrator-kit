@@ -14,8 +14,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { findPlaywright } from "./playwright-helper.mjs";
-import { plugin, tempDir } from "./setup-helpers.mjs";
+import { commitAll, findPlaywright, git, plugin, tempDir } from "./setup-helpers.mjs";
 
 const pw = findPlaywright();
 
@@ -64,7 +63,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   const tmp = tempDir("orch-kit-acc-");
   let server;
   const results = {};
-  let run;
+  let run, head, dirtyRun;
   before(async () => {
     server = http.createServer((req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -77,18 +76,30 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     fs.cpSync(path.join(plugin, "templates", "acceptance"), path.join(proj, "acceptance"), { recursive: true });
     fs.mkdirSync(path.join(proj, "acceptance", "kit"));
     fs.writeFileSync(path.join(proj, "acceptance", "kit", "helper.spec.ts"), SPEC);
+    fs.writeFileSync(path.join(proj, ".gitignore"), "node_modules\n");
+    git(proj, "init", "-q", "-b", "main");
+    commitAll(proj, "the helper check");
+    head = git(proj, "rev-parse", "HEAD");
     fs.symlinkSync(pw.nodeModules, path.join(proj, "node_modules"), "junction");
     const { NODE_TEST_CONTEXT, ...env } = process.env;
-    run = await new Promise((resolve) => {
-      const child = spawn(process.execPath, [pw.cli, "test", "--config", "acceptance/playwright.config.ts"], {
-        cwd: proj,
-        env: { ...env, ACCEPTANCE_BASE_URL: `http://127.0.0.1:${server.address().port}`, ACCEPTANCE_BANNER_MS: "100", CI: "1" },
+    const playwright = (...args) =>
+      new Promise((resolve) => {
+        const child = spawn(process.execPath, [pw.cli, "test", "--config", "acceptance/playwright.config.ts", ...args], {
+          cwd: proj,
+          env: { ...env, ACCEPTANCE_BASE_URL: `http://127.0.0.1:${server.address().port}`, ACCEPTANCE_BANNER_MS: "100", CI: "1" },
+        });
+        let out = "";
+        child.stdout.on("data", (c) => (out += c));
+        child.stderr.on("data", (c) => (out += c));
+        child.on("close", (code) => resolve({ code, out }));
       });
-      let out = "";
-      child.stdout.on("data", (c) => (out += c));
-      child.stderr.on("data", (c) => (out += c));
-      child.on("close", (code) => resolve({ code, out }));
-    });
+    run = await playwright();
+    // Again, with an uncommitted change, into a folder of its own.
+    fs.appendFileSync(path.join(proj, "package.json"), "\n");
+    const dirtyOut = path.join(tmp, "dirty-output");
+    await playwright("--grep", "passing", "--output", dirtyOut);
+    const f = fs.readdirSync(dirtyOut, { recursive: true }).find((x) => String(x).endsWith("acceptance-results.json"));
+    dirtyRun = f ? JSON.parse(fs.readFileSync(path.join(dirtyOut, f), "utf8")) : null;
     const outDir = path.join(proj, "acceptance", ".results", "test-output");
     for (const d of fs.existsSync(outDir) ? fs.readdirSync(outDir) : []) {
       const f = path.join(outDir, d, "acceptance-results.json");
@@ -103,6 +114,17 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   });
 
+  test("each results file records the commit it ran at, and that nothing was uncommitted (the run's own output aside)", () => {
+    for (const r of Object.values(results)) {
+      assert.equal(r.commit, head, r.title);
+      assert.equal(r.dirty, false, r.title);
+    }
+  });
+  test("a run with an uncommitted change says so", () => {
+    assert.ok(dirtyRun, "no results from the second run");
+    assert.equal(dirtyRun.commit, head);
+    assert.equal(dirtyRun.dirty, true);
+  });
   test("the run ends failed (two tests fail on purpose) and writes a results file per test", () => {
     assert.equal(run.code, 1, run.out);
     assert.deepEqual(Object.keys(results).sort(), ["failing", "passing", "soft"], run.out);
