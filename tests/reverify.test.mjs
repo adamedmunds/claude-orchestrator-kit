@@ -938,6 +938,27 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     } finally {
       service.close();
     }
+
+    // The owner's override on a library failure that couldn't be compared,
+    // in a copy of the evidence whose draft doesn't name it (the verifier
+    // rewrote the draft): a re-verify that keeps the library keeps it; one
+    // given a newer run that compared the case drops it, and the case then
+    // holds the PR back as this ticket's.
+    const ov = copyEvidence("evidence-override");
+    runs.ovCase = { file: "acceptance/payments/list.spec.ts", test: "lists payments", branch: { passed: 0, runs: 3 }, base: null, fixTicket: null };
+    edit(path.join(ov, "evidence.json"), (d) => {
+      runs.ovWord = { note: "The payments list is another team's.", givenAt: d.library.commit, givenOn: "2026-11-30T14:05:09Z" };
+      d.library = { ...d.library, baseCommit: null, total: d.library.total + 1, failed: d.library.failed + 1, brokeIt: [{ ...runs.ovCase, override: runs.ovWord }] };
+    });
+    runs.ovKept = reverify([], { dir: ov });
+    runs.ovKeptData = JSON.parse(fs.readFileSync(path.join(ov, "evidence.json"), "utf8"));
+    sha.ov = git(wt, "rev-parse", "HEAD");
+    fs.writeFileSync(
+      path.join(files, "library-compared.json"),
+      JSON.stringify({ ...library, commit: sha.ov, baseCommit: sha.A, ranAt: new Date().toISOString(), total: 4, failed: 1, brokeIt: [{ ...runs.ovCase, base: { passed: 3, runs: 3 } }] }),
+    );
+    runs.ovCompared = reverify(["--library", path.join(files, "library-compared.json")], { dir: ov });
+    runs.ovComparedData = JSON.parse(fs.readFileSync(path.join(ov, "evidence.json"), "utf8"));
   });
   after(async () => {
     try {
@@ -952,6 +973,18 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.ok(fs.existsSync(path.join(pw.nodeModules, "@playwright", "test", "package.json")), "the shared Playwright install was damaged");
   });
 
+  test("the owner's override: kept by a re-verify that keeps the library, so the case doesn't hold the PR back", () => {
+    assert.equal(runs.ovKept.status, 0, runs.ovKept.stdout + runs.ovKept.stderr);
+    assert.deepEqual(runs.ovKeptData.library.brokeIt, [{ ...runs.ovCase, override: runs.ovWord }]);
+    assert.ok(!prReadiness(runs.ovKeptData, runs.ovKeptData.commit).some((m) => m.includes("lists payments")));
+    assert.doesNotMatch(runs.ovKept.stdout, /lists payments/);
+  });
+  test("the owner's override: dropped when a newer run compared the case, which then holds the PR back as this ticket's", () => {
+    assert.equal(runs.ovCompared.status, 0, runs.ovCompared.stdout + runs.ovCompared.stderr);
+    assert.deepEqual(runs.ovComparedData.library.brokeIt, [{ ...runs.ovCase, base: { passed: 3, runs: 3 } }]);
+    assert.match(runs.ovCompared.stderr, /Note: the owner's override for "lists payments" \(acceptance\/payments\/list\.spec\.ts\), given at \w{7}, no longer applies: this run compared it with the base, where it passes, so this ticket broke it/);
+    assert.match(runs.ovCompared.stdout, /- this ticket broke "lists payments" \(acceptance\/payments\/list\.spec\.ts\): it passes on main and fails on this branch/);
+  });
   test("B (a harmless commit): it rebuilt a valid evidence file at B", () => {
     assert.equal(runs.B.status, 0, runs.B.stdout + runs.B.stderr);
     assert.deepEqual(validateEvidence(runs.dataB), []);
