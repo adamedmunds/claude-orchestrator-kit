@@ -5,7 +5,7 @@
 // check again what a script can, and rebuild the evidence at the new HEAD,
 // without sending the verifier back for what doesn't need it.
 //
-//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
+//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <url> ...]
 //       (--runner node-test | --command '<template>')
 //       [--library <library.json>] [--decisions <decisions.tsv>]
 //       [--pr <number>] [--page-url <url>] [--query-timeout <seconds>]
@@ -23,24 +23,18 @@
 //   - a screenshot or file the draft names isn't in the evidence folder
 //     (re-verifying takes no new screenshots: a draft entry's `from` is
 //     ignored, and the file already there stands, with its takenAt);
-//   - the app isn't one to trust with the new commit. An app started before
+//   - an app isn't one to trust with the new commit. An app started before
 //     the latest commit may still run the old code, and would pass it as the
-//     new. So --app-url must be on this machine (localhost, 127.0.0.1 or
-//     [::1]); exactly one process must be listening on its port (none, or
-//     more than one, is refused); that process's start time must be
-//     readable; and it must have started in a later second than HEAD last
-//     moved in the worktree. HEAD last moved at the time of the worktree's
-//     newest HEAD reflog entry (`git reflog -1 --date=unix`, to the second;
-//     not the commit's date, which a pull or cherry-pick can leave in the
-//     past), or later when git wrote logs/HEAD or the branch's reflog or ref
-//     file later (a back-dated reflog entry, an update-ref from elsewhere). The listener comes from MSFT_NetTCPConnection (what
-//     Get-NetTCPConnection reads) through powershell.exe on Windows, and from `lsof -nP -iTCP:<port>
-//     -sTCP:LISTEN -t` elsewhere (`ss -ltnp` on a Linux without lsof); its
-//     start time from Win32_Process's CreationDate on Windows, and from
-//     `ps -o lstart= -p <pid>` elsewhere. The message names the process and
-//     its pid, so a proxy in front of the app (Docker's, say) is
-//     recognisable. (The check is app-check.mjs's, which the evidence build
-//     shares.) Then the app must answer HTTP at --app-url;
+//     new. So each --app-url (one for each app process the verification
+//     guide starts; the first is the one the acceptance cases run against)
+//     must be on this machine (localhost, 127.0.0.1 or [::1]); exactly one
+//     process must be listening on its port (none, or more than one, is
+//     refused); that process's start time must be readable; and it must
+//     have started in a later second than HEAD last moved in the worktree
+//     (app-check.mjs, which the evidence build shares, says how both are
+//     found). The message names the process and its pid, so a proxy in
+//     front of the app (Docker's, say) is recognisable. Then each app must
+//     answer HTTP at its URL;
 //   - Playwright isn't installed, or there's no shell for the queries.
 // It also stops with nothing written when none of the ticket's acceptance
 // cases ran at all, when changed-cases can't run or prove-tests can't start,
@@ -76,10 +70,14 @@
 // first, unless the run has already exited (its pid may be another's by then).
 //
 // Then it rebuilds evidence.json through the evidence build (planBuild and
-// writeBuild in evidence-build.mjs, given --app-url), so every refusal of
-// `orchestrator-kit-evidence build` still applies, its app check included
-// (every acceptance result must have run after the app started), from the
-// draft with each
+// writeBuild in evidence-build.mjs, given every --app-url), so every refusal
+// of `orchestrator-kit-evidence build` still applies, its app check
+// included: every re-run result must have started after the apps did and
+// been answered only by the processes listening on their ports, and no
+// tracked file may have been written since the first app started (so a
+// unit test that rewrites a tracked file, a golden file say, makes the
+// rebuild refuse: that's for the repo's verification guide). It rebuilds from
+// the draft with each
 // PASS or FAIL item judged again:
 //   - everything it re-ran passed: PASS, checked at HEAD;
 //   - something failed: FAIL at HEAD, with a note saying what failed and the
@@ -117,7 +115,7 @@ import { KINDS, meetsExpect, needsVerifier, prReadiness, readEvidence, validateE
 import { excerptOf, readReport, ReportError, resultsForFile } from "./test-report.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
+export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <another app's URL> ...]
            (--runner node-test | --command '<template with {file} and {report}>')
            [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]
            [--query-timeout <seconds>]`;
@@ -611,14 +609,18 @@ export function parseArgs(argv) {
     "--page-url": "pageUrl",
     "--query-timeout": "queryTimeout",
   };
-  const opts = {};
+  const opts = { appUrls: [] };
   for (let i = 0; i < argv.length; i++) {
     const k = valued[argv[i]];
     if (!k) return { error: `Unknown argument "${argv[i]}".` };
-    if (opts[k] !== undefined) return { error: `${argv[i]} is given twice.` };
+    // --app-url may be given more than once: one for each app process.
+    if (k !== "appUrl" && opts[k] !== undefined) return { error: `${argv[i]} is given twice.` };
     if (i + 1 >= argv.length || !argv[i + 1]) return { error: `${argv[i]} needs a value.` };
-    opts[k] = argv[++i];
+    if (k === "appUrl") opts.appUrls.push(argv[++i]);
+    else opts[k] = argv[++i];
   }
+  // The first --app-url is the one the acceptance cases run against.
+  opts.appUrl = opts.appUrls[0];
   for (const k of ["worktree", "evidenceDir", "appUrl"]) if (!opts[k]) return { error: `--${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)} is required.` };
   const isUrl = (u, protocols) => {
     try {
@@ -627,7 +629,7 @@ export function parseArgs(argv) {
       return false;
     }
   };
-  if (!isUrl(opts.appUrl, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${opts.appUrl}".` };
+  for (const u of opts.appUrls) if (!isUrl(u, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${u}".` };
   if (!!opts.runner === !!opts.command) return { error: "Give one of --runner node-test or --command '<template>'." };
   if (opts.runner && opts.runner !== "node-test") return { error: `--runner must be node-test, not "${opts.runner}" (use --command for vitest or jest).` };
   // prove-tests's rules for the template, so both runs take the same one.
@@ -690,9 +692,13 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   if (!baseRef) throw new Refused(`neither origin/${old.base} nor ${old.base} is a branch git knows in ${worktree}`);
 
   // The app: on this machine, started after the latest commit, and answering.
-  const { problem: stale } = checkApp(opts.appUrl, worktree, REVERIFY_WORDS);
-  if (stale) throw new Refused(stale);
-  if (!(await answers(opts.appUrl))) throw new Refused(`nothing answers at ${opts.appUrl}: start the ticket's app (as the verification guide says), then run this again`);
+  const appUrls = opts.appUrls ?? [opts.appUrl];
+  for (const url of appUrls) {
+    const { problem: stale } = checkApp(url, worktree, REVERIFY_WORDS);
+    if (stale) throw new Refused(stale);
+  }
+  for (const url of appUrls)
+    if (!(await answers(url))) throw new Refused(`nothing answers at ${url}: start the ticket's app (as the verification guide says), then run this again`);
 
   const oldById = new Map(old.checklist.map((i) => [i.id, i]));
   const items = draft.checklist.filter(isObj);
@@ -798,7 +804,7 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
       existing: old,
       // The build checks the app again, and that every result it takes ran
       // after the app started.
-      appUrl: opts.appUrl,
+      appUrl: appUrls,
       appWords: REVERIFY_WORDS,
     });
     for (const n of plan.notes) if (!/^the library ran at /.test(n)) say(`Note: ${n}`);

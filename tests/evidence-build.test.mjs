@@ -19,6 +19,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { listenersOn } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import { parseDecisions, planBuild, stepItemId, writeBuild } from "../plugins/orchestrator-kit/scripts/evidence-build.mjs";
 import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import { commitAll, fixtureRepo, git, plugin, runScript, tempDir } from "./setup-helpers.mjs";
@@ -36,13 +37,16 @@ const VIDEO = Buffer.from("not really a webm, but the bytes must arrive intact")
 const tmp = tempDir("orch-kit-build-");
 after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
 process.env.GIT_COMMITTER_DATE = "2020-01-01T00:00:00Z";
-let appUrl, appPort;
+let appUrl, appPort, appProcess;
 const app = http.createServer((req, res) => res.end("ok"));
 before(async () => {
   app.listen(0, "127.0.0.1");
   await new Promise((r) => app.once("listening", r));
   appPort = app.address().port;
   appUrl = `http://127.0.0.1:${appPort}`;
+  // The process the helper would record as answering: this one.
+  const [l] = listenersOn(appPort).listeners;
+  appProcess = { pid: l.pid, name: l.name, started: l.started.toISOString() };
   // Every result written below starts in a later second than the app.
   await new Promise((r) => setTimeout(r, 1100));
 });
@@ -75,7 +79,7 @@ function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps,
     video,
     commit,
     dirty,
-    app: { baseURL: appUrl, servers: [{ address: "127.0.0.1", port: appPort, seen: "page" }] },
+    app: { baseURL: appUrl, servers: [{ address: "127.0.0.1", host: "127.0.0.1", port: appPort, seen: "page", local: true, process: appProcess }] },
     steps: steps.map(([label, status, startMs, endMs]) => ({ label, startMs, endMs, status, ...(status === "failed" ? { error: "Error: expect failed" } : {}) })),
   };
 }

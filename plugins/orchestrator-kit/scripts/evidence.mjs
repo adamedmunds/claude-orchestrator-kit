@@ -12,21 +12,24 @@
 //   orchestrator-kit-evidence draft-format
 //       prints the draft's format (reference/evidence-draft.md)
 //   orchestrator-kit-evidence build --draft <draft.json> --worktree <dir>
-//       --evidence-dir <dir> --app-url <url | none>
+//       --evidence-dir <dir> --app-url <url | none> [--app-url <url> ...]
 //       [--acceptance <acceptance/.results dir>]
 //       [--tests-fail-before <file>] [--changed-cases <file>] [--library <file>]
 //       [--decisions <decisions.tsv>]
 //       writes <evidence-dir>/evidence.json from the draft, the worktree's
 //       HEAD and branch, the acceptance results (copying their videos and
 //       results files into the folder), the scripts' section files and the
-//       decision log. --app-url is the ticket's app the acceptance results
-//       ran against: it must be on this machine, the one process listening
-//       on its port must have started after HEAD last moved and after every
-//       tracked file was written, and every result (and a library run at
-//       HEAD) must have started after it and been answered by it ("The
-//       app" in scripts/evidence-build.mjs). "none" is for a build with no
-//       app checks; without --app-url the build is refused. Exit 0 when written; exit 1, writing nothing, when
-//       it can't be (every problem is listed).
+//       decision log. --app-url is an app the acceptance results ran
+//       against, given once for each app process the verification guide
+//       starts (a backend on another port, say): each must be on this
+//       machine, the one process listening on its port must have started
+//       after HEAD last moved and after every tracked file was written, and
+//       every result (and a library run at HEAD) must have started after
+//       them and been answered only by them ("The app" in
+//       scripts/evidence-build.mjs). "none" is for a build with no app
+//       checks; without --app-url the build is refused. Exit 0 when
+//       written; exit 1, writing nothing, when it can't be (every problem
+//       is listed).
 //
 // Exit 2 for a usage error. The rules are in scripts/evidence-format.mjs;
 // the build in scripts/evidence-build.mjs.
@@ -42,7 +45,8 @@ const USAGE = `Usage: orchestrator-kit-evidence format
        orchestrator-kit-evidence ready <evidence.json> --head <full commit SHA>
        orchestrator-kit-evidence draft-format
        orchestrator-kit-evidence build --draft <draft.json> --worktree <dir> --evidence-dir <dir>
-           --app-url <the ticket's app URL, or none> [--acceptance <acceptance/.results dir>] [--tests-fail-before <file>]
+           --app-url <the ticket's app URL, or none> [--app-url <another app's URL> ...]
+           [--acceptance <acceptance/.results dir>] [--tests-fail-before <file>]
            [--changed-cases <file>] [--library <file>] [--decisions <decisions.tsv>]`;
 
 function usage(msg) {
@@ -116,25 +120,31 @@ function build(argv) {
     "--changed-cases": "changedCases",
     "--library": "library",
     "--decisions": "decisions",
-    "--app-url": "appUrl",
   };
   const o = {};
+  // --app-url may be given more than once: one for each app process.
+  const appUrls = [];
   for (let i = 0; i < argv.length; i++) {
-    const k = flags[argv[i]];
+    const k = argv[i] === "--app-url" ? "appUrl" : flags[argv[i]];
     if (!k) usage(`build doesn't take "${argv[i]}".`);
-    if (o[k] !== undefined) usage(`${argv[i]} is given twice.`);
+    if (k !== "appUrl" && o[k] !== undefined) usage(`${argv[i]} is given twice.`);
     if (i + 1 >= argv.length || !argv[i + 1]) usage(`${argv[i]} needs a value.`);
-    o[k] = argv[++i];
+    if (k === "appUrl") appUrls.push(argv[++i]);
+    else o[k] = argv[++i];
   }
   for (const k of ["draft", "worktree", "evidenceDir"]) if (!o[k]) usage(`build needs --${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}.`);
   // A missing --app-url isn't a usage error: the build lists it with every
   // other problem.
-  if (o.appUrl !== undefined && o.appUrl !== "none") {
+  for (const u of appUrls) {
+    if (u === "none") {
+      if (appUrls.length > 1) usage("--app-url none can't be given with another --app-url.");
+      continue;
+    }
     let ok = false;
     try {
-      ok = ["http:", "https:"].includes(new URL(o.appUrl).protocol);
+      ok = ["http:", "https:"].includes(new URL(u).protocol);
     } catch {}
-    if (!ok) usage(`--app-url must be an http(s) URL or none, not "${o.appUrl}".`);
+    if (!ok) usage(`--app-url must be an http(s) URL or none, not "${u}".`);
   }
 
   let draft;
@@ -161,7 +171,7 @@ function build(argv) {
     sections: { testsFailBefore: o.testsFailBefore, changedCases: o.changedCases, library: o.library },
     decisionsFile: o.decisions ?? null,
     existing,
-    appUrl: o.appUrl,
+    appUrl: appUrls.length ? appUrls : undefined,
   });
   for (const n of plan.notes) console.error(`Note: ${n}`);
   if (plan.problems.length) {

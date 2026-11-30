@@ -313,9 +313,9 @@ describe("the app, and stopping what runs too long", () => {
   test("it started in the same second or earlier: refused, naming the process and its pid", () => {
     assert.equal(
       appProblem({ url, found: one(at(1000), "com.docker.backend.exe", 77), moved: 1000 }),
-      "the app at http://127.0.0.1:3100 (com.docker.backend.exe, pid 77) was started before the latest commit; restart it from the worktree, then re-verify",
+      "the app at http://127.0.0.1:3100 (com.docker.backend.exe, pid 77) was started before HEAD's log was last written (a commit, or git housekeeping such as gc); restart it from the worktree, then re-verify",
     );
-    assert.match(appProblem({ url, found: one(at(900)), moved: 1000 }), /was started before the latest commit/);
+    assert.match(appProblem({ url, found: one(at(900)), moved: 1000 }), /was started before HEAD's log was last written/);
   });
   test("nothing listening, more than one process, a start time or HEAD move that can't be read, a lookup that failed: refused", () => {
     assert.match(appProblem({ url, found: { listeners: [] }, moved: 1000 }), /^nothing is listening on port 3100 \(http:\/\/127\.0\.0\.1:3100\)/);
@@ -490,6 +490,13 @@ describe("arguments", () => {
     assert.equal(parseArgs([...base, "--runner", "node-test", "--pr", "12"]).opts.pr, 12);
     assert.match(parseArgs([...base, "--runner", "node-test", "--page-url", "http://x"]).error, /https URL/);
     assert.match(parseArgs([...base, "--runner", "node-test", "--bogus", "1"]).error, /Unknown argument/);
+  });
+  test("--app-url may be given once for each app; the first is the one the acceptance cases run against", () => {
+    const { opts } = parseArgs([...base, "--app-url", "http://127.0.0.1:4000", "--runner", "node-test"]);
+    assert.deepEqual(opts.appUrls, ["http://127.0.0.1:3100", "http://127.0.0.1:4000"]);
+    assert.equal(opts.appUrl, "http://127.0.0.1:3100");
+    assert.match(parseArgs([...base, "--app-url", "nope", "--runner", "node-test"]).error, /--app-url must be an http\(s\) URL, not "nope"/);
+    assert.match(parseArgs([...base, "--runner", "node-test", "--pr", "1", "--pr", "2"]).error, /--pr is given twice/);
   });
   test("the tag pattern picks the ticket's tag and not a longer one", () => {
     const re = new RegExp(tagPattern("ABC-1"), "i");
@@ -1027,7 +1034,7 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.equal(runs.staleApp.status, 1, runs.staleApp.stdout + runs.staleApp.stderr);
     assert.match(
       runs.staleApp.stderr,
-      new RegExp(`Not re-verified, nothing written: the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.stalePid}\\) was started before the latest commit; restart it from the worktree, then re-verify`),
+      new RegExp(`Not re-verified, nothing written: the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.stalePid}\\) was started before HEAD's log was last written \\(a commit, or git housekeeping such as gc\\); restart it from the worktree, then re-verify`),
     );
     assert.deepEqual(runs.afterStale, runs.beforeStale);
     assert.ok(runs.reportAfterStale.equals(runs.reportBeforeStale), "the acceptance cases ran");

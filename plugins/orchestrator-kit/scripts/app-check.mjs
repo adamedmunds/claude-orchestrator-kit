@@ -16,7 +16,11 @@
 //     last written: the worktree's logs/HEAD, and the branch's reflog and
 //     loose ref (`git rev-parse --git-path`). The files catch a reflog entry
 //     back-dated with GIT_COMMITTER_DATE, and the branch moved from another
-//     checkout (`git update-ref` in the main repo).
+//     checkout (`git update-ref` in the main repo). They also catch git
+//     housekeeping that rewrites those files without moving HEAD (gc,
+//     reflog expire): the app then needs a restart too. In a repo whose refs
+//     are kept in reftable those files don't exist, and only the reflog's own
+//     time counts.
 // The listener comes from MSFT_NetTCPConnection (the CIM class
 // Get-NetTCPConnection reads, queried directly: four times faster) through
 // powershell.exe on Windows, and from `lsof -nP -iTCP:<port> -sTCP:LISTEN
@@ -39,7 +43,7 @@ export const REVERIFY_WORDS = { checker: "re-verifying", next: "re-verify", stal
 export const BUILD_WORDS = {
   checker: "the build",
   next: "run the ticket's acceptance cases against it again, or the whole library and classify it again when the build includes --library, then build again",
-  stale: " (every commit counts, a commit of acceptance/ too)",
+  stale: "; every commit counts, a commit of acceptance/ too",
 };
 
 // When process `pid` started (a Date), or null when it isn't running or that
@@ -110,14 +114,6 @@ export function normalAddress(a) {
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(s);
   return mapped ? mapped[1] : s;
 }
-// Whether a socket listening on `listening` (an address, or a wildcard: *,
-// :: or 0.0.0.0) takes connections made to `address`.
-export function listensFor(listening, address) {
-  const l = normalAddress(listening);
-  const a = normalAddress(address);
-  return l === "*" || l === "::" || (l === "0.0.0.0" && !a.includes(":")) || l === a;
-}
-
 // The processes listening on TCP `port` on this machine:
 // { listeners: [{ pid, name, started, addresses }] } (started: a Date, or
 // null when it can't be read; addresses: the local addresses it listens on,
@@ -196,7 +192,8 @@ export function appProblem({ url, found, moved, words = REVERIFY_WORDS }) {
   const [app] = found.listeners;
   if (moved === null) return `can't tell when HEAD last moved in the worktree (no HEAD reflog), so can't tell whether the app at ${url} (${named(app)}) runs the latest commit`;
   if (app.started === null) return `can't read when the process listening on port ${port} (${named(app)}) started, so can't tell whether it runs the latest commit`;
-  if (Math.floor(app.started.getTime() / 1000) <= moved) return `the app at ${url} (${named(app)}) was started before the latest commit${stale}; restart it from the worktree, then ${next}`;
+  if (Math.floor(app.started.getTime() / 1000) <= moved)
+    return `the app at ${url} (${named(app)}) was started before HEAD's log was last written (a commit, or git housekeeping such as gc${stale}); restart it from the worktree, then ${next}`;
   return null;
 }
 

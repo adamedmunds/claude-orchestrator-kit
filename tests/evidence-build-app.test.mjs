@@ -10,7 +10,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { headMovedAt } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
+import { headMovedAt, listenersOn } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import { commitAll, fixtureRepo, git, plugin, runScript, snapshot, tempDir } from "./setup-helpers.mjs";
 
@@ -42,6 +42,19 @@ const LONG_AGO = new Date("2020-01-01T00:00:00Z");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// What the helper records for a server that answered at `a` (an app from
+// startApp), as it records it when the test runs: the process listening on
+// that address exactly, else the only one listening on the port, else all.
+function answeredAt(a) {
+  const found = listenersOn(a.port);
+  assert.ok(found.listeners, JSON.stringify(found));
+  const exact = found.listeners.filter((l) => l.addresses.includes(a.address));
+  const pick = exact.length ? exact : found.listeners;
+  const proc = (l) => ({ pid: l.pid, name: l.name, started: l.started.toISOString() });
+  const who = pick.length === 1 ? { process: proc(pick[0]) } : { processes: pick.map(proc) };
+  return { address: a.address, host: a.address, port: a.port, seen: "page", local: true, ...who };
+}
+
 // Starts the app in `wt`; `started` collects every child, for after().
 function startApp(wt, started, { host = "127.0.0.1", port = 0 } = {}) {
   const script = path.join(path.dirname(wt), "serve.mjs");
@@ -60,7 +73,9 @@ function startApp(wt, started, { host = "127.0.0.1", port = 0 } = {}) {
       if (m) {
         clearTimeout(timer);
         const p = Number(m[1]);
-        resolve({ url: host === "::1" ? `http://[::1]:${p}` : `http://127.0.0.1:${p}`, port: p, host, child });
+        // `address`: where a client reaches it (an app on :: at 127.0.0.1).
+        const address = host === "::" ? "127.0.0.1" : host;
+        resolve({ url: address === "::1" ? `http://[::1]:${p}` : `http://${address}:${p}`, port: p, host, address, child });
       } else if (/error/.test(out)) {
         clearTimeout(timer);
         reject(new Error(out.trim()));
@@ -127,10 +142,11 @@ function ticket(tmp, runs) {
   // this run's results (a run empties it first), stamped with HEAD and the
   // app as the helper does. `tag` is the test's tag; startedAt null leaves
   // the start time out; `attempts` (a start time for each) writes the
-  // test's retries too, every attempt passing; `record` replaces the app
-  // record (null leaves it out).
-  const runCases = ({ app, tag = `@${TICKET}`, startedAt = new Date().toISOString(), attempts = [startedAt], record } = {}) => {
-    const appRecord = record !== undefined ? record : { baseURL: app.url, servers: [{ address: app.host, port: app.port, seen: "page" }] };
+  // test's retries too, every attempt passing; `apps` are the apps that
+  // answered (the base URL's `app` alone unless given); `record` replaces
+  // the app record (null leaves it out).
+  const runCases = ({ app, apps = [app], tag = `@${TICKET}`, startedAt = new Date().toISOString(), attempts = [startedAt], record } = {}) => {
+    const appRecord = record !== undefined ? record : { baseURL: app.url, servers: apps.map(answeredAt) };
     fs.rmSync(resultsDir, { recursive: true, force: true });
     attempts.forEach((started, retry) => {
       const out = path.join(resultsDir, "test-output", `refunds-reason-a-refund-records-its-reason-chromium${retry ? `-retry${retry}` : ""}`);
@@ -155,8 +171,9 @@ function ticket(tmp, runs) {
     fs.writeFileSync(path.join(resultsDir, "report.json"), "{}");
   };
   // `orchestrator-kit-evidence build`, with --app-url `url` (left out when
-  // undefined); `acceptance: false` leaves --acceptance out; `library` adds
-  // --library; `env` is added to the environment.
+  // undefined; a list gives it once for each); `acceptance: false` leaves
+  // --acceptance out; `library` adds --library; `env` is added to the
+  // environment.
   const build = (url, { draft = draftFile, dir = evidence, acceptance = true, library, env } = {}) =>
     runScript(
       "evidence.mjs",
@@ -168,7 +185,7 @@ function ticket(tmp, runs) {
         wt,
         "--evidence-dir",
         dir,
-        ...(url === undefined ? [] : ["--app-url", url]),
+        ...(url === undefined ? [] : [url].flat().flatMap((u) => ["--app-url", u])),
         ...(acceptance ? ["--acceptance", resultsDir] : []),
         ...(library ? ["--library", library] : []),
       ],
@@ -187,12 +204,12 @@ function ticket(tmp, runs) {
   return { wt, resultsDir, evidence, draftFile, ownerDraft, runCases, build, refusedBuild };
 }
 
-// Refused for that one reason alone, with nothing written.
-function refused(runs, name, re) {
+// Refused for that one reason alone (or `n` reasons), with nothing written.
+function refused(runs, name, re, n = 1) {
   const r = runs[name];
   assert.ok(r, `${name} didn't run`);
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stdout, /^Not written: 1 problem /m, r.stdout);
+  assert.match(r.stdout, new RegExp(`^Not written: ${n} problems? `, "m"), r.stdout);
   assert.match(r.stdout, re);
   assert.equal(runs[`${name}Same`], true, `${name} changed the evidence folder`);
 }
@@ -258,8 +275,28 @@ describe("the build and the app the results ran against", () => {
     t.refusedBuild("noRecord", app.url);
     t.runCases({ app, record: { baseURL: app.url, servers: [] } });
     t.refusedBuild("noServers", app.url);
-    t.runCases({ app, record: { baseURL: `http://localhost:${app.port}`, servers: [{ address: "127.0.0.1", port: app.port, seen: "page" }] } });
+    const answered = answeredAt(app);
+    t.runCases({ app, record: { baseURL: `http://localhost:${app.port}`, servers: [answered] } });
     t.refusedBuild("otherBase", app.url);
+    // Records that don't name one process for a server: several listened
+    // there, none is recorded (an older helper), or the lookup failed.
+    const { process: me, ...where } = answered;
+    t.runCases({ app, record: { baseURL: app.url, servers: [{ ...where, processes: [me, { pid: 4, name: "System", started: null }] }] } });
+    t.refusedBuild("severalListened", app.url);
+    t.runCases({ app, record: { baseURL: app.url, servers: [where] } });
+    t.refusedBuild("noProcess", app.url);
+    t.runCases({ app, record: { baseURL: app.url, servers: [{ ...where, error: "can't list the processes listening on port 1: no lsof" }] } });
+    t.refusedBuild("lookupFailed", app.url);
+    // Only servers that aren't on this machine answered.
+    t.runCases({ app, record: { baseURL: app.url, servers: [{ address: "93.184.215.14", host: "example.com", port: 443, seen: "page", local: false }] } });
+    t.refusedBuild("remoteOnly", app.url);
+    // A server on this machine with the right process, plus one that isn't:
+    // the one that isn't is left out.
+    t.runCases({ app, record: { baseURL: app.url, servers: [answered, { address: "93.184.215.14", host: "example.com", port: 443, seen: "page", local: false }] } });
+    runs.withRemote = t.build(app.url);
+    // A process that isn't the one listening now (same pid, another start).
+    t.runCases({ app, record: { baseURL: app.url, servers: [{ ...answered, process: { ...me, started: "2020-01-01T00:00:00.000Z" } }] } });
+    t.refusedBuild("otherStart", app.url);
 
     // The cases run again against the restarted app: it builds. (On macOS
     // and Linux the app's start is read to the second, so a result counts
@@ -272,6 +309,7 @@ describe("the build and the app the results ran against", () => {
     // Refusals with evidence.json there: each leaves it as it was.
     t.refusedBuild("missing", undefined);
     t.refusedBuild("noneWithResults", "none");
+    runs.noneAndUrl = t.build(["none", app.url]);
     t.refusedBuild("notLocal", app.url.replace("127.0.0.1", "app.test"));
     // A listener lookup that fails: no PowerShell (Windows), or no lsof or
     // ss (elsewhere), on the PATH; only git.
@@ -302,7 +340,7 @@ describe("the build and the app the results ran against", () => {
     runs.noneEvidence = path.join(tmp, "evidence-none");
     fs.mkdirSync(runs.noneEvidence);
     runs.noneNoAcceptance = t.build("none", { draft: t.ownerDraft, dir: runs.noneEvidence, acceptance: false });
-    t.runCases({ app, tag: "@SAMPLE-3" });
+    t.runCases({ app, tag: "@SAMPLE-3", record: null });
     runs.noneOthers = t.build("none", { draft: t.ownerDraft, dir: runs.noneEvidence });
     // And a URL that isn't one is a usage error.
     runs.badUrl = t.build("not a url");
@@ -313,17 +351,36 @@ describe("the build and the app the results ran against", () => {
       runs,
       "stale",
       new RegExp(
-        `the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.oldPid}\\) was started before the latest commit \\(every commit counts, a commit of acceptance/ too\\); restart it from the worktree, then run the ticket's acceptance cases against it again, or the whole library and classify it again when the build includes --library, then build again`,
+        `the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.oldPid}\\) was started before HEAD's log was last written \\(a commit, or git housekeeping such as gc; every commit counts, a commit of acceptance/ too\\); restart it from the worktree, then run the ticket's acceptance cases against it again, or the whole library and classify it again when the build includes --library, then build again`,
       ),
     ));
-  test("the app restarted after the commit, but the results are from the run against the old one: refused", () =>
+  test("the app restarted after the commit, but the results are from the run against the old one: refused, for when they ran and for who answered", () => {
     refused(
       runs,
       "oldResults",
       new RegExp(
         `the results for "refunds/reason\\.spec\\.ts > ${TITLE}" .* started at .*, before the app at .* \\(node(\\.exe)?, pid ${runs.appPid}\\) started at .*: they ran against an app that has been restarted or replaced since: run the ticket's acceptance cases against it again`,
       ),
-    ));
+      2,
+    );
+    assert.match(
+      runs.oldResults.stdout,
+      new RegExp(`were answered at 127\\.0\\.0\\.1:(\\d+) by node(\\.exe)?, pid ${runs.oldPid}, started at .*, but the process listening on port \\1 now is node(\\.exe)?, pid ${runs.appPid}, started at`),
+    );
+  });
+  test("a record naming several processes on a port, none, or a failed lookup: refused", () => {
+    refused(runs, "severalListened", /were answered at 127\.0\.0\.1:\d+, where more than one process listened when the test ran \(node(\.exe)?, pid \d+, started at .*; System, pid 4\), so it isn't clear which answered/);
+    refused(runs, "noProcess", /don't record which process answered them at 127\.0\.0\.1:\d+ \(update the repo's acceptance\/_kit\/ from the kit, then re-run\)/);
+    refused(runs, "lookupFailed", /can't tell which process answered the results for .* at 127\.0\.0\.1:\d+ \(can't list the processes listening on port 1: no lsof\)/);
+  });
+  test("results answered only by servers not on this machine: refused", () => refused(runs, "remoteOnly", /none of the servers that answered the results for .* is on this machine \(example\.com:443\)/));
+  test("a server not on this machine beside the app: left out, it builds", () => built(runs.withRemote));
+  test("the process on the port has the recorded pid but another start time (the pid was reused): refused", () =>
+    refused(runs, "otherStart", /started at 2020-01-01T00:00:00\.000Z, but the process listening on port \d+ now is/));
+  test("--app-url none with another --app-url: a usage error", () => {
+    assert.equal(runs.noneAndUrl.status, 2);
+    assert.match(runs.noneAndUrl.stderr, /--app-url none can't be given with another --app-url/);
+  });
   test("a test whose first attempt ran against the old app, and its retry against the new one: refused", () =>
     refused(runs, "oldAttempt", /the results for "refunds\/reason\.spec\.ts > a refund records its reason" \(.*chromium\) started at .*, before the app/));
   test("results that don't say when they started: refused", () => refused(runs, "noStart", /don't say when the test started/));
@@ -410,8 +467,69 @@ describe("code put back without moving HEAD, after the app started", () => {
   test("files under acceptance/ written after the app started don't count", () => built(runs.acceptanceOnly));
 });
 
-describe("one port, IPv4 and IPv6", () => {
-  const tmp = tempDir("orch-kit-build-app-dual-");
+// The old app on 127.0.0.1, the new one on the same port on [::1] (as a dev
+// server binding "localhost" can), or on :: (every address: 127.0.0.1 still
+// goes to the old app, which is bound to it exactly).
+for (const [host, where] of [
+  ["::1", "[::1]"],
+  ["::", "::, every address"],
+])
+  describe(`one port, the old app on 127.0.0.1 and the new one on ${where}`, () => {
+    const tmp = tempDir("orch-kit-build-app-dual-");
+    const started = [];
+    const apps = [];
+    const runs = {};
+    cleanup(tmp, started, apps);
+
+    before(async () => {
+      const t = ticket(tmp, runs);
+      await sleep(1100);
+      const old = await startApp(t.wt, started);
+      apps.push(old);
+      runs.oldPid = old.child.pid;
+      await sleep(1100);
+      fs.writeFileSync(path.join(t.wt, "src", "reason.mjs"), "export const reason = (r) => r.trim().slice(0, 200);\n");
+      commitAll(t.wt, "fix: keep the reason short");
+      await sleep(1100);
+      // The app restarted after the commit, while the old one still runs.
+      let fresh;
+      try {
+        fresh = await startApp(t.wt, started, { host, port: old.port });
+      } catch (e) {
+        runs.noV6 = e.message;
+        return;
+      }
+      apps.push(fresh);
+      runs.freshPid = fresh.child.pid;
+      await sleep(1100);
+      // The cases go to 127.0.0.1, where the old app answers them.
+      t.runCases({ app: old });
+      runs.recorded = JSON.parse(
+        fs.readFileSync(path.join(t.resultsDir, "test-output", "refunds-reason-a-refund-records-its-reason-chromium", "acceptance-results.json"), "utf8"),
+      ).app.servers[0].process?.pid;
+      // The old app stopped: one process listens, started after the commit.
+      await stopChild(old.child);
+      t.refusedBuild("dual", old.url);
+    });
+
+    test("the results record the old app, bound to 127.0.0.1 exactly, as the one that answered", (tt) => {
+      if (runs.noV6) return tt.skip(`can't listen on ${host} here (${runs.noV6})`);
+      assert.equal(runs.recorded, runs.oldPid);
+    });
+    test("built after the old app stopped, against the new one: refused, naming both", (tt) => {
+      if (runs.noV6) return tt.skip(`can't listen on ${host} here (${runs.noV6})`);
+      refused(
+        runs,
+        "dual",
+        new RegExp(`were answered at 127\\.0\\.0\\.1:(\\d+) by node(\\.exe)?, pid ${runs.oldPid}, started at .*, but the process listening on port \\1 now is node(\\.exe)?, pid ${runs.freshPid}`),
+      );
+    });
+  });
+
+// An app on another port answered too: reached by an absolute URL, or by a
+// redirect from the app at the base URL.
+describe("an app on another port", () => {
+  const tmp = tempDir("orch-kit-build-app-port-");
   const started = [];
   const apps = [];
   const runs = {};
@@ -419,43 +537,67 @@ describe("one port, IPv4 and IPv6", () => {
 
   before(async () => {
     const t = ticket(tmp, runs);
-    // The app from before the latest commit, on 127.0.0.1.
     await sleep(1100);
-    const old = await startApp(t.wt, started);
-    apps.push(old);
+    const oldBackend = await startApp(t.wt, started);
+    apps.push(oldBackend);
+    runs.oldBackendPort = oldBackend.port;
     await sleep(1100);
     fs.writeFileSync(path.join(t.wt, "src", "reason.mjs"), "export const reason = (r) => r.trim().slice(0, 200);\n");
     commitAll(t.wt, "fix: keep the reason short");
     await sleep(1100);
-    // The app restarted after the commit, on the same port on [::1] (as a
-    // dev server binding "localhost" can), while the old one still runs.
-    let fresh;
-    try {
-      fresh = await startApp(t.wt, started, { host: "::1", port: old.port });
-    } catch (e) {
-      runs.noV6 = e.message;
-      return;
-    }
-    apps.push(fresh);
+    const app = await startApp(t.wt, started);
+    apps.push(app);
     await sleep(1100);
-    // The cases go to 127.0.0.1, where the old app answers them.
-    t.runCases({ app: old });
-    // The old app stopped: one process listens, started after the commit.
-    await stopChild(old.child);
-    t.refusedBuild("dual", old.url);
-    t.refusedBuild("dualV6", fresh.url);
+    // The fresh app at the base URL and the old one on another port.
+    t.runCases({ app, apps: [app, oldBackend] });
+    t.refusedBuild("otherPort", app.url);
+    t.refusedBuild("staleSecond", [app.url, oldBackend.url]);
+    // The other app restarted after the commit too, and the cases run
+    // again: with both URLs it builds; with only the first, refused.
+    await stopChild(oldBackend.child);
+    await sleep(1100);
+    const backend = await startApp(t.wt, started, { port: oldBackend.port });
+    apps.push(backend);
+    await sleep(1100);
+    t.runCases({ app, apps: [app, backend] });
+    runs.both = t.build([app.url, backend.url]);
+    t.refusedBuild("onlyFirst", app.url);
+
+    // Results that started after the first app but before the second was
+    // restarted, answered by the first alone.
+    const beforeSecond = new Date().toISOString();
+    await stopChild(backend.child);
+    await sleep(1100);
+    const backend2 = await startApp(t.wt, started, { port: backend.port });
+    apps.push(backend2);
+    await sleep(1100);
+    t.runCases({ app, apps: [app], startedAt: beforeSecond });
+    t.refusedBuild("beforeSecond", [app.url, backend2.url]);
+
+    // A tracked file put back after the first app started, then the second
+    // restarted: the file counts against the first.
+    fs.appendFileSync(path.join(t.wt, "src", "app.mjs"), "// for a moment\n");
+    git(t.wt, "restore", "--", "src/app.mjs");
+    await stopChild(backend2.child);
+    await sleep(1100);
+    const backend3 = await startApp(t.wt, started, { port: backend.port });
+    apps.push(backend3);
+    await sleep(1100);
+    t.runCases({ app, apps: [app, backend3] });
+    t.refusedBuild("fileBetween", [app.url, backend3.url]);
+    runs.appPort = app.port;
   });
 
-  test("results answered by an old app on 127.0.0.1, built against the new one on [::1] after the old stopped: refused", (tt) => {
-    if (runs.noV6) return tt.skip(`can't listen on [::1] here (${runs.noV6})`);
-    refused(runs, "dual", /were answered by the server at 127\.0\.0\.1:(\d+), but the process listening on port \1 \(.*\) listens on \[::1\]:\1: another process answered them/);
-  });
-  test("...and with --app-url on [::1], the results ran against another URL: refused", (tt) => {
-    if (runs.noV6) return tt.skip(`can't listen on [::1] here (${runs.noV6})`);
-    assert.equal(runs.dualV6.status, 1);
-    assert.match(runs.dualV6.stdout, /ran against http:\/\/127\.0\.0\.1:\d+, not --app-url http:\/\/\[::1\]:\d+/);
-    assert.equal(runs.dualV6Same, true);
-  });
+  test("results answered on a port that's no --app-url's: refused, naming it", () =>
+    refused(runs, "otherPort", new RegExp(`were answered at 127\\.0\\.0\\.1:${runs.oldBackendPort} by node(\\.exe)?, pid \\d+, started at .*, and port ${runs.oldBackendPort} isn't any --app-url's`)));
+  test("given as a second --app-url, that app is checked like the first: started before the commit, refused", () =>
+    refused(runs, "staleSecond", new RegExp(`the app at http://127\\.0\\.0\\.1:${runs.oldBackendPort} .* was started before HEAD's log was last written`)));
+  test("both apps restarted after the commit and both given: it builds", () => built(runs.both));
+  test("both restarted, but only the first given: refused", () => refused(runs, "onlyFirst", /isn't any --app-url's/));
+  test("results that started before the second app was restarted: refused, naming the second", () =>
+    refused(runs, "beforeSecond", new RegExp(`started at .*, before the app at http://127\\.0\\.0\\.1:${runs.oldBackendPort} `)));
+  test("a tracked file written after the first app started, before the second: refused, naming the first", () =>
+    refused(runs, "fileBetween", new RegExp(`files git tracks were written after the app at http://127\\.0\\.0\\.1:${runs.appPort} .*src/app\\.mjs`)));
 });
 
 describe("the whole library, run at HEAD", () => {
@@ -531,7 +673,7 @@ describe("when HEAD last moved, beyond the reflog's own time", () => {
 
   test("a commit after the app started, its reflog time (and commit date) back-dated: refused as an app started before it", () => {
     assert.match(runs.reflog, new RegExp(`@\\{${LONG_AGO.getTime() / 1000}\\}`));
-    refused(runs, "backdated", new RegExp(`\\(node(\\.exe)?, pid ${runs.appPid}\\) was started before the latest commit`));
+    refused(runs, "backdated", new RegExp(`\\(node(\\.exe)?, pid ${runs.appPid}\\) was started before HEAD's log was last written`));
   });
   test("the worktree's branch moved from the main checkout (update-ref): HEAD moved then, though its own reflog didn't", () => {
     const repo = path.join(tmp, "repo");

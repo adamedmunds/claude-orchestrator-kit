@@ -14,6 +14,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { listenersOn } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import { commitAll, findPlaywright, git, plugin, tempDir } from "./setup-helpers.mjs";
 
 const pw = findPlaywright();
@@ -61,19 +62,39 @@ test("soft", async ({ page }) => {
 test("request only", async ({ request }) => {
   expect((await request.get("/")).ok()).toBe(true);
 });
-`;
+
+test("other origin", async ({ page }) => {
+  await page.goto(process.env.OTHER_URL);
+});
+
+test("nothing asked", async () => {});
+
+test("listeners", async () => {
+  fs.writeFileSync(process.env.LISTENERS_OUT, JSON.stringify(listenersOn(Number(process.env.LISTENERS_PORT))));
+});
+
+test("two listeners", { tag: "@WILD" }, async ({ page, request }) => {
+  await page.goto(process.env.WILD_URL);
+  await request.get(process.env.WILD_URL);
+});
+`.replace('import { test, expect, ac } from "../_kit/ac";', 'import * as fs from "node:fs";\nimport { test, expect, ac, listenersOn } from "../_kit/ac";');
 
 describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, () => {
   const tmp = tempDir("orch-kit-acc-");
-  let server;
+  let server, other, wildExact, wildChild;
+  const wild = {};
   const results = {};
   let run, head, dirtyRun;
+  const listenersFile = path.join(tmp, "listeners.json");
   before(async () => {
     server = http.createServer((req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(PAGE);
     });
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    // An app on another port, which a test reaches by an absolute URL.
+    other = http.createServer((req, res) => res.end("another app"));
+    await new Promise((r) => other.listen(0, "127.0.0.1", r));
     const proj = path.join(tmp, "proj");
     fs.mkdirSync(proj);
     fs.writeFileSync(path.join(proj, "package.json"), JSON.stringify({ name: "helper-check", private: true }));
@@ -86,22 +107,51 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     head = git(proj, "rev-parse", "HEAD");
     fs.symlinkSync(pw.nodeModules, path.join(proj, "node_modules"), "junction");
     const { NODE_TEST_CONTEXT, ...env } = process.env;
-    const playwright = (...args) =>
+    const playwright = (args, more = {}) =>
       new Promise((resolve) => {
         const child = spawn(process.execPath, [pw.cli, "test", "--config", "acceptance/playwright.config.ts", ...args], {
           cwd: proj,
-          env: { ...env, ACCEPTANCE_BASE_URL: `http://127.0.0.1:${server.address().port}`, ACCEPTANCE_BANNER_MS: "100", CI: "1" },
+          env: {
+            ...env,
+            ACCEPTANCE_BASE_URL: `http://127.0.0.1:${server.address().port}`,
+            ACCEPTANCE_BANNER_MS: "100",
+            CI: "1",
+            OTHER_URL: `http://127.0.0.1:${other.address().port}/`,
+            LISTENERS_PORT: String(server.address().port),
+            LISTENERS_OUT: listenersFile,
+            ...more,
+          },
         });
         let out = "";
         child.stdout.on("data", (c) => (out += c));
         child.stderr.on("data", (c) => (out += c));
         child.on("close", (code) => resolve({ code, out }));
       });
-    run = await playwright();
+    run = await playwright(["--grep-invert", "@WILD"]);
+
+    // A port with two listeners: this process on 127.0.0.1, a child on ::
+    // (every address).
+    wildExact = http.createServer((req, res) => res.end("exact"));
+    await new Promise((r) => wildExact.listen(0, "127.0.0.1", r));
+    const wp = wildExact.address().port;
+    wildChild = spawn(
+      process.execPath,
+      ["-e", `require("node:http").createServer((q, r) => r.end("wild")).listen(${wp}, "::", () => console.log("up")).on("error", (e) => { console.log(e.code); process.exit(0); })`],
+      { windowsHide: true },
+    );
+    wild.said = await new Promise((r) => wildChild.stdout.once("data", (c) => r(String(c).trim())));
+    if (wild.said === "up") {
+      const wildOut = path.join(tmp, "wild-output");
+      wild.run = await playwright(["--grep", "@WILD", "--output", wildOut], { WILD_URL: `http://127.0.0.1:${wp}/` });
+      const f = fs.readdirSync(wildOut, { recursive: true }).find((x) => String(x).endsWith("acceptance-results.json"));
+      wild.result = f ? JSON.parse(fs.readFileSync(path.join(wildOut, f), "utf8")) : null;
+      wild.port = wp;
+    }
+
     // Again, with an uncommitted change, into a folder of its own.
     fs.appendFileSync(path.join(proj, "package.json"), "\n");
     const dirtyOut = path.join(tmp, "dirty-output");
-    await playwright("--grep", "passing", "--output", dirtyOut);
+    await playwright(["--grep", "passing", "--output", dirtyOut]);
     const f = fs.readdirSync(dirtyOut, { recursive: true }).find((x) => String(x).endsWith("acceptance-results.json"));
     dirtyRun = f ? JSON.parse(fs.readFileSync(path.join(dirtyOut, f), "utf8")) : null;
     const outDir = path.join(proj, "acceptance", ".results", "test-output");
@@ -113,8 +163,15 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
       }
     }
   });
-  after(() => {
+  after(async () => {
     server?.close();
+    other?.close();
+    wildExact?.close();
+    if (wildChild && wildChild.exitCode === null && wildChild.signalCode === null) {
+      const gone = new Promise((r) => wildChild.once("exit", r));
+      wildChild.kill();
+      await gone;
+    }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   });
 
@@ -131,17 +188,51 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   });
   test("the run ends failed (two tests fail on purpose) and writes a results file per test", () => {
     assert.equal(run.code, 1, run.out);
-    assert.deepEqual(Object.keys(results).sort(), ["failing", "passing", "request only", "soft"], run.out);
+    assert.deepEqual(Object.keys(results).sort(), ["failing", "listeners", "nothing asked", "other origin", "passing", "request only", "soft"], run.out);
   });
-  test("each results file records the app it checked: the base URL, and the server the page's responses came from", () => {
+  // The process listening on `port` (this test process), as app-check.mjs names it.
+  const me = (port) => {
+    const found = listenersOn(port);
+    assert.equal(found.listeners?.length, 1, JSON.stringify(found));
+    const [l] = found.listeners;
+    assert.equal(l.pid, process.pid);
+    return { pid: l.pid, name: l.name, started: l.started.toISOString() };
+  };
+  test("each results file records the app it checked: the base URL, and each server that answered, with the process listening there", () => {
     const port = server.address().port;
-    for (const title of ["passing", "failing", "soft"])
-      assert.deepEqual(results[title].app, { baseURL: `http://127.0.0.1:${port}`, servers: [{ address: "127.0.0.1", port, seen: "page" }] }, title);
+    const base = `http://127.0.0.1:${port}`;
+    const server1 = { address: "127.0.0.1", host: "127.0.0.1", port, seen: "page", local: true, process: me(port) };
+    for (const title of ["passing", "failing", "soft"]) assert.deepEqual(results[title].app, { baseURL: base, servers: [server1] }, title);
   });
-  test("a test with no page records the server one connection to the base URL reaches", () => {
+  test("a response from another origin (another port) is recorded too, with its own process", () => {
+    const port = other.address().port;
+    assert.equal(results["other origin"].status, "passed", run.out);
+    assert.deepEqual(results["other origin"].app.servers, [{ address: "127.0.0.1", host: "127.0.0.1", port, seen: "page", local: true, process: me(port) }]);
+  });
+  test("a request made with the request fixture records the host and port it named", () => {
     const port = server.address().port;
     assert.equal(results["request only"].status, "passed", run.out);
-    assert.deepEqual(results["request only"].app, { baseURL: `http://127.0.0.1:${port}`, servers: [{ address: "127.0.0.1", port, seen: "connection" }] });
+    assert.deepEqual(results["request only"].app.servers, [{ address: null, host: "127.0.0.1", port, seen: "request", local: true, process: me(port) }]);
+  });
+  test("a test that asked nothing records the server one connection to the base URL reaches", () => {
+    const port = server.address().port;
+    assert.deepEqual(results["nothing asked"].app.servers, [{ address: "127.0.0.1", host: "127.0.0.1", port, seen: "connection", local: true, process: me(port) }]);
+  });
+  test("on a port where one process listens on 127.0.0.1 and another on ::, the page's server is the exact one; a request's (address not known) is both", (t) => {
+    if (wild.said !== "up") return t.skip(`can't listen on :: beside 127.0.0.1 here (${wild.said})`);
+    assert.ok(wild.result, wild.run?.out);
+    assert.equal(wild.result.status, "passed", wild.run.out);
+    const page = wild.result.app.servers.find((s) => s.seen === "page");
+    const request = wild.result.app.servers.find((s) => s.seen === "request");
+    assert.equal(page.process?.pid, process.pid, JSON.stringify(wild.result.app));
+    assert.deepEqual(request.processes?.map((p) => p.pid).sort(), [process.pid, wildChild.pid].sort(), JSON.stringify(wild.result.app));
+  });
+  test("the helper's own listener lookup gives what app-check.mjs's gives", () => {
+    const port = server.address().port;
+    const fromHelper = JSON.parse(fs.readFileSync(listenersFile, "utf8"));
+    const fromKit = listenersOn(port);
+    assert.deepEqual(fromHelper, { listeners: fromKit.listeners.map((l) => ({ ...l, started: l.started?.toISOString() ?? null })) });
+    assert.deepEqual(fromHelper.listeners[0].addresses, ["127.0.0.1"]);
   });
 
   test("a passing step: passed, timed against the video, which exists; the banner kept out of the page's way", () => {
