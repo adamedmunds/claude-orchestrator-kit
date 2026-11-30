@@ -502,9 +502,10 @@ const isLocatorChain = (p) => {
 };
 const STEP_SHAPES = [/^await ac \( [\w$]+ , ◊ , async \( \) => \{ \} \)$/, /^await test \. step \( ◊ , async \( \) => \{ \} \)$/];
 const DESCRIBE_SHAPE = /^test \. describe( \. (serial|parallel))* \( (, )?(async )?\( \) => \{ \} \)$/;
-// A URL goto may open: a path in the app ("/payments/1"), not a data:,
-// javascript: or other site's URL.
-const appPath = (x) => isString(x) && !/^[a-z][a-z\d+.-]*:/i.test(JSON.parse(x));
+// A URL goto may open: a path in the app ("/payments/1"), starting with one
+// slash and holding no backslash; not a data:, javascript: or other site's
+// URL, and not a protocol-relative one ("//elsewhere", "/\elsewhere").
+const appPath = (x) => isString(x) && /^\/(?![/\\])[^\\]*$/.test(JSON.parse(x));
 
 // The safe shape a statement (its key's parts) has, or null: "step",
 // "action", "wait", "navigation", "import", "describe", or "const" (a const

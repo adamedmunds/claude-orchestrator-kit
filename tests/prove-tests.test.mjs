@@ -241,7 +241,9 @@ describe("prove-tests: options", () => {
     assertCleanedUp(dir, r.tmp);
   });
   test("--command that writes no report: exits 1 and cleans up", () => {
-    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", "node -e \"\" {file} {report}"]);
+    const silent = path.join(root, "writes-nothing.mjs");
+    fs.writeFileSync(silent, "// a runner that writes no report\n");
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", `node ${silent} {file} {report}`]);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /wrote no JSON report/);
     assertCleanedUp(dir, r.tmp);
@@ -289,10 +291,13 @@ describe("prove-tests: options", () => {
     ["an unknown runner", ["--worktree", ".", "--base", "main", "--runner", "jest"], /--runner must be node-test/],
     ["a command without {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file}"], /must contain \{file\} .* and \{report\}/],
     ["an unknown option", ["--worktree", ".", "--base", "main", "--runner", "node-test", "--fast"], /Unknown option --fast/],
-    ["quotes around {file}", ["--worktree", ".", "--base", "main", "--command", 'npx vitest run "{file}" --outputFile={report}'], /don't put \{file\} or \{report\} inside quotes/],
-    ["quotes around {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file} --outputFile='{report}'"], /inside quotes/],
-    ["a placeholder inside a quoted group", ["--worktree", ".", "--base", "main", "--command", 'node fake-runner.mjs "file: {file} " {report}'], /inside quotes/],
-    ["a placeholder inside single quotes, further on", ["--worktree", ".", "--base", "main", "--command", "node -e 'x {report}' {file}"], /inside quotes/],
+    ["quotes around {file}", ["--worktree", ".", "--base", "main", "--command", 'npx vitest run "{file}" --outputFile={report}'], /don't quote in --command .*; the kit quotes \{file\} and \{report\} itself/],
+    ["quotes around {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file} --outputFile='{report}'"], /don't quote in --command/],
+    ["a placeholder inside a quoted group", ["--worktree", ".", "--base", "main", "--command", 'node fake-runner.mjs "file: {file} " {report}'], /don't quote in --command/],
+    ["a \" inside single quotes (cmd.exe knows only \")", ["--worktree", ".", "--base", "main", "--command", `node r.mjs '"' {file} '"' {report}`], /don't quote in --command/],
+    ["a quote nowhere near a placeholder", ["--worktree", ".", "--base", "main", "--command", 'node -e "1" {file} {report}'], /don't quote in --command/],
+    ["a backtick", ["--worktree", ".", "--base", "main", "--command", "node `r` {file} {report}"], /don't quote in --command/],
+    ["cmd's ^ escape", ["--worktree", ".", "--base", "main", "--command", "node r.mjs ^& {file} {report}"], /don't quote in --command/],
   ])
     test(`usage error (${why}): exits 2`, () => {
       const r = prove(dir, args);
@@ -375,11 +380,39 @@ describe("prove-tests: what reaches the shell", () => {
       for (const d of [r.tmp, path.dirname(r.tmp), dir]) fs.rmSync(path.join(d, "PWNED"), { recursive: true, force: true });
     }
   });
+  test("a template whose own quotes would pair up with the kit's is refused before anything runs", () => {
+    // On Windows, cmd.exe knows only ": '"' opens a real quoted part, and the
+    // kit's "%OKIT_FILE%" would close it, leaving the file name bare.
+    const name = "test/a&cd..&cd..&mkdir PWNED&.test.mjs";
+    const dir = scenario("names3", (d) => write(d, name, 'import { test } from "node:test";\ntest("runs", () => {});\n'));
+    const runner = path.join(root, "r.mjs");
+    fs.writeFileSync(runner, "// never reached\n");
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", `node ${runner} '"' {file} '"' {report}`]);
+    try {
+      assert.equal(r.status, 2);
+      assert.match(r.stderr, /don't quote in --command .*the kit quotes \{file\} and \{report\} itself/);
+      assertCleanedUp(dir, r.tmp);
+      for (const d of [r.tmp, path.dirname(r.tmp), root, dir]) assert.ok(!fs.existsSync(path.join(d, "PWNED")), d);
+    } finally {
+      for (const d of [r.tmp, path.dirname(r.tmp), root, dir]) fs.rmSync(path.join(d, "PWNED"), { recursive: true, force: true });
+    }
+  });
+  test("the report commands the verification guide and its skill give pass the check", () => {
+    const commands = ["templates/verify-app/SKILL.md", "skills/kit-verify-guide/SKILL.md"].flatMap((f) =>
+      [...fs.readFileSync(path.join(plugin, f), "utf8").matchAll(/`([^`]*\{file\}[^`]*)`/g)].map((m) => m[1]).filter((c) => c.includes(" ") && c.includes("{report}")),
+    );
+    assert.ok(commands.length >= 4, commands.join(" | "));
+    const dir = scenario("guide", (d) => edit(d, "src/greet.mjs", "Hello", "Hi"));
+    for (const c of commands) {
+      const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", c]);
+      assert.equal(r.status, 0, `${c}: ${r.stderr}`);
+    }
+  });
   test("a report about another file isn't taken for this one: exits 1", () => {
     const dir = scenario("otherfile", (d) => write(d, "test/a.test.mjs", 'import { test } from "node:test";\ntest("a", () => {});\n'));
     const fake = path.join(root, "fake-runner.mjs");
     fs.writeFileSync(fake, 'import fs from "node:fs";\nfs.writeFileSync(process.argv[2], JSON.stringify({ testResults: [{ name: "test/other.test.mjs", status: "passed", assertionResults: [{ title: "t", status: "passed", ancestorTitles: [] }] }] }));\n');
-    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", `node ${JSON.stringify(fake)} {report} {file}`]);
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", `node ${fake} {report} {file}`]);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /is about other files \(test\/other\.test\.mjs\), not test\/a\.test\.mjs/);
     assertCleanedUp(dir, r.tmp);
@@ -421,7 +454,9 @@ describe("prove-tests: node_modules", () => {
     // A runner that takes a while and writes nothing: the run is killed
     // while it waits.
     const script = path.join(plugin, "scripts", "prove-tests.mjs");
-    const child = spawn(process.execPath, [script, "--worktree", dir, "--base", "main", "--command", 'node -e "setTimeout(() => {}, 3000)" {file} {report}'], { cwd: dir, env, stdio: "ignore" });
+    const slow = path.join(root, "slow-runner.mjs");
+    fs.writeFileSync(slow, "setTimeout(() => {}, 3000);\n");
+    const child = spawn(process.execPath, [script, "--worktree", dir, "--base", "main", "--command", `node ${slow} {file} {report}`], { cwd: dir, env, stdio: "ignore" });
     const temporary = () => git(dir, "worktree", "list", "--porcelain").split(/\r?\n/).filter((l) => l.startsWith("worktree ") && /orch-kit-prove-\w+[\\/]head$/.test(l));
     const deadline = Date.now() + 60000;
     while (!temporary().length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));

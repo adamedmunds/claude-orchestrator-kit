@@ -48,8 +48,8 @@
 //                        (jest, vitest). {file} is replaced by the test file
 //                        and {report} by where the report goes, already
 //                        quoted (through environment variables, so nothing in
-//                        a file name reaches the shell): don't put quotes
-//                        around them.
+//                        a file name reaches the shell). The template may
+//                        hold no quotes or ^ at all (" ' ` ^): exit 2.
 //     vitest: 'npx vitest run {file} --reporter=json --outputFile={report}'
 //     jest:   'npx jest {file} --json --outputFile={report}'
 //
@@ -101,20 +101,13 @@ if (!!opts.runner === !!opts.command) usage("Give one of --runner node-test or -
 if (opts.runner && opts.runner !== "node-test") usage(`--runner must be node-test, not "${opts.runner}" (use --command for vitest or jest).`);
 if (opts.command && !(opts.command.includes("{file}") && opts.command.includes("{report}")))
   usage("--command must contain {file} (the test file) and {report} (where the JSON report goes).");
-// A placeholder inside a quoted part of the template ("file: {file}") would
-// end up outside the quotes it is filled in with: refused.
-function placeholderInQuotes(template) {
-  let quote = null;
-  for (let i = 0; i < template.length; i++) {
-    const c = template[i];
-    if (quote === null && (template.startsWith("{file}", i) || template.startsWith("{report}", i))) continue;
-    if (quote !== null && (template.startsWith("{file}", i) || template.startsWith("{report}", i))) return true;
-    if (c === '"' || c === "'" || c === "`") quote = quote === null ? c : quote === c ? null : quote;
-  }
-  return false;
-}
-if (opts.command && placeholderInQuotes(opts.command))
-  usage("--command: don't put {file} or {report} inside quotes; they are filled in already quoted.");
+// No quotes or escapes in the template at all: a quote of the template's
+// could pair up with the quotes {file} and {report} are filled in with and
+// leave a file name outside them (cmd.exe only knows ", so even ' "' "
+// opens a real quoted part there), and ^ is cmd's escape. (A \ escapes only
+// a quote, and there are none.) A test command never needs one.
+if (opts.command && /["'`^]/.test(opts.command))
+  usage("--command: don't quote in --command (no \" ' ` or ^); the kit quotes {file} and {report} itself.");
 const listed = opts.files === undefined ? null : opts.files.split(",").map((f) => f.trim().replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean);
 if (listed && !listed.length) usage("--files needs at least one file.");
 if (listed?.some((f) => path.isAbsolute(f) || f.split("/").includes(".."))) usage("--files takes paths relative to the repo root, without '..'.");
