@@ -12,24 +12,43 @@
 //     inside any number of test.describe("title", …) blocks;
 //   - steps: ac(page, "label", …) and test.step("label", …);
 //   - assertion statements: every statement with an expect(, expect.soft( or
-//     expect.poll( call in it (a multi-line one is one statement), plus
-//     test.skip( / test.fixme( / test.fail( calls inside a test, which turn
-//     its checks off. An expect( inside a string or a comment is not a call.
+//     expect.poll( call in it (a multi-line one is one statement). An
+//     expect( inside a string or a comment is not a call;
+//   - every other statement, each on its own: a statement's { } blocks (a
+//     function body, an if's or a try's) hold statements of their own.
 // Statements are compared with whitespace, comments, quote style and
 // trailing commas ignored.
 //
 // What is flagged (a change to agreed behaviour; each needs a reason):
 //   step-renamed       a step's label changed, at the same position with the same body
 //   assertion-changed  an assertion statement changed or went (the locator inside an
-//                      expect() included: it is part of what is checked), or a test
-//                      became skipped, fixme or expected to fail
+//                      expect() included: it is part of what is checked), a test
+//                      became skipped, fixme or expected to fail, or any other
+//                      statement changed that isn't one of the safe shapes below
 //   step-removed       a step went
 //   case-removed       a test went
 //   case-renamed       a test's title changed, with the same steps (or the same body)
-// An added test, step or assertion is not flagged: it is new agreed behaviour,
-// covered by the ticket's checklist. Every other change to a test (locators
-// and actions outside assertions, navigation, waits) is one maintenance entry
-// per test. When unsure, it flags.
+// Maintenance (one entry per test, or one for the code outside the tests) is
+// only a change to a statement of a safe shape, the same shape in both
+// versions or added or removed:
+//   - navigation: page.goto(…), reload(), goBack(), goForward();
+//   - an action on a locator: <locator>.click/dblclick/fill/press/type/check/
+//     uncheck/selectOption/hover/focus/setInputFiles(…), page.keyboard.* and
+//     page.mouse.*, its locator's arguments included;
+//   - a wait: <anything>.waitFor…(…);
+//   - const x = <locator> when no assertion uses x (in that test; for one
+//     outside the tests, in the file);
+//   - a step's own call: await ac(page, "<label>", async () => { … }) or
+//     await test.step("<label>", async () => { … });
+//   - outside the tests only: an import from @playwright/test or the kit's
+//     _kit/ helper, a test.describe(…) block (serial or parallel at most),
+//     and a const nothing else in the file uses.
+// Everything else that changed is flagged: an if or try around assertions, a
+// return, a skip, a loop's data, a test's options or fixtures, a hook.
+// An added test, step or assertion is not flagged (it is new agreed
+// behaviour, covered by the ticket's checklist), unless the new test is
+// switched off or switches checks off (test.skip / fixme / fail, testInfo.skip
+// and the like, test.info().skip, a return). When unsure, it flags.
 
 export class SpecError extends Error {}
 
@@ -230,8 +249,20 @@ function lineBreakEnds(prev, next) {
   return true;
 }
 
+// Whether the { at i opens a block of statements (a function body, an if's,
+// a try's, a bare block) rather than an object literal or a destructuring
+// pattern, which are part of the statement they're in.
+const BLOCK_AFTER_WORD = new Set(["else", "try", "finally", "do", "catch"]);
+function isBlockBrace(tokens, i) {
+  if (!isP(tokens[i], "{")) return false;
+  const p = tokens[i - 1];
+  if (!p) return true;
+  if (p.type === "punct") return ["=>", ")", ";", "{", "}"].includes(p.raw);
+  return p.type === "id" && BLOCK_AFTER_WORD.has(p.raw);
+}
+
 // Every statement, at every block level: { from, to (exclusive, without its
-// `;`), semi }. A statement's nested { } blocks hold statements of their own.
+// `;`), semi }. A statement's nested blocks hold statements of their own.
 function statements(tokens, match) {
   const all = [];
   const block = (a, b) => {
@@ -256,7 +287,7 @@ function statements(tokens, match) {
     all.push(...mine);
     for (const s of mine)
       for (let k = s.from; k < s.to; k++)
-        if (isP(tokens[k], "{")) {
+        if (isBlockBrace(tokens, k)) {
           block(k + 1, match[k]);
           k = match[k];
         }
@@ -324,12 +355,117 @@ function display(tokens, a, b, semi) {
   return semi ? `${s};` : s;
 }
 
+// A statement's own tokens: its blocks' contents left out (they are
+// statements of their own), the braces kept.
+function ownTokens(tokens, match, s) {
+  const idx = [];
+  for (let k = s.from; k < s.to; k++) {
+    idx.push(k);
+    if (isBlockBrace(tokens, k)) {
+      idx.push(match[k]);
+      k = match[k];
+    }
+  }
+  return idx;
+}
+// How a statement reads on the page, its blocks shown as { … }.
+function displayOwn(tokens, idx, semi) {
+  let s = "";
+  idx.forEach((i, n) => {
+    if (trailingComma(tokens, i)) return;
+    const t = tokens[i];
+    const p = n ? tokens[idx[n - 1]] : null;
+    if (p && isBlockBrace(tokens, idx[n - 1]) && t.raw === "}") {
+      s += " … }";
+      return;
+    }
+    const gap = p && t.start > p.end && ![".", "?.", ")", "]", ",", ";"].includes(t.raw) && !["(", "[", ".", "?."].includes(p.raw);
+    s += (gap ? " " : "") + t.raw.replace(/\s*\r?\n\s*/g, " ");
+  });
+  return semi ? `${s};` : s;
+}
+
 const TEST_CALLS = new Set(["test", "test.only", "test.skip", "test.fixme", "test.fail", "test.slow"]);
 const OFF_SWITCHES = ["skip", "fixme", "fail"];
-const RUNTIME_OFF = new Set(["test.skip", "test.fixme", "test.fail"]);
 const EXPECTS = new Set(["expect", "expect.soft", "expect.poll"]);
+const LABEL = "◊"; // a step label's place in a statement's key
 
-// The tests, steps and assertions of a spec. Throws SpecError when the file
+// --- the safe shapes -----------------------------------------------------------
+const LOCATOR_METHODS = new Set([
+  "getByRole", "getByText", "getByLabel", "getByPlaceholder", "getByAltText", "getByTitle", "getByTestId",
+  "locator", "frameLocator", "contentFrame", "first", "last", "nth", "filter", "and", "or",
+]);
+const ACTIONS = new Set(["click", "dblclick", "fill", "press", "pressSequentially", "type", "check", "uncheck", "selectOption", "hover", "focus", "setInputFiles", "clear", "tap"]);
+const NAVIGATION = new Set(["goto", "reload", "goBack", "goForward"]);
+const isId = (p) => typeof p === "string" && /^[A-Za-z_$][\w$]*$/.test(p);
+
+// `id(.name(args)?)*` from parts[i]: { segs: [{ name, call }], end } or null.
+function chainOf(parts, i) {
+  if (!isId(parts[i])) return null;
+  const segs = [{ name: parts[i], call: false }];
+  i++;
+  while (parts[i] === "." && isId(parts[i + 1])) {
+    const seg = { name: parts[i + 1], call: false };
+    i += 2;
+    if (parts[i] === "(") {
+      let depth = 0;
+      let j = i;
+      for (; j < parts.length; j++) {
+        if (parts[j] === "(") depth++;
+        else if (parts[j] === ")" && --depth === 0) break;
+      }
+      if (j >= parts.length) return null;
+      seg.call = true;
+      i = j + 1;
+    }
+    segs.push(seg);
+  }
+  return { segs, end: i };
+}
+// A locator: something.getByRole(…).first() and the like, nothing else.
+const isLocator = (parts) => {
+  const c = chainOf(parts, 0);
+  return !!c && c.end === parts.length && c.segs.length >= 2 && c.segs.slice(1).every((s) => LOCATOR_METHODS.has(s.name));
+};
+const STEP_SHAPES = [/^(await )?ac \( [\w$]+ , ◊ , async \( \) => \{ \} \)$/, /^(await )?test \. step \( ◊ , async \( \) => \{ \} \)$/];
+const DESCRIBE_SHAPE = /^test \. describe( \. (serial|parallel))* \( (, )?(async )?\( \) => \{ \} \)$/;
+
+// Whether a statement (its key's parts) is of a safe shape. ctx: { outside,
+// usedInAssertions(name), usedElsewhere(name) }.
+function isSafe(parts, ctx) {
+  const key = parts.join(" ");
+  if (STEP_SHAPES.some((r) => r.test(key))) return true;
+  const p = parts[0] === "await" ? parts.slice(1) : parts;
+  const c = chainOf(p, 0);
+  if (c && c.end === p.length && c.segs.length >= 2) {
+    const last = c.segs.at(-1);
+    const middle = c.segs.slice(1, -1);
+    if (last.call && /^waitFor/.test(last.name)) return true;
+    if (last.call && c.segs.length === 2 && NAVIGATION.has(last.name)) return true;
+    // On a locator, or on a name holding one (const refund = page.getByRole(…)).
+    if (last.call && ACTIONS.has(last.name) && middle.every((s) => LOCATOR_METHODS.has(s.name))) return true;
+    if (last.call && ["keyboard", "mouse"].includes(c.segs[1].name) && c.segs.length === 3) return true;
+  }
+  if ((p[0] === "const" || p[0] === "let") && isId(p[1]) && p[2] === "=") {
+    const value = p[3] === "await" ? p.slice(4) : p.slice(3);
+    if (isLocator(value) && !ctx.usedInAssertions(p[1])) return true;
+    if (ctx.outside && !ctx.usedElsewhere(p[1])) return true;
+  }
+  if (ctx.outside && p[0] === "import") {
+    let from = null;
+    try {
+      from = JSON.parse(p.at(-1));
+    } catch {}
+    if (typeof from === "string" && (from === "@playwright/test" || /(^|\/)_kit\//.test(from))) return true;
+  }
+  if (ctx.outside && DESCRIBE_SHAPE.test(key)) return true;
+  return false;
+}
+// Whether a statement switches checks off: a return, or a .skip( / .fixme( /
+// .fail( call (test.skip(), testInfo.skip(), test.info().skip(), …).
+const switchesOff = (parts) => parts[0] === "return" || parts.some((x, i) => x === "." && OFF_SWITCHES.includes(parts[i + 1]) && parts[i + 2] === "(");
+
+// The tests, steps and statements of a spec. Throws SpecError when the file
 // can't be read this way.
 export function parseSpec(text) {
   const tokens = tokenize(String(text).replace(/^﻿/, ""));
@@ -337,7 +473,6 @@ export function parseSpec(text) {
   const describes = [];
   const tests = [];
   const steps = [];
-  const switches = new Set(); // test.skip(…) etc. called inside a test: token index
   for (let i = 0; i < tokens.length; i++) {
     const call = callAt(tokens, i);
     if (!call) continue;
@@ -346,12 +481,11 @@ export function parseSpec(text) {
     if (call.chain.startsWith("test.describe") && call.chain !== "test.describe.configure") {
       const a = args();
       const title = a.length ? titleOf(tokens, a[0]) : null;
-      describes.push({ from: i, to: close, title, chain: call.chain, mods: call.chain.split(".").slice(2), titleTok: title !== null ? a[0][0] : -1, chainEnd: call.open });
+      describes.push({ from: i, to: close, title, chain: call.chain, mods: call.chain.split(".").slice(2), titleTok: title !== null ? a[0][0] : -1 });
     } else if (TEST_CALLS.has(call.chain)) {
       const a = args();
       const title = a.length >= 2 ? titleOf(tokens, a[0]) : null;
       if (title !== null) tests.push({ from: i, to: close, title, chain: call.chain, mods: call.chain.split(".").slice(1), titleTok: a[0][0], chainEnd: call.open });
-      else if (RUNTIME_OFF.has(call.chain)) switches.add(i);
     } else if (call.chain === "ac" || call.chain === "test.step") {
       const a = args();
       const arg = call.chain === "ac" ? a[1] : a[0];
@@ -369,66 +503,66 @@ export function parseSpec(text) {
       });
     }
   }
+  const labelTokens = new Set(steps.flatMap((s) => [...s.labelTokens]));
 
-  // Assertion statements: an expect call (or a check switched off) at the
-  // statement's own level, not inside a nested { } block (that block's own
-  // statements hold it). One inside another is part of the outer one.
+  // Assertion statements: an expect call at the statement's own level, not
+  // inside one of its blocks (that block's own statements hold it). One
+  // inside another is part of the outer one. Every other statement is
+  // compared on its own.
   const assertions = [];
+  const others = [];
   for (const s of statements(tokens, match)) {
     let found = false;
-    let off = false;
-    for (let k = s.from; k < s.to; k++) {
-      if (isP(tokens[k], "{")) {
+    for (let k = s.from; k < s.to && !found; k++) {
+      if (isBlockBrace(tokens, k)) {
         k = match[k];
         continue;
       }
       const call = callAt(tokens, k);
       if (call && EXPECTS.has(call.chain)) found = true;
-      if (switches.has(k) && tests.some((t) => k > t.from && k < t.to)) found = off = true;
     }
-    if (!found || assertions.some((x) => s.from >= x.from && s.to <= x.to)) continue;
-    assertions.push({ from: s.from, to: s.to, end: s.semi ? s.to + 1 : s.to, key: keyOf(tokens, s.from, s.to), text: display(tokens, s.from, s.to, s.semi), off });
+    if (assertions.some((x) => s.from >= x.from && s.to <= x.to)) continue;
+    if (found) assertions.push({ from: s.from, to: s.to, key: keyOf(tokens, s.from, s.to), text: display(tokens, s.from, s.to, s.semi) });
+    else others.push(s);
   }
+  // Names used in assertion statements, and how often each name is used.
+  const namesIn = (list) => {
+    const names = new Set();
+    for (const a of list) for (let k = a.from; k < a.to; k++) if (tokens[k].type === "id" && !isP(tokens[k - 1], ".")) names.add(tokens[k].raw);
+    return names;
+  };
+  const uses = new Map();
+  tokens.forEach((t, k) => {
+    if (t.type === "id" && !isP(tokens[k - 1], ".")) uses.set(t.raw, (uses.get(t.raw) ?? 0) + 1);
+  });
+  const fileAssertionNames = namesIn(assertions);
 
   const inside = (x, r) => x.from >= r.from && x.from <= r.to;
-  const unit = (title, range, extraSkip) => {
+  const unit = (title, range, skip) => {
     const within = (x) => (range ? inside(x, range) : !tests.some((t) => inside(x, t)));
     const mySteps = steps.filter(within);
-    const myAssertions = assertions.filter(within).map((a) => {
-      const step = mySteps.reduce((best, st, idx) => (a.from > st.from && a.from <= st.to ? idx : best), null);
-      return { key: a.key, text: a.text, step, off: a.off };
+    const myAssertions = assertions.filter(within);
+    const assertionNames = range ? namesIn(myAssertions) : fileAssertionNames;
+    const ctx = { outside: !range, usedInAssertions: (n) => assertionNames.has(n), usedElsewhere: (n) => (uses.get(n) ?? 0) > 1 };
+    const stmts = others.filter(within).map((s) => {
+      const raw = ownTokens(tokens, match, s)
+        .filter((k) => !skip.has(k) && !trailingComma(tokens, k))
+        .map((k) => (labelTokens.has(k) ? LABEL : norm(tokens[k])));
+      const parts = raw.filter((x, i) => x !== LABEL || raw[i - 1] !== LABEL);
+      return { key: parts.join(" "), text: displayOwn(tokens, ownTokens(tokens, match, s), s.semi), safe: isSafe(parts, ctx), off: switchesOff(parts) };
     });
-    // What's left once assertions, labels and titles are taken out: the
-    // maintenance part, line by line.
-    const skip = new Set(extraSkip);
-    for (const a of assertions.filter(within)) for (let k = a.from; k < a.end; k++) skip.add(k);
-    for (const st of mySteps) for (const k of st.labelTokens) skip.add(k);
-    const lines = new Map();
+    const all = [];
     const [a, b] = range ? [range.from, range.to + 1] : [0, tokens.length];
-    const all = new Set();
-    for (let k = a; k < b; k++) {
-      if (!range && tests.some((t) => k >= t.from && k <= t.to)) continue;
-      all.add(k);
-      if (skip.has(k) || isP(tokens[k], ";") || trailingComma(tokens, k)) continue;
-      const l = tokens[k].line;
-      lines.set(l, `${lines.get(l) ?? ""} ${norm(tokens[k])}`);
-    }
-    const bodySkip = new Set(extraSkip);
+    for (let k = a; k < b; k++) if ((range || !tests.some((t) => k >= t.from && k <= t.to)) && !skip.has(k) && !trailingComma(tokens, k) && !isP(tokens[k], ";")) all.push(norm(tokens[k]));
     return {
       title,
       steps: mySteps.map(({ label, labelKey, bodyKey }) => ({ label, labelKey, bodyKey })),
-      assertions: myAssertions,
-      skeleton: [...lines.values()].map((l) => l.trim()),
-      bodyKey: [...all].filter((k) => !bodySkip.has(k) && !trailingComma(tokens, k) && !isP(tokens[k], ";")).map((k) => norm(tokens[k])).join(" "),
+      assertions: myAssertions.map((x) => ({ key: x.key, text: x.text, step: mySteps.reduce((best, st, idx) => (x.from > st.from && x.from <= st.to ? idx : best), null) })),
+      stmts,
+      bodyKey: all.join(" "),
     };
   };
 
-  const chainTokens = (x) => {
-    const s = new Set();
-    for (let k = x.from; k < x.chainEnd; k++) s.add(k);
-    if (x.titleTok >= 0) s.add(x.titleTok);
-    return s;
-  };
   const outTests = tests.map((t) => {
     const chain = describes.filter((d) => t.from > d.from && t.from < d.to);
     const fullTitle = [...chain.filter((d) => d.title !== null).map((d) => d.title), t.title].join(" > ");
@@ -439,25 +573,46 @@ export function parseSpec(text) {
         .filter((d) => d.mods.some((m) => OFF_SWITCHES.includes(m)))
         .map((d) => ` inside ${d.chain}(${d.title !== null ? JSON.stringify(d.title) : ""}, …)`)
         .join("");
-    return { ...unit(fullTitle, t, chainTokens(t)), off, declared: shown };
+    // The test's own call is compared without its name and title (a rename
+    // is a case-renamed; test.skip is the switched-off check).
+    const skip = new Set([t.titleTok]);
+    for (let k = t.from; k < t.chainEnd; k++) skip.add(k);
+    return { ...unit(fullTitle, t, skip), off, declared: shown };
   });
-  const describeTokens = new Set(describes.flatMap((d) => [...chainTokens(d)]));
-  return { tests: outTests, outside: unit(null, null, describeTokens) };
+  const describeTitles = new Set(describes.filter((d) => d.titleTok >= 0).map((d) => d.titleTok));
+  return { tests: outTests, outside: unit(null, null, describeTitles) };
 }
 
 // --- comparing ---------------------------------------------------------------
-// How many lines differ between two lists of lines (the larger of lines
-// removed and lines added, from a longest-common-subsequence diff).
-function linesChanged(a, b) {
+// A longest-common-subsequence diff of two lists of keys, as hunks: runs of
+// [removed indexes in a, added indexes in b] between the common parts.
+function hunks(a, b) {
   const dp = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
   for (let i = a.length - 1; i >= 0; i--)
     for (let j = b.length - 1; j >= 0; j--) dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-  const common = dp[0][0];
-  return Math.max(a.length - common, b.length - common);
+  const out = [];
+  let cur = null;
+  let i = 0;
+  let j = 0;
+  const open = () => (cur ??= { removed: [], added: [] });
+  const close = () => {
+    if (cur) out.push(cur);
+    cur = null;
+  };
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      close();
+      i++;
+      j++;
+    } else if (j < b.length && (i >= a.length || dp[i][j + 1] >= dp[i + 1][j])) open().added.push(j++);
+    else open().removed.push(i++);
+  }
+  close();
+  return out;
 }
 
-// The flags and the count of maintenance lines between two versions of one
-// test (or of a file's code outside its tests).
+// The flags and the count of maintenance statements between two versions of
+// one test (or of a file's code outside its tests).
 function compareUnits(o, n) {
   const flags = [];
   const flag = (change, old, now) => flags.push({ change, old, new: now });
@@ -501,17 +656,28 @@ function compareUnits(o, n) {
   for (const a of gone) {
     if (a.step !== null && pairOf[a.step] === -1) continue;
     const step = a.step === null ? null : pairOf[a.step];
-    const k = [...added].sort((x, y) => x - y).find((x) => n.assertions[x].step === step && !n.assertions[x].off);
+    const k = [...added].sort((x, y) => x - y).find((x) => n.assertions[x].step === step);
     if (k !== undefined) added.delete(k);
     flag("assertion-changed", a.text, k === undefined ? null : n.assertions[k].text);
   }
-  // A new test.skip( / test.fixme( / test.fail( call turns checks off.
-  for (const k of [...added].sort((x, y) => x - y)) if (n.assertions[k].off) flag("assertion-changed", null, n.assertions[k].text);
-  return { flags, lines: linesChanged(o.skeleton, n.skeleton) };
+
+  // Every other statement: a change is maintenance only when the statements
+  // on both sides of it are of a safe shape (each in the version it comes
+  // from); anything else is flagged, old and new side by side.
+  let maintenance = 0;
+  for (const h of hunks(o.stmts.map((s) => s.key), n.stmts.map((s) => s.key))) {
+    for (let k = 0; k < Math.max(h.removed.length, h.added.length); k++) {
+      const was = o.stmts[h.removed[k]];
+      const now = n.stmts[h.added[k]];
+      if ((was && !was.safe) || (now && !now.safe)) flag("assertion-changed", was?.text ?? null, now?.text ?? null);
+      else maintenance++;
+    }
+  }
+  return { flags, maintenance };
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const EMPTY = { tests: [], outside: { title: null, steps: [], assertions: [], skeleton: [], bodyKey: "" } };
+const EMPTY = { tests: [], outside: { title: null, steps: [], assertions: [], stmts: [], bodyKey: "" } };
 
 // The flagged changes and maintenance edits between two versions of one spec
 // file. `oldText` or `newText` null: the file was added or removed. `file`
@@ -520,11 +686,17 @@ const EMPTY = { tests: [], outside: { title: null, steps: [], assertions: [], sk
 export function compareSpecs(oldText, newText, { file, movedFrom = null } = {}) {
   const flagged = [];
   const maintenance = [];
-  if (oldText === null) return { flagged, maintenance }; // a new file: nothing agreed has changed
+  const add = (test, list) => list.forEach((f) => flagged.push({ file, test, ...f }));
+  // New tests switched off, or switching checks off, aren't new agreed
+  // behaviour: flagged.
+  const switchedOff = (t) => {
+    if (t.off.size) add(t.title, [{ change: "assertion-changed", old: null, new: t.declared }]);
+    for (const s of t.stmts) if (s.off) add(t.title, [{ change: "assertion-changed", old: null, new: s.text }]);
+  };
   let o;
   let n;
   try {
-    o = parseSpec(oldText);
+    o = oldText === null ? EMPTY : parseSpec(oldText);
   } catch (e) {
     if (!(e instanceof SpecError)) throw e;
     flagged.push({ file, test: null, change: newText === null ? "case-removed" : "assertion-changed", old: `the base's version couldn't be read as a spec (${e.message}), so all of it is treated as changed`, new: newText === null ? null : "the whole file: check it by hand" });
@@ -534,10 +706,15 @@ export function compareSpecs(oldText, newText, { file, movedFrom = null } = {}) 
     n = newText === null ? EMPTY : parseSpec(newText);
   } catch (e) {
     if (!(e instanceof SpecError)) throw e;
-    flagged.push({ file, test: null, change: "assertion-changed", old: "the whole file at the base", new: `this version couldn't be read as a spec (${e.message}), so all of it is treated as changed: check it by hand` });
+    if (oldText !== null) flagged.push({ file, test: null, change: "assertion-changed", old: "the whole file at the base", new: `this version couldn't be read as a spec (${e.message}), so all of it is treated as changed: check it by hand` });
     return { flagged, maintenance };
   }
-  const add = (test, list) => list.forEach((f) => flagged.push({ file, test, ...f }));
+  if (oldText === null) {
+    // A new file: its tests are new, but not ones switched off.
+    n.tests.forEach(switchedOff);
+    for (const s of n.outside.stmts) if (s.off) add(null, [{ change: "assertion-changed", old: null, new: s.text }]);
+    return { flagged, maintenance };
+  }
 
   // Pair the tests: the same full title is the same test.
   const pairs = [];
@@ -565,18 +742,19 @@ export function compareSpecs(oldText, newText, { file, movedFrom = null } = {}) 
     pairs.push([t, n.tests[j]]);
   }
   for (const [a, b] of pairs) {
-    const { flags, lines } = compareUnits(a, b);
+    const { flags, maintenance: count } = compareUnits(a, b);
     add(b.title, flags);
-    if (lines) maintenance.push({ file, test: b.title, summary: `${plural(lines, "line")} changed outside assertions` });
+    if (count) maintenance.push({ file, test: b.title, summary: `${plural(count, "statement")} changed outside assertions (actions, locators, navigation or waits)` });
   }
+  n.tests.forEach((t, k) => usedNew.has(k) || switchedOff(t));
 
   // The code outside any test: imports, helpers, hooks.
-  const { flags, lines } = compareUnits(o.outside, n.outside);
+  const { flags, maintenance: count } = compareUnits(o.outside, n.outside);
   add(null, flags);
   if (newText !== null) {
     const notes = [];
     if (movedFrom) notes.push(`moved from ${movedFrom}`);
-    if (lines) notes.push(`${plural(lines, "line")} changed outside the tests`);
+    if (count) notes.push(`${plural(count, "statement")} changed outside the tests (imports, unused locators or constants)`);
     if (notes.length) maintenance.push({ file, test: null, summary: notes.join("; ") });
   }
   return { flagged, maintenance };

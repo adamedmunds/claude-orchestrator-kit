@@ -197,8 +197,9 @@ class Cart {}
 test("throws: the method isn't there", () => assert.throws(() => new Cart().refund(10), /Insufficient/));
 test("rejects: the method isn't there", async () => assert.rejects(async () => new Cart().refund(10), /Insufficient/));
 test("throws: a class, the method isn't there", () => assert.throws(() => new Cart().refund(10), RangeError));
+test("throws: an object, the method isn't there", () => assert.throws(() => new Cart().refund(10), { message: "Insufficient" }));
 test("throws: nothing thrown", () => assert.throws(() => 1, /Insufficient/));
-test("a plain Error whose message reads like chai's", () => { throw new Error("expected refund to exist"); });
+test("a plain Error whose message reads like chai's", () => { const e = new Error("expected refund to exist"); e.stack = "expected refund to exist\\n    at check (x.mjs:1:1)"; throw e; });
 describe("a hook", () => {
   beforeEach(() => assert.ok(typeof new Cart().refund === "function", "setup: a cart can refund"));
   it("never reaches its body", () => {});
@@ -239,6 +240,7 @@ describe("a hook", () => {
     assert.equal(bucket("throws: the method isn't there"), "could-not-run-on-base");
     assert.equal(bucket("rejects: the method isn't there"), "could-not-run-on-base");
     assert.equal(bucket("throws: a class, the method isn't there"), "could-not-run-on-base");
+    assert.equal(bucket("throws: an object, the method isn't there"), "could-not-run-on-base");
     assert.equal(bucket("throws: nothing thrown"), "failed-on-base");
     assert.equal(bucket("a plain Error whose message reads like chai's"), "could-not-run-on-base");
     assert.equal(bucket("never reaches its body"), "could-not-run-on-base");

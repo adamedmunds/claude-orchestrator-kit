@@ -73,7 +73,7 @@ describe("what is flagged and what is maintenance", () => {
   test("a changed getByRole name outside any assertion is maintenance only", () =>
     assert.deepEqual(compare(spec(['{ name: "Refund" }).click();\n      await expect(page.getByText("Refunded"))', '{ name: "Issue refund" }).click();\n      await expect(page.getByText("Refunded"))'])), {
       flagged: [],
-      maintenance: [{ file: FILE, test: T1, summary: "1 line changed outside assertions" }],
+      maintenance: [{ file: FILE, test: T1, summary: "1 statement changed outside assertions (actions, locators, navigation or waits)" }],
     }));
 
   test("a changed locator inside an expect() is flagged: it is part of what is checked", () => {
@@ -197,7 +197,7 @@ describe("what is flagged and what is maintenance", () => {
     const old = spec(['fill("12.50")', 'fill("expect(1)")']);
     assert.deepEqual(compare(spec(['fill("12.50")', 'fill("expect(2)")']), old), {
       flagged: [],
-      maintenance: [{ file: FILE, test: T1, summary: "1 line changed outside assertions" }],
+      maintenance: [{ file: FILE, test: T1, summary: "1 statement changed outside assertions (actions, locators, navigation or waits)" }],
     });
   });
 
@@ -219,7 +219,11 @@ describe("what is flagged and what is maintenance", () => {
     assert.deepEqual(compare(spec(['await page.goto("/payments/1");\n    await ac', 'test.fixme(true, "flaky");\n    await page.goto("/payments/1");\n    await ac'])).flagged.map((f) => [f.test, f.change, f.new]), [
       [T1, "assertion-changed", 'test.fixme(true, "flaky");'],
     ]);
-    assert.deepEqual(compare(spec(['test.describe("refunds"', 'test.describe.skip("refunds"'])).flagged.length, 2);
+    // Each test in it, and the describe block itself.
+    assert.deepEqual(
+      compare(spec(['test.describe("refunds"', 'test.describe.skip("refunds"'])).flagged.map((f) => f.test),
+      [T1, T2, null],
+    );
   });
 
   test("changes outside the tests (imports, hooks) are maintenance with no test; an assertion in a hook is flagged", () => {
@@ -227,7 +231,7 @@ describe("what is flagged and what is maintenance", () => {
     const changed = old.replace('await page.goto("/");', 'await page.goto("/home");').replace('getByText("Payments")', 'getByText("Your payments")');
     assert.deepEqual(compare(changed, old), {
       flagged: [{ file: FILE, test: null, change: "assertion-changed", old: 'await expect(page.getByText("Payments")).toBeVisible();', new: 'await expect(page.getByText("Your payments")).toBeVisible();' }],
-      maintenance: [{ file: FILE, test: null, summary: "1 line changed outside the tests" }],
+      maintenance: [{ file: FILE, test: null, summary: "1 statement changed outside the tests (imports, unused locators or constants)" }],
     });
   });
 
@@ -273,6 +277,118 @@ for (const a of [1, 2] as Array<number>) {
   test("a new file: nothing flagged", () => assert.deepEqual(compareSpecs(null, SPEC, { file: FILE }), { flagged: [], maintenance: [] }));
 });
 
+// Weakened checks a review found coming out as maintenance or nothing: each
+// must be flagged (the default is flagged; maintenance is a short list of
+// safe shapes).
+describe("weakened checks are flagged, not maintenance", () => {
+  const BASE = `import { test, expect } from "@playwright/test";
+import { ac } from "../_kit/ac";
+
+const AMOUNTS = [10, 20, 30];
+
+test("refund a payment", async ({ page }) => {
+  await ac(page, "AC 1: refund shows confirmation", async () => {
+    await page.getByRole("button", { name: "Refund" }).click();
+    await expect(page.getByText("Refund issued")).toBeVisible();
+  });
+});
+
+test("refund total", async ({ page }) => {
+  const msg = page.getByText("Total refunded: 50");
+  await ac(page, "AC 2: total shown", async () => {
+    await expect(msg).toBeVisible();
+  });
+});
+
+for (const amount of AMOUNTS) {
+  test(\`refund \${amount}\`, async ({ page }) => {
+    await expect(page.getByText(\`Refunded \${amount}\`)).toBeVisible();
+  });
+}
+`;
+  const variant = (...edits) => {
+    let text = BASE;
+    for (const [from, to] of edits) {
+      assert.ok(text.includes(from), `no ${from}`);
+      text = text.replace(from, to);
+    }
+    return compareSpecs(BASE, text, { file: FILE });
+  };
+  const shown = (r) => r.flagged.map((f) => [f.test, f.change, f.old, f.new]);
+  const R = "refund a payment";
+  const CLICK = '    await page.getByRole("button", { name: "Refund" }).click();\n';
+  const EXPECT = '    await expect(page.getByText("Refund issued")).toBeVisible();\n';
+
+  test("an assertion wrapped in if (false) { … }", () =>
+    assert.deepEqual(shown(variant([EXPECT, `    if (false) {\n  ${EXPECT}    }\n`])), [[R, "assertion-changed", null, "if (false) { … }"]]));
+  test("an assertion wrapped in try { … } catch {}", () =>
+    assert.deepEqual(shown(variant([EXPECT, `    try {\n  ${EXPECT}    } catch {}\n`])), [[R, "assertion-changed", null, "try { … } catch { … }"]]));
+  test("a return at the top of a test", () =>
+    assert.deepEqual(shown(variant(['test("refund a payment", async ({ page }) => {\n', 'test("refund a payment", async ({ page }) => {\n  return;\n'])), [[R, "assertion-changed", null, "return;"]]));
+  test("testInfo.skip() inside a test", () =>
+    assert.deepEqual(
+      shown(variant(['test("refund a payment", async ({ page }) => {\n', 'test("refund a payment", async ({ page }, testInfo) => {\n  testInfo.skip();\n'])).map((f) => f[3]),
+      ['test("refund a payment", async ({ page }, testInfo) => { … });', "testInfo.skip();"],
+    ));
+  test("test.info().skip() inside a test", () =>
+    assert.deepEqual(shown(variant(['test("refund a payment", async ({ page }) => {\n', 'test("refund a payment", async ({ page }) => {\n  test.info().skip();\n'])), [[R, "assertion-changed", null, "test.info().skip();"]]));
+  test("a step turned into a function that is never called", () =>
+    assert.deepEqual(
+      shown(variant(['  await ac(page, "AC 1: refund shows confirmation"', '  const unused = () => ac(page, "AC 1: refund shows confirmation"'])),
+      [[R, "assertion-changed", 'await ac(page, "AC 1: refund shows confirmation", async () => { … });', 'const unused = () => ac(page, "AC 1: refund shows confirmation", async () => { … });']],
+    ));
+  test("a locator held in a const that an expect uses, changed", () =>
+    assert.deepEqual(shown(variant(['getByText("Total refunded: 50")', 'getByText("Total")'])), [
+      ["refund total", "assertion-changed", 'const msg = page.getByText("Total refunded: 50");', 'const msg = page.getByText("Total");'],
+    ]));
+  test("a locator held in a const that an expect.soft uses, changed", () =>
+    assert.deepEqual(
+      shown(variant(["await expect(msg).toBeVisible();", "await expect.soft(msg).toBeVisible();"], ['getByText("Total refunded: 50")', 'getByText("Total")'])).map((f) => f[3]),
+      ["await expect.soft(msg).toBeVisible();", 'const msg = page.getByText("Total");'],
+    ));
+  test("an import from anywhere but Playwright or the kit's helper", () =>
+    assert.deepEqual(shown(variant(['import { test, expect } from "@playwright/test";', 'import { test, expect } from "./lenient-test";'])), [
+      [null, "assertion-changed", 'import { test, expect } from "@playwright/test";', 'import { test, expect } from "./lenient-test";'],
+    ]));
+  test("the data a loop makes tests from, shrunk", () =>
+    assert.deepEqual(shown(variant(["const AMOUNTS = [10, 20, 30];", "const AMOUNTS = [10];"])), [[null, "assertion-changed", "const AMOUNTS = [10, 20, 30];", "const AMOUNTS = [10];"]]));
+  test("a file-level test.skip()", () =>
+    assert.deepEqual(shown(variant(["const AMOUNTS", "test.skip();\n\nconst AMOUNTS"])), [[null, "assertion-changed", null, "test.skip();"]]));
+  test("a beforeEach that skips", () =>
+    assert.deepEqual(shown(variant(["const AMOUNTS", "test.beforeEach(() => { test.skip(); });\n\nconst AMOUNTS"])), [
+      [null, "assertion-changed", null, "test.beforeEach(() => { … });"],
+      [null, "assertion-changed", null, "test.skip();"],
+    ]));
+  test("a new test that is skipped, or that skips itself, isn't new agreed behaviour", () => {
+    assert.deepEqual(shown(variant(["for (const amount", 'test.skip("refund later", async () => {});\n\nfor (const amount'])), [["refund later", "assertion-changed", null, 'test.skip("refund later", …)']]);
+    assert.deepEqual(shown(variant(["for (const amount", 'test("refund later", async () => {\n  test.fixme();\n});\n\nfor (const amount'])), [["refund later", "assertion-changed", null, "test.fixme();"]]);
+    assert.deepEqual(shown(variant(["for (const amount", 'test("refund later", async ({ page }) => {\n  return;\n  await expect(page.getByText("x")).toBeVisible();\n});\n\nfor (const amount'])), [["refund later", "assertion-changed", null, "return;"]]);
+    assert.deepEqual(compareSpecs(null, 'test("new", async ({}, testInfo) => {\n  testInfo.skip();\n});\n', { file: FILE }).flagged.map((f) => f.new), ["testInfo.skip();"], "in a new file too");
+  });
+  test("a test's options changed (a tag, a timeout)", () =>
+    assert.deepEqual(shown(variant(['test("refund total", async', 'test("refund total", { timeout: 1 }, async'])).map((f) => [f[0], f[1]]), [["refund total", "assertion-changed"]]));
+
+  test("still maintenance: a changed getByRole name in a click, a removed click, a new wait, navigation", () => {
+    for (const edits of [
+      [['{ name: "Refund" }', '{ name: "Issue refund" }']],
+      [[CLICK, ""]],
+      [[CLICK, `${CLICK}    await page.waitForLoadState("networkidle");\n`]],
+      [[CLICK, `    await page.goto("/payments/1");\n${CLICK}`]],
+      [[CLICK, '    await page.getByRole("row").filter({ hasText: "12.50" }).first().getByRole("button").click();\n']],
+      [[CLICK, `    await page.keyboard.press("Enter");\n${CLICK}`]],
+    ]) {
+      const r = variant(...edits);
+      assert.deepEqual(r.flagged, [], JSON.stringify(edits));
+      assert.deepEqual(r.maintenance.map((m) => m.test), [R], JSON.stringify(edits));
+    }
+  });
+  test("still maintenance: a const locator no assertion uses, in a test or outside the tests, and the kit's import", () => {
+    const r = variant([CLICK, '    const refund = page.getByRole("button", { name: "Refund" });\n    await refund.click();\n'], ['import { ac } from "../_kit/ac";', 'import { ac, stepTimeout } from "../_kit/ac";\nconst unused = 5;']);
+    assert.deepEqual(r.flagged, []);
+    assert.deepEqual(r.maintenance.map((m) => m.test), [R, null]);
+  });
+});
+
 // --- the command, on a scratch repo ------------------------------------------
 describe("orchestrator-kit-changed-cases", () => {
   const dir = tempDir("orch-kit-changed-cases-");
@@ -309,8 +425,6 @@ describe("orchestrator-kit-changed-cases", () => {
     fs.rmSync(path.join(dir, "acceptance/export/csv.spec.ts"));
     fs.mkdirSync(path.join(dir, "acceptance/find"), { recursive: true });
     fs.renameSync(path.join(dir, "acceptance/search/search.spec.ts"), path.join(dir, "acceptance/find/search.spec.ts"));
-    write("acceptance/_kit/ac.ts", "export const x = expect(2);\n");
-    write("acceptance/_kit/self.spec.ts", OTHER.replace('"CSV"', '"TSV"'));
     write("acceptance/.results/old.spec.ts", OTHER.replace('"CSV"', '"TSV"'));
     write("acceptance/new/new.spec.ts", 'test("new", async () => { await expect(1).toBe(1); });\n');
     write("src/app.spec.ts", 'test("x", () => { expect(1).toBe(2); });\n');
@@ -341,9 +455,9 @@ describe("orchestrator-kit-changed-cases", () => {
   test("the locator change and the moved file are maintenance", () =>
     assert.deepEqual(section.section.maintenance, [
       { file: "acceptance/find/search.spec.ts", test: null, summary: "moved from acceptance/search/search.spec.ts" },
-      { file: FILE, test: T1, summary: "1 line changed outside assertions" },
+      { file: FILE, test: T1, summary: "1 statement changed outside assertions (actions, locators, navigation or waits)" },
     ]));
-  test("ignores files outside acceptance/, _kit/, .results/, new files, and uncommitted changes", () => {
+  test("ignores files outside acceptance/, .results/, new files, and uncommitted changes", () => {
     const files = [...section.section.flagged, ...section.section.maintenance].map((e) => e.file);
     for (const f of files) assert.match(f, /^acceptance\/(export|refunds|find)\//);
     assert.doesNotMatch(JSON.stringify(section.section), /Sum/);
@@ -409,5 +523,61 @@ describe("orchestrator-kit-changed-cases", () => {
       assert.equal(r.status, 2, args.join(" "));
       assert.match(r.stderr, /Usage: orchestrator-kit-changed-cases/);
     }
+  });
+});
+
+describe("orchestrator-kit-changed-cases: the kit's helper, the config and other files in acceptance/", () => {
+  const dir = tempDir("orch-kit-changed-cases-kit-");
+  after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  };
+  let flagged;
+  before(() => {
+    git(dir, "init", "-q", "-b", "main");
+    write(FILE, SPEC);
+    write("acceptance/_kit/ac.ts", "export async function ac(page, label, fn) { return await fn(); }\n");
+    write("acceptance/_kit/self.spec.ts", 'test("kit", async () => { expect(1).toBe(1); });\n');
+    write("acceptance/playwright.config.ts", 'export default { testMatch: "**/*.spec.ts", retries: 0 };\n');
+    write("acceptance/helpers/data.json", '{ "amount": "12.50" }\n');
+    write("acceptance/helpers/old.ts", "export const old = 1;\n");
+    commitAll(dir, "base");
+    git(dir, "checkout", "-q", "-b", "ticket");
+    write("acceptance/_kit/ac.ts", "export async function ac(page, label, fn) { try { return await fn(); } catch {} }\n");
+    write("acceptance/_kit/self.spec.ts", 'test("kit", async () => { expect(1).toBe(2); });\n');
+    write("acceptance/_kit/extra.ts", "export const extra = 1;\n");
+    write("acceptance/playwright.config.ts", 'export default { testMatch: "**/*.spec.ts", retries: 3, testIgnore: ["**/refunds/**"] };\n');
+    write("acceptance/helpers/data.json", '{ "amount": "1.00" }\n');
+    fs.rmSync(path.join(dir, "acceptance/helpers/old.ts"));
+    write("acceptance/helpers/new.ts", "export const fresh = 1;\n");
+    write("acceptance/.results/report.json", "{}\n");
+    commitAll(dir, "the ticket");
+    const r = runScript("changed-cases.mjs", ["--worktree", dir, "--base", "main"], dir);
+    assert.equal(r.status, 0, r.stderr);
+    flagged = JSON.parse(r.stdout).flagged;
+  });
+  const entry = (file) => flagged.filter((f) => f.file === file);
+
+  test("a changed _kit helper is flagged, with test null and a short summary", () =>
+    assert.deepEqual(entry("acceptance/_kit/ac.ts"), [
+      {
+        file: "acceptance/_kit/ac.ts",
+        test: null,
+        change: "assertion-changed",
+        old: "acceptance/_kit/ac.ts as it was",
+        new: "acceptance/_kit/ac.ts changed (1 line added, 1 removed): it decides whether every check passes",
+        reason: null,
+      },
+    ]));
+  test("a spec file inside _kit/ is the kit's, flagged once as such, not read as a spec", () => assert.deepEqual(entry("acceptance/_kit/self.spec.ts").map((f) => f.test), [null]));
+  test("a file added to _kit/ is flagged", () => assert.deepEqual(entry("acceptance/_kit/extra.ts").map((f) => [f.old, f.new]), [[null, "acceptance/_kit/extra.ts added: it decides whether every check passes"]]));
+  test("a changed playwright.config is flagged", () => assert.match(entry("acceptance/playwright.config.ts")[0]?.new ?? "", /^acceptance\/playwright\.config\.ts changed \(1 line added, 1 removed\)/));
+  test("a changed or removed shared file is flagged; a new one isn't; .results/ is ignored", () => {
+    assert.equal(entry("acceptance/helpers/data.json").length, 1);
+    assert.deepEqual(entry("acceptance/helpers/old.ts").map((f) => [f.old, f.new]), [["acceptance/helpers/old.ts: a file the specs use", null]]);
+    assert.deepEqual(entry("acceptance/helpers/new.ts"), []);
+    assert.deepEqual(entry("acceptance/.results/report.json"), []);
+    assert.equal(flagged.length, 6);
   });
 });

@@ -141,7 +141,7 @@
           "duration": 1,
           "failureDetails": [{ "matcherResult": { "message": "expect(received).toThrow(expected)", "pass": false } }],
           "failureMessages": [
-            "Error: expect(received).toThrow(expected)\n\nExpected constructor: InsufficientFunds\nReceived constructor: TypeError\n\nReceived message: \"cart.refund is not a function\"\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:47:33)"
+            "Error: expect(received).toThrow(expected)\n\nExpected constructor: InsufficientFunds\nReceived constructor: SyntaxError\n\nReceived message: \"Unexpected token 'u', \\\"undefined\\\" is not valid JSON\"\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:47:33)"
           ],
           "invocations": 1,
           "location": null,

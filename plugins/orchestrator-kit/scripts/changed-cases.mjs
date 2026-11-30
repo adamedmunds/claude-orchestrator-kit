@@ -12,10 +12,19 @@
 // the evidence covers), and reads both versions of each changed file. The
 // rules (what is flagged, what is maintenance) are in spec-cases.mjs:
 //   flagged       step-renamed, assertion-changed (the locator inside an
-//                 expect() included), step-removed, case-removed, case-renamed
-//   maintenance   every other change to a test, one entry per test
-// A new spec file, test or step isn't flagged: it is new agreed behaviour.
-// A file it can't read is flagged whole rather than guessed at.
+//                 expect() included, and any change that isn't of a safe
+//                 shape), step-removed, case-removed, case-renamed
+//   maintenance   changes of a safe shape only (actions, locators,
+//                 navigation, waits), one entry per test
+// A new spec file, test or step isn't flagged: it is new agreed behaviour
+// (unless it is switched off). A file it can't read is flagged whole rather
+// than guessed at.
+//
+// Other files in acceptance/ (not .results/): any change to the kit's
+// helper (_kit/) or the Playwright config (playwright.config.*), added
+// ones included, is flagged, since they decide whether every check passes;
+// so is a changed, moved or removed shared helper, data file or screenshot.
+// Each is one entry with `test: null` and a short summary as old and new.
 //
 // --evidence: keeps the reasons already written in an evidence file's
 // changedCases.flagged for changes that are still there (same file, test,
@@ -29,7 +38,7 @@
 // --evidence file), 2 usage.
 import fs from "node:fs";
 import path from "node:path";
-import { branchPoint, changedFiles, emit, fileAt, GitError, parseArgs } from "./branch-lib.mjs";
+import { branchPoint, changedFiles, emit, fileAt, git, GitError, parseArgs } from "./branch-lib.mjs";
 import { compareSpecs } from "./spec-cases.mjs";
 
 const USAGE = "Usage: orchestrator-kit-changed-cases --worktree <dir> --base <ref> [--evidence <evidence.json>] [--out <file>]";
@@ -39,6 +48,27 @@ const isSpec = (file) => {
   const parts = file.split("/");
   return parts[0] === "acceptance" && /\.spec\.(ts|mts|js|mjs)$/.test(file) && !parts.includes("_kit") && !parts.includes(".results");
 };
+
+// The kit's helper and the library's Playwright config decide whether every
+// check passes: any change to them is flagged.
+const isKit = (file) => file.split("/")[1] === "_kit" || /^acceptance\/playwright\.config\.[^/]+$/.test(file);
+
+// A flagged entry for a changed file in acceptance/ that isn't a spec: the
+// kit's helper, the config, a shared helper, test data, screenshots to
+// compare against. Its old and new are a short summary.
+function otherFileChange(root, base, head, c, file) {
+  const why = isKit(file)
+    ? "it decides whether every check passes"
+    : "a file the specs use";
+  let size = "";
+  const numstat = git(["diff", "--numstat", "-M", base, head, "--", ...new Set([c.oldPath ?? c.path, c.path])], root, { allowFail: true }).stdout?.split(/\r?\n/)[0];
+  const m = /^(\d+|-)\t(\d+|-)\t/.exec(numstat ?? "");
+  if (m) size = m[1] === "-" ? " (a binary file)" : ` (${m[1]} line${m[1] === "1" ? "" : "s"} added, ${m[2]} removed)`;
+  if (c.status === "A") return { file, test: null, change: "assertion-changed", old: null, new: `${file} added: ${why}` };
+  if (c.status === "D") return { file, test: null, change: "assertion-changed", old: `${file}: ${why}`, new: null };
+  const moved = c.oldPath && c.oldPath !== c.path ? `, moved from ${c.oldPath}` : "";
+  return { file, test: null, change: "assertion-changed", old: `${c.oldPath ?? file} as it was`, new: `${file} changed${size}${moved}: ${why}` };
+}
 
 function usage(msg) {
   console.error(`${msg}\n${USAGE}`);
@@ -81,6 +111,8 @@ function main() {
   for (const c of changedFiles(root, base, head, { renames: true, paths: ["acceptance"] })) {
     let oldPath = c.status === "A" ? null : (c.oldPath ?? c.path);
     let newPath = c.status === "D" ? null : c.path;
+    const other = [oldPath, newPath].find((p) => p && !isSpec(p) && !p.split("/").includes(".results"));
+    if (other && (isKit(other) || c.status !== "A")) section.flagged.push(withReason(otherFileChange(root, base, head, c, other)));
     if (oldPath && !isSpec(oldPath)) oldPath = null;
     if (newPath && !isSpec(newPath)) newPath = null;
     if (!oldPath && !newPath) continue;
@@ -90,8 +122,11 @@ function main() {
       file: newPath ?? oldPath,
       movedFrom: oldPath && newPath && oldPath !== newPath ? oldPath : null,
     });
-    for (const f of flagged) section.flagged.push({ ...f, reason: reasons.get(keyOf(f)) ?? null });
+    for (const f of flagged) section.flagged.push(withReason(f));
     section.maintenance.push(...maintenance);
+  }
+  function withReason(f) {
+    return { ...f, reason: reasons.get(keyOf(f)) ?? null };
   }
   const kept = section.flagged.filter((f) => f.reason !== null).length;
   process.stderr.write(
