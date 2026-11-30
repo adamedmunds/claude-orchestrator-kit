@@ -29,20 +29,29 @@
 //   case-removed       a test went
 //   case-renamed       a test's title changed, with the same steps (or the same body)
 // Maintenance (one entry per test, or one for the code outside the tests) is
-// only a change to a statement of a safe shape, the same shape in both
-// versions or added or removed:
-//   - navigation: page.goto(…), reload(), goBack(), goForward();
+// only a change to a statement the code can see is harmless as a whole (a
+// safe shape, on both sides of the change); anything it can't read is
+// flagged. Every argument and const value must itself be harmless: a
+// literal, an object or array of literals, a plain name, or a locator chain
+// (getBy…/locator/filter/nth/first/last…) with harmless arguments. Any other
+// call (page.evaluate, waitForFunction, expect.extend, route, request.*, a
+// helper) is not. The safe shapes:
+//   - navigation: page.goto("/a/path" or a name), reload(), goBack(), goForward();
 //   - an action on a locator: <locator>.click/dblclick/fill/press/type/check/
 //     uncheck/selectOption/hover/focus/setInputFiles(…), page.keyboard.* and
-//     page.mouse.*, its locator's arguments included;
-//   - a wait: <anything>.waitFor…(…);
-//   - const x = <locator> when no assertion uses x (in that test; for one
-//     outside the tests, in the file);
+//     page.mouse.*, without { trial } or { force };
+//   - a wait for the page: waitFor, waitForURL, waitForLoadState,
+//     waitForSelector, waitForResponse, waitForRequest (not waitForFunction
+//     or waitForTimeout);
+//   - const x = <locator chain> when x is only used by actions and waits (not
+//     by an assertion, another const, or any other call), in its test, or in
+//     the file for one outside the tests;
 //   - a step's own call: await ac(page, "<label>", async () => { … }) or
-//     await test.step("<label>", async () => { … });
+//     await test.step("<label>", async () => { … }), awaited;
 //   - outside the tests only: an import from @playwright/test or the kit's
 //     _kit/ helper, a test.describe(…) block (serial or parallel at most),
-//     and a const nothing else in the file uses.
+//     and a const of a harmless value nothing in the file uses (a template
+//     literal's ${} counts as a use).
 // Everything else that changed is flagged: an if or try around assertions, a
 // return, a skip, a loop's data, a test's options or fixtures, a hook.
 // An added test, step or assertion is not flagged (it is new agreed
@@ -391,15 +400,26 @@ const EXPECTS = new Set(["expect", "expect.soft", "expect.poll"]);
 const LABEL = "◊"; // a step label's place in a statement's key
 
 // --- the safe shapes -----------------------------------------------------------
+// A statement is maintenance only when the code can see that the whole of
+// it is harmless; anything it can't read is flagged.
 const LOCATOR_METHODS = new Set([
   "getByRole", "getByText", "getByLabel", "getByPlaceholder", "getByAltText", "getByTitle", "getByTestId",
   "locator", "frameLocator", "contentFrame", "first", "last", "nth", "filter", "and", "or",
 ]);
 const ACTIONS = new Set(["click", "dblclick", "fill", "press", "pressSequentially", "type", "check", "uncheck", "selectOption", "hover", "focus", "setInputFiles", "clear", "tap"]);
+// Options that make an action not happen (trial) or skip its checks (force).
+const UNSAFE_OPTIONS = new Set(["trial", "force"]);
+// Waits for something the page shows; not waitForFunction (it runs code in
+// the page) or waitForTimeout (a fixed pause in place of a check).
+const WAITS = new Set(["waitFor", "waitForURL", "waitForLoadState", "waitForSelector", "waitForResponse", "waitForRequest"]);
 const NAVIGATION = new Set(["goto", "reload", "goBack", "goForward"]);
-const isId = (p) => typeof p === "string" && /^[A-Za-z_$][\w$]*$/.test(p);
+const LITERAL_WORDS = new Set(["true", "false", "null", "undefined"]);
+const isId = (p) => typeof p === "string" && /^[A-Za-z_$][\w$]*$/.test(p) && !LITERAL_WORDS.has(p);
+const isString = (p) => typeof p === "string" && p.startsWith('"');
+// A template literal whose ${} parts are plain names.
+const plainTemplate = (p) => typeof p === "string" && p.startsWith("`") && [...p.matchAll(/\$\{([^}]*)\}/g)].every((m) => isId(m[1].trim()));
 
-// `id(.name(args)?)*` from parts[i]: { segs: [{ name, call }], end } or null.
+// `id(.name(args)?)*` from parts[i]: { segs: [{ name, call, args: [from, to] }], end } or null.
 function chainOf(parts, i) {
   if (!isId(parts[i])) return null;
   const segs = [{ name: parts[i], call: false }];
@@ -416,54 +436,121 @@ function chainOf(parts, i) {
       }
       if (j >= parts.length) return null;
       seg.call = true;
+      seg.args = [i + 1, j];
       i = j + 1;
     }
     segs.push(seg);
   }
   return { segs, end: i };
 }
-// A locator: something.getByRole(…).first() and the like, nothing else.
-const isLocator = (parts) => {
-  const c = chainOf(parts, 0);
-  return !!c && c.end === parts.length && c.segs.length >= 2 && c.segs.slice(1).every((s) => LOCATOR_METHODS.has(s.name));
-};
-const STEP_SHAPES = [/^(await )?ac \( [\w$]+ , ◊ , async \( \) => \{ \} \)$/, /^(await )?test \. step \( ◊ , async \( \) => \{ \} \)$/];
-const DESCRIBE_SHAPE = /^test \. describe( \. (serial|parallel))* \( (, )?(async )?\( \) => \{ \} \)$/;
 
-// Whether a statement (its key's parts) is of a safe shape. ctx: { outside,
-// usedInAssertions(name), usedElsewhere(name) }.
-function isSafe(parts, ctx) {
+// One harmless value from parts[i]: a literal, an object or array of them,
+// a plain name, a property of one, or a locator chain with harmless
+// arguments. Returns the index after it, or -1. `keys` collects the object
+// keys seen.
+function harmlessValue(p, i, keys) {
+  const x = p[i];
+  if (x === undefined) return -1;
+  if (isString(x) || /^(\d|\.\d)/.test(x) || /^\/.+\/[a-z]*$/s.test(x) || LITERAL_WORDS.has(x) || plainTemplate(x)) return i + 1;
+  if (x === "-" && /^(\d|\.\d)/.test(p[i + 1] ?? "")) return i + 2;
+  if (x === "{") {
+    let j = i + 1;
+    while (p[j] !== "}") {
+      const key = p[j];
+      if (!isId(key) && !isString(key)) return -1;
+      keys.add(isString(key) ? JSON.parse(key) : key);
+      if (p[j + 1] === ":") j = harmlessValue(p, j + 2, keys);
+      else if (isId(key)) j += 1;
+      else return -1;
+      if (j < 0) return -1;
+      if (p[j] === ",") j++;
+      else if (p[j] !== "}") return -1;
+    }
+    return j + 1;
+  }
+  if (x === "[") {
+    let j = i + 1;
+    while (p[j] !== "]") {
+      j = harmlessValue(p, j, keys);
+      if (j < 0) return -1;
+      if (p[j] === ",") j++;
+      else if (p[j] !== "]") return -1;
+    }
+    return j + 1;
+  }
+  const c = chainOf(p, i);
+  if (!c || p[c.end] === "(") return -1;
+  for (const s of c.segs.slice(1)) if (s.call && !(LOCATOR_METHODS.has(s.name) && harmlessArgs(p, s.args, keys))) return -1;
+  return c.end;
+}
+// Whether parts [from, to) are a list of harmless values.
+function harmlessArgs(p, [from, to], keys = new Set()) {
+  let j = from;
+  while (j < to) {
+    j = harmlessValue(p, j, keys);
+    if (j < 0 || j > to) return false;
+    if (j === to) return true;
+    if (p[j] !== ",") return false;
+    j++;
+  }
+  return true;
+}
+// A locator chain: something.getByRole(…).first() with harmless arguments.
+const isLocatorChain = (p) => {
+  const c = chainOf(p, 0);
+  return !!c && c.end === p.length && c.segs.length >= 2 && c.segs.slice(1).every((s) => s.call && LOCATOR_METHODS.has(s.name) && harmlessArgs(p, s.args));
+};
+const STEP_SHAPES = [/^await ac \( [\w$]+ , ◊ , async \( \) => \{ \} \)$/, /^await test \. step \( ◊ , async \( \) => \{ \} \)$/];
+const DESCRIBE_SHAPE = /^test \. describe( \. (serial|parallel))* \( (, )?(async )?\( \) => \{ \} \)$/;
+// A URL goto may open: a path in the app ("/payments/1"), not a data:,
+// javascript: or other site's URL.
+const appPath = (x) => isString(x) && !/^[a-z][a-z\d+.-]*:/i.test(JSON.parse(x));
+
+// The safe shape a statement (its key's parts) has, or null: "step",
+// "action", "wait", "navigation", "import", "describe", or "const" (a const
+// whose own safety depends on where its name is used: see constOf).
+function shapeOf(parts, outside) {
   const key = parts.join(" ");
-  if (STEP_SHAPES.some((r) => r.test(key))) return true;
+  if (STEP_SHAPES.some((r) => r.test(key))) return "step";
   const p = parts[0] === "await" ? parts.slice(1) : parts;
   const c = chainOf(p, 0);
-  if (c && c.end === p.length && c.segs.length >= 2) {
+  if (c && c.end === p.length && c.segs.length >= 2 && c.segs.at(-1).call) {
     const last = c.segs.at(-1);
     const middle = c.segs.slice(1, -1);
-    if (last.call && /^waitFor/.test(last.name)) return true;
-    if (last.call && c.segs.length === 2 && NAVIGATION.has(last.name)) return true;
-    // On a locator, or on a name holding one (const refund = page.getByRole(…)).
-    if (last.call && ACTIONS.has(last.name) && middle.every((s) => LOCATOR_METHODS.has(s.name))) return true;
-    if (last.call && ["keyboard", "mouse"].includes(c.segs[1].name) && c.segs.length === 3) return true;
+    const keys = new Set();
+    const argsOk = harmlessArgs(p, last.args, keys) && ![...keys].some((k) => UNSAFE_OPTIONS.has(k));
+    const middleOk = middle.every((s) => s.call && LOCATOR_METHODS.has(s.name) && harmlessArgs(p, s.args));
+    if (WAITS.has(last.name) && middleOk && argsOk) return "wait";
+    if (c.segs.length === 2 && NAVIGATION.has(last.name) && argsOk) {
+      const [from, to] = last.args;
+      if (last.name !== "goto" || appPath(p[from]) || (isId(p[from]) && (p[from + 1] === "," || from + 1 === to))) return "navigation";
+    }
+    if (ACTIONS.has(last.name) && middleOk && argsOk) return "action";
+    if (c.segs.length === 3 && ["keyboard", "mouse"].includes(c.segs[1].name) && !c.segs[1].call && argsOk) return "action";
   }
-  if ((p[0] === "const" || p[0] === "let") && isId(p[1]) && p[2] === "=") {
-    const value = p[3] === "await" ? p.slice(4) : p.slice(3);
-    if (isLocator(value) && !ctx.usedInAssertions(p[1])) return true;
-    if (ctx.outside && !ctx.usedElsewhere(p[1])) return true;
-  }
-  if (ctx.outside && p[0] === "import") {
+  if ((p[0] === "const" || p[0] === "let") && isId(p[1]) && p[2] === "=") return "const";
+  if (outside && p[0] === "import") {
     let from = null;
     try {
       from = JSON.parse(p.at(-1));
     } catch {}
-    if (typeof from === "string" && (from === "@playwright/test" || /(^|\/)_kit\//.test(from))) return true;
+    if (typeof from === "string" && (from === "@playwright/test" || /(^|\/)_kit\//.test(from))) return "import";
   }
-  if (ctx.outside && DESCRIBE_SHAPE.test(key)) return true;
-  return false;
+  if (outside && DESCRIBE_SHAPE.test(key)) return "describe";
+  return null;
+}
+// A const's name, and whether its value is a locator chain or any other
+// harmless value.
+function constOf(parts) {
+  const p = parts[0] === "await" ? parts.slice(1) : parts;
+  const value = p.slice(3);
+  const end = harmlessValue(value, 0, new Set());
+  return { name: p[1], locator: isLocatorChain(value), harmless: end === value.length };
 }
 // Whether a statement switches checks off: a return, or a .skip( / .fixme( /
 // .fail( call (test.skip(), testInfo.skip(), test.info().skip(), …).
 const switchesOff = (parts) => parts[0] === "return" || parts.some((x, i) => x === "." && OFF_SWITCHES.includes(parts[i + 1]) && parts[i + 2] === "(");
+
 
 // The tests, steps and statements of a spec. Throws SpecError when the file
 // can't be read this way.
@@ -525,31 +612,56 @@ export function parseSpec(text) {
     if (found) assertions.push({ from: s.from, to: s.to, key: keyOf(tokens, s.from, s.to), text: display(tokens, s.from, s.to, s.semi) });
     else others.push(s);
   }
-  // Names used in assertion statements, and how often each name is used.
-  const namesIn = (list) => {
+  const inside = (x, r) => x.from >= r.from && x.from <= r.to;
+  const testOf = (x) => tests.find((t) => inside(x, t)) ?? null;
+  // A statement's parts, label tokens marked, `skip` tokens left out.
+  const partsOf = (s, skip = new Set()) => {
+    const raw = ownTokens(tokens, match, s)
+      .filter((k) => !skip.has(k) && !trailingComma(tokens, k))
+      .map((k) => (labelTokens.has(k) ? LABEL : norm(tokens[k])));
+    return raw.filter((x, i) => x !== LABEL || raw[i - 1] !== LABEL);
+  };
+  // The names a statement uses: identifiers not after a dot and not an
+  // object key, and the names in a template literal's ${} parts.
+  const refsOf = (idx) => {
     const names = new Set();
-    for (const a of list) for (let k = a.from; k < a.to; k++) if (tokens[k].type === "id" && !isP(tokens[k - 1], ".")) names.add(tokens[k].raw);
+    for (const k of idx) {
+      const t = tokens[k];
+      if (t.type === "id" && !isP(tokens[k - 1], ".") && !(isP(tokens[k + 1], ":") && (isP(tokens[k - 1], "{") || isP(tokens[k - 1], ",")))) names.add(t.raw);
+      if (t.type === "tpl")
+        for (const m of t.raw.matchAll(/\$\{([^}]*)\}/g)) for (const n of m[1].matchAll(/(?<![.\w$])[A-Za-z_$][\w$]*/g)) names.add(n[0]);
+    }
     return names;
   };
-  const uses = new Map();
-  tokens.forEach((t, k) => {
-    if (t.type === "id" && !isP(tokens[k - 1], ".")) uses.set(t.raw, (uses.get(t.raw) ?? 0) + 1);
-  });
-  const fileAssertionNames = namesIn(assertions);
+  // Every statement's shape and names, then whether each const is safe:
+  // a locator const whose name is only used by actions and waits (not an
+  // assertion, another const, a helper call), or, outside the tests, a
+  // harmless value nothing uses.
+  const indexes = (from, to) => Array.from({ length: to - from }, (_, k) => from + k);
+  const info = new Map();
+  const describeTitles = new Set(describes.filter((d) => d.titleTok >= 0).map((d) => d.titleTok));
+  for (const s of others) {
+    const parts = partsOf(s, describeTitles);
+    info.set(s, { parts, shape: shapeOf(parts, !testOf(s)), refs: refsOf(ownTokens(tokens, match, s)), test: testOf(s) });
+  }
+  for (const a of assertions) info.set(a, { shape: null, refs: refsOf(indexes(a.from, a.to)), test: testOf(a) });
+  const HARMLESS_USES = new Set(["action", "wait", "navigation"]);
+  const safe = (s) => {
+    const me = info.get(s);
+    if (me.shape !== "const") return me.shape !== null;
+    const { name, locator, harmless } = constOf(me.parts);
+    const users = [...info].filter(([x, i]) => x !== s && i.refs.has(name) && (!me.test || i.test === me.test)).map(([, i]) => i);
+    if (locator) return users.every((u) => HARMLESS_USES.has(u.shape));
+    return !me.test && harmless && users.length === 0;
+  };
 
-  const inside = (x, r) => x.from >= r.from && x.from <= r.to;
   const unit = (title, range, skip) => {
     const within = (x) => (range ? inside(x, range) : !tests.some((t) => inside(x, t)));
     const mySteps = steps.filter(within);
     const myAssertions = assertions.filter(within);
-    const assertionNames = range ? namesIn(myAssertions) : fileAssertionNames;
-    const ctx = { outside: !range, usedInAssertions: (n) => assertionNames.has(n), usedElsewhere: (n) => (uses.get(n) ?? 0) > 1 };
     const stmts = others.filter(within).map((s) => {
-      const raw = ownTokens(tokens, match, s)
-        .filter((k) => !skip.has(k) && !trailingComma(tokens, k))
-        .map((k) => (labelTokens.has(k) ? LABEL : norm(tokens[k])));
-      const parts = raw.filter((x, i) => x !== LABEL || raw[i - 1] !== LABEL);
-      return { key: parts.join(" "), text: displayOwn(tokens, ownTokens(tokens, match, s), s.semi), safe: isSafe(parts, ctx), off: switchesOff(parts) };
+      const parts = partsOf(s, skip);
+      return { key: parts.join(" "), text: displayOwn(tokens, ownTokens(tokens, match, s), s.semi), safe: safe(s), off: switchesOff(parts) };
     });
     const all = [];
     const [a, b] = range ? [range.from, range.to + 1] : [0, tokens.length];
@@ -579,7 +691,6 @@ export function parseSpec(text) {
     for (let k = t.from; k < t.chainEnd; k++) skip.add(k);
     return { ...unit(fullTitle, t, skip), off, declared: shown };
   });
-  const describeTitles = new Set(describes.filter((d) => d.titleTok >= 0).map((d) => d.titleTok));
   return { tests: outTests, outside: unit(null, null, describeTitles) };
 }
 

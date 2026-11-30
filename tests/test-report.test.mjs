@@ -131,6 +131,8 @@ describe("buckets from a vitest report", () => {
     assert.deepEqual(bucketOf(report, file, "can be cancelled"), { bucket: "could-not-run-on-base", excerpt: "TypeError: store.cancel is not a function" }));
   test("toThrow that got a TypeError instead (\"but got '… is not a function'\") -> could-not-run-on-base", () =>
     assert.equal(bucketOf(report, file, "refuses more than the total (toThrow)").bucket, "could-not-run-on-base"));
+  test("toThrow that got a SyntaxError instead (\"but got 'SyntaxError: …'\") -> could-not-run-on-base", () =>
+    assert.equal(bucketOf(report, file, "reads the refund file (toThrow)").bucket, "could-not-run-on-base"));
   test("skipped or todo -> could-not-run-on-base", () => {
     assert.equal(bucketOf(report, file, "emails a receipt").bucket, "could-not-run-on-base");
     assert.equal(bucketOf(report, file, "refunds to a gift card").bucket, "could-not-run-on-base");
@@ -198,6 +200,10 @@ test("throws: the method isn't there", () => assert.throws(() => new Cart().refu
 test("rejects: the method isn't there", async () => assert.rejects(async () => new Cart().refund(10), /Insufficient/));
 test("throws: a class, the method isn't there", () => assert.throws(() => new Cart().refund(10), RangeError));
 test("throws: an object, the method isn't there", () => assert.throws(() => new Cart().refund(10), { message: "Insufficient" }));
+test("throws: an object, the input is a SyntaxError", () => assert.throws(() => JSON.parse("{"), { message: "missing amount" }));
+test("try/catch: the method isn't there", () => { try { new Cart().refund(10); assert.fail("should throw"); } catch (e) { assert.match(e.message, /Insufficient/); } });
+test("try/catch: the caught message compared", () => { let err; try { new Cart().refund(10); } catch (e) { err = e; } assert.equal(err?.message, "Insufficient funds"); });
+test("try/catch: nothing thrown", () => { let err; try { new Cart(); } catch (e) { err = e; } assert.equal(err?.message, "Insufficient funds"); });
 test("throws: nothing thrown", () => assert.throws(() => 1, /Insufficient/));
 test("a plain Error whose message reads like chai's", () => { const e = new Error("expected refund to exist"); e.stack = "expected refund to exist\\n    at check (x.mjs:1:1)"; throw e; });
 describe("a hook", () => {
@@ -241,6 +247,10 @@ describe("a hook", () => {
     assert.equal(bucket("rejects: the method isn't there"), "could-not-run-on-base");
     assert.equal(bucket("throws: a class, the method isn't there"), "could-not-run-on-base");
     assert.equal(bucket("throws: an object, the method isn't there"), "could-not-run-on-base");
+    assert.equal(bucket("throws: an object, the input is a SyntaxError"), "could-not-run-on-base");
+    assert.equal(bucket("try/catch: the method isn't there"), "could-not-run-on-base");
+    assert.equal(bucket("try/catch: the caught message compared"), "could-not-run-on-base");
+    assert.equal(bucket("try/catch: nothing thrown"), "failed-on-base");
     assert.equal(bucket("throws: nothing thrown"), "failed-on-base");
     assert.equal(bucket("a plain Error whose message reads like chai's"), "could-not-run-on-base");
     assert.equal(bucket("never reaches its body"), "could-not-run-on-base");

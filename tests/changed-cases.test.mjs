@@ -389,6 +389,82 @@ for (const amount of AMOUNTS) {
   });
 });
 
+// Maintenance only when the code can see the whole statement is harmless:
+// arguments, const values, where a locator's name goes.
+describe("a safe shape with something it can't vouch for inside is flagged", () => {
+  const BASE = `import { test, expect } from "@playwright/test";
+import { ac, seesIt } from "../_kit/ac";
+
+const ISSUED = "Refund issued";
+
+test("refund a payment", async ({ page }) => {
+  await page.goto("/payments/1");
+  await ac(page, "AC 1: refund shows confirmation", async () => {
+    await page.getByRole("button", { name: "Refund" }).click();
+    await expect(page.getByText("Refund issued")).toBeVisible();
+  });
+});
+
+test("alias", async ({ page }) => {
+  const issued = page.getByText("Refund issued");
+  const shown = issued;
+  await expect(shown).toBeVisible();
+});
+
+test("helper", async ({ page }) => {
+  const total = page.getByText("Total refunded: 50");
+  await seesIt(total);
+});
+
+test("template", async ({ page }) => {
+  await expect(page.getByText(\`\${ISSUED}\`)).toBeVisible();
+});
+`;
+  const CLICK = '    await page.getByRole("button", { name: "Refund" }).click();\n';
+  const variant = (...edits) => {
+    let text = BASE;
+    for (const [from, to] of edits) {
+      assert.ok(text.includes(from), `no ${from}`);
+      text = text.replace(from, to);
+    }
+    return compareSpecs(BASE, text, { file: FILE });
+  };
+  const flaggedTests = (r) => r.flagged.map((f) => [f.test, f.change]);
+  const R = "refund a payment";
+  const EVAL = 'await page.evaluate(() => void (document.body.innerHTML = "Refund issued"))';
+  for (const [why, edits, test_] of [
+    ["page.evaluate as an action's argument", [[".click();", `.click(${EVAL});`]], R],
+    ["page.evaluate in a locator's options", [['{ name: "Refund" }', `{ name: ${EVAL} }`]], R],
+    ["an added waitForFunction", [[CLICK, `${CLICK}    await page.waitForFunction(() => (document.body.innerHTML = "Refund issued"));\n`]], R],
+    ["an added waitForTimeout", [[CLICK, `${CLICK}    await page.waitForTimeout(5000);\n`]], R],
+    ["an added page.route", [[CLICK, `    await page.route("**/api/refund", (r) => r.fulfill({ body: "{}" }));\n${CLICK}`]], R],
+    ["a locator const whose argument runs code", [[CLICK, `    const tmp = page.getByText(${EVAL});\n${CLICK}`]], R],
+    ["a click with { trial: true }", [[".click();", ".click({ trial: true });"]], R],
+    ["a click with { force: true }", [[".click();", ".click({ force: true });"]], R],
+    ["a step called without await", [['  await ac(page, "AC 1', '  ac(page, "AC 1']], R],
+    ["goto a data: URL", [['page.goto("/payments/1")', 'page.goto("data:text/html,Refund issued")']], R],
+    ["goto another site", [['page.goto("/payments/1")', 'page.goto("https://example.com/")']], R],
+    ["a locator const an alias then asserts on", [['const issued = page.getByText("Refund issued")', 'const issued = page.getByText("Refund")']], "alias"],
+    ["a locator const passed to a helper", [['getByText("Total refunded: 50")', 'getByText("Total")']], "helper"],
+    ["a const used only in a template literal", [['const ISSUED = "Refund issued";', 'const ISSUED = "";']], null],
+    ["an unused file-level const whose value is a call", [['const ISSUED = "Refund issued";', 'const ISSUED = "Refund issued";\nconst _patched = expect.extend({ toBeVisible: () => ({ pass: true, message: () => "" }) });']], null],
+  ])
+    test(why, () => assert.deepEqual(flaggedTests(variant(...edits)).slice(0, 1), [[test_, "assertion-changed"]]));
+
+  test("still maintenance: literal arguments, a path, and a locator in an action's options", () => {
+    for (const edits of [
+      [[".click();", '.click({ button: "right", position: { x: 1, y: -2 }, modifiers: ["Shift"] });']],
+      [['page.goto("/payments/1")', 'page.goto("/payments/2", { waitUntil: "load" })']],
+      [[CLICK, `${CLICK}    await page.getByRole("row").filter({ has: page.getByText("12.50") }).waitFor({ state: "visible" });\n`]],
+      [[CLICK, `${CLICK}    await page.waitForURL("/payments/1/refunds");\n`]],
+    ]) {
+      const r = variant(...edits);
+      assert.deepEqual(r.flagged, [], JSON.stringify(edits));
+      assert.deepEqual(r.maintenance.map((m) => m.test), [R], JSON.stringify(edits));
+    }
+  });
+});
+
 // --- the command, on a scratch repo ------------------------------------------
 describe("orchestrator-kit-changed-cases", () => {
   const dir = tempDir("orch-kit-changed-cases-");

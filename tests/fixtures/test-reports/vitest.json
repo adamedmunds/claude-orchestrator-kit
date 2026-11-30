@@ -86,6 +86,17 @@
             "AssertionError: expected [Function] to throw error matching /Insufficient/ but got 'cart.refund is not a function'\n    at /home/dev/shop/src/refunds.test.ts:42:33"
           ],
           "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds reads the refund file (toThrow)",
+          "status": "failed",
+          "title": "reads the refund file (toThrow)",
+          "duration": 1,
+          "failureMessages": [
+            "AssertionError: expected [Function] to throw error including 'missing amount' but got 'SyntaxError: Unexpected end of JSON input'\n    at /home/dev/shop/src/refunds.test.ts:50:33"
+          ],
+          "meta": {}
         }
       ]
     },

@@ -156,7 +156,7 @@
           "duration": 1,
           "failureDetails": [{ "generatedMessage": false, "code": "ERR_ASSERTION", "operator": "throws" }],
           "failureMessages": [
-            "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /Insufficient/. Input:\n\n'TypeError: cart.refund is not a function'\n\n    at Object.throws (/home/dev/shop/src/refunds.test.js:52:12)"
+            "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /Insufficient/. Input:\n\n'SyntaxError: Unexpected end of JSON input'\n\n    at Object.throws (/home/dev/shop/src/refunds.test.js:52:12)"
           ],
           "invocations": 1,
           "location": null,

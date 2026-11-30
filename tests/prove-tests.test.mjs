@@ -289,8 +289,10 @@ describe("prove-tests: options", () => {
     ["an unknown runner", ["--worktree", ".", "--base", "main", "--runner", "jest"], /--runner must be node-test/],
     ["a command without {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file}"], /must contain \{file\} .* and \{report\}/],
     ["an unknown option", ["--worktree", ".", "--base", "main", "--runner", "node-test", "--fast"], /Unknown option --fast/],
-    ["quotes around {file}", ["--worktree", ".", "--base", "main", "--command", 'npx vitest run "{file}" --outputFile={report}'], /don't put quotes around \{file\} or \{report\}/],
-    ["quotes around {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file} --outputFile='{report}'"], /don't put quotes/],
+    ["quotes around {file}", ["--worktree", ".", "--base", "main", "--command", 'npx vitest run "{file}" --outputFile={report}'], /don't put \{file\} or \{report\} inside quotes/],
+    ["quotes around {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file} --outputFile='{report}'"], /inside quotes/],
+    ["a placeholder inside a quoted group", ["--worktree", ".", "--base", "main", "--command", 'node fake-runner.mjs "file: {file} " {report}'], /inside quotes/],
+    ["a placeholder inside single quotes, further on", ["--worktree", ".", "--base", "main", "--command", "node -e 'x {report}' {file}"], /inside quotes/],
   ])
     test(`usage error (${why}): exits 2`, () => {
       const r = prove(dir, args);
@@ -359,6 +361,20 @@ describe("prove-tests: what reaches the shell", () => {
     assert.deepEqual(r.section.tests, [{ file: name, name: "runs", bucket: "passed-on-base", excerpt: "" }]);
     assert.doesNotMatch(`${r.stdout}${r.stderr}`, /^PWNED/m);
   });
+  test("a file name that would make a folder two levels up, if it reached the shell, doesn't", () => {
+    // The temporary worktree is <tmp>/orch-kit-prove-*/head: cd.. twice is
+    // the run's own temporary folder, which must be empty afterwards.
+    const name = "test/a&cd..&cd..&mkdir PWNED&.test.mjs";
+    const dir = scenario("names2", (d) => write(d, name, 'import { test } from "node:test";\ntest("runs", () => {});\n'));
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", `node --test --test-reporter=${reporter} --test-reporter-destination={report} {file}`]);
+    try {
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(r.section.tests.map((t) => t.file), [name]);
+      assertCleanedUp(dir, r.tmp);
+    } finally {
+      for (const d of [r.tmp, path.dirname(r.tmp), dir]) fs.rmSync(path.join(d, "PWNED"), { recursive: true, force: true });
+    }
+  });
   test("a report about another file isn't taken for this one: exits 1", () => {
     const dir = scenario("otherfile", (d) => write(d, "test/a.test.mjs", 'import { test } from "node:test";\ntest("a", () => {});\n'));
     const fake = path.join(root, "fake-runner.mjs");
@@ -423,6 +439,16 @@ describe("prove-tests: node_modules", () => {
     const r = spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: dir, encoding: "utf8" });
     assert.notEqual(r.status, 0);
     assert.equal(fs.readFileSync(path.join(dir, "node_modules", "marker.txt"), "utf8"), "the real node_modules\n");
+
+    // Owned by a run on another machine (a shared folder): left alone.
+    const ownerFile = path.join(path.dirname(wt), "owner.json");
+    const owner = JSON.parse(fs.readFileSync(ownerFile, "utf8"));
+    assert.equal(owner.host, os.hostname());
+    fs.writeFileSync(ownerFile, JSON.stringify({ ...owner, host: "another-machine" }));
+    const elsewhere = runScript("prove-tests.mjs", ["--worktree", dir, "--base", "main", "--runner", "node-test"], dir, { TEMP: tmp, TMP: tmp, TMPDIR: tmp });
+    assert.equal(elsewhere.status, 0, elsewhere.stderr);
+    assert.ok(temporary().length === 1, "another machine's worktree was swept");
+    fs.writeFileSync(ownerFile, JSON.stringify(owner));
 
     const next = runScript("prove-tests.mjs", ["--worktree", dir, "--base", "main", "--runner", "node-test"], dir, { TEMP: tmp, TMP: tmp, TMPDIR: tmp });
     assert.equal(next.status, 0, next.stderr);

@@ -122,7 +122,7 @@ const meaningful = (l) =>
 // than that it gave the wrong answer, and what their messages say.
 const CODE_ERRORS = ["TypeError", "ReferenceError", "SyntaxError"];
 const CODE_ERROR_NAME = /\b(TypeError|ReferenceError|SyntaxError)\b/;
-const CODE_ERROR_TEXT = /is not a function|is not a constructor|is not defined|Cannot read propert|Cannot set propert|is not iterable|Cannot destructure/;
+const CODE_ERROR_TEXT = /is not a function|is not a constructor|is not defined|Cannot read propert|Cannot set propert|is not iterable|Cannot destructure|Cannot find module|does not provide an export named/;
 
 // Whether a failure happened before the test's own check could say
 // anything about the change:
@@ -134,7 +134,13 @@ const CODE_ERROR_TEXT = /is not a function|is not a constructor|is not defined|C
 //     reporter's actualName, node's "Input: 'TypeError: …'" and
 //     'Received "TypeError"', jest's "Received constructor: TypeError" and
 //     "Received message: … is not a function", vitest's "but got '… is not
-//     a function'".
+//     a function'";
+//   - any assertion whose message (before its stack trace) says what a
+//     missing piece of code says: "… is not a function", "… is not defined",
+//     "Cannot read properties of undefined", "Cannot find module", "does not
+//     provide an export named" and the like. That catches the try/catch
+//     form too (assert.match(e.message, /Insufficient/) given "… is not a
+//     function"). It errs toward "proves less", the safe side.
 export function failedBeforeItsCheck(test) {
   for (const d of test.details ?? []) {
     if (!isObj(d)) continue;
@@ -143,13 +149,11 @@ export function failedBeforeItsCheck(test) {
   }
   for (const m of test.messages ?? []) {
     const text = head(m).join("\n");
+    if (CODE_ERROR_TEXT.test(text)) return true;
     if (/Input:\s*['"`]?(TypeError|ReferenceError|SyntaxError)\b/.test(text)) return true;
-    if (/Received "(TypeError|ReferenceError|SyntaxError)"/.test(text)) return true;
     if (/^\s*Received constructor:\s*(TypeError|ReferenceError|SyntaxError)\b/m.test(text)) return true;
-    const received = /^\s*Received message:(.*)$/m.exec(text);
-    if (received && CODE_ERROR_TEXT.test(received[1])) return true;
     const got = /\bbut got (.*)$/m.exec(text);
-    if (got && (CODE_ERROR_TEXT.test(got[1]) || CODE_ERROR_NAME.test(got[1]))) return true;
+    if (got && CODE_ERROR_NAME.test(got[1])) return true;
   }
   return false;
 }

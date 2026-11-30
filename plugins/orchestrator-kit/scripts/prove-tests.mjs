@@ -101,8 +101,20 @@ if (!!opts.runner === !!opts.command) usage("Give one of --runner node-test or -
 if (opts.runner && opts.runner !== "node-test") usage(`--runner must be node-test, not "${opts.runner}" (use --command for vitest or jest).`);
 if (opts.command && !(opts.command.includes("{file}") && opts.command.includes("{report}")))
   usage("--command must contain {file} (the test file) and {report} (where the JSON report goes).");
-if (opts.command && /["'`]\{(file|report)\}|\{(file|report)\}["'`]/.test(opts.command))
-  usage("--command: don't put quotes around {file} or {report}; they are filled in already quoted.");
+// A placeholder inside a quoted part of the template ("file: {file}") would
+// end up outside the quotes it is filled in with: refused.
+function placeholderInQuotes(template) {
+  let quote = null;
+  for (let i = 0; i < template.length; i++) {
+    const c = template[i];
+    if (quote === null && (template.startsWith("{file}", i) || template.startsWith("{report}", i))) continue;
+    if (quote !== null && (template.startsWith("{file}", i) || template.startsWith("{report}", i))) return true;
+    if (c === '"' || c === "'" || c === "`") quote = quote === null ? c : quote === c ? null : quote;
+  }
+  return false;
+}
+if (opts.command && placeholderInQuotes(opts.command))
+  usage("--command: don't put {file} or {report} inside quotes; they are filled in already quoted.");
 const listed = opts.files === undefined ? null : opts.files.split(",").map((f) => f.trim().replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean);
 if (listed && !listed.length) usage("--files needs at least one file.");
 if (listed?.some((f) => path.isAbsolute(f) || f.split("/").includes(".."))) usage("--files takes paths relative to the repo root, without '..'.");
@@ -237,6 +249,7 @@ function sweep(root) {
     } catch {
       continue; // not one of ours after all
     }
+    if (owner.host !== os.hostname()) continue; // another machine sharing the folder: its pid means nothing here
     if (owner.pid !== process.pid && alive(owner.pid)) continue; // another run, still going
     const p = removeWorktree(root, dir);
     if (p) say(`warning: an earlier run's leftovers: ${p}`);
@@ -292,7 +305,7 @@ function main() {
   const support = changed.map((f) => f.path).filter((f) => isTestSupportFile(f) && !files.includes(f));
 
   const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX)));
-  fs.writeFileSync(path.join(tmp, OWNER), JSON.stringify({ pid: process.pid, repo: root }));
+  fs.writeFileSync(path.join(tmp, OWNER), JSON.stringify({ pid: process.pid, host: os.hostname(), repo: root }));
   Object.assign(live, { root, tmp, made: [] });
   const headDir = path.join(tmp, "head");
   const baseDir = path.join(tmp, "base");
