@@ -497,6 +497,18 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     runs.dirty = reverify();
     fs.rmSync(path.join(wt, "stray.txt"));
     runs.afterDirty = snapshot(evidence);
+    runs.reportAfterDirty = fs.readFileSync(results);
+    // Evidence for a ticket none of the library's cases are tagged with:
+    // Playwright runs nothing.
+    const untagged = path.join(tmp, "evidence-untagged");
+    fs.cpSync(evidence, untagged, { recursive: true });
+    for (const f of ["evidence.json", "draft.json"]) {
+      const p = path.join(untagged, f);
+      fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll(TICKET, "SAMPLE-99"));
+    }
+    runs.untaggedBefore = snapshot(untagged);
+    runs.untagged = reverify([], app.url, untagged);
+    runs.untaggedAfter = snapshot(untagged);
     const noDraft = path.join(tmp, "evidence-no-draft");
     fs.cpSync(evidence, noDraft, { recursive: true });
     fs.rmSync(path.join(noDraft, "draft.json"));
@@ -612,7 +624,14 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
   test("a dirty worktree: refused, nothing written", () => {
     assert.equal(runs.dirty.status, 1, runs.dirty.stderr);
     assert.match(runs.dirty.stderr, /has uncommitted changes[\s\S]*stray\.txt/);
+    assert.doesNotMatch(runs.dirty.stderr, /Running the ticket's acceptance cases/);
     assert.deepEqual(runs.afterDirty, runs.before);
+    assert.ok(runs.reportAfterDirty.equals(runs.reportBefore), "the acceptance cases ran");
+  });
+  test("none of the ticket's acceptance cases ran at all: refused, not written as FAILs", () => {
+    assert.equal(runs.untagged.status, 1, runs.untagged.stdout + runs.untagged.stderr);
+    assert.match(runs.untagged.stderr, /none of the ticket's acceptance cases ran/);
+    assert.deepEqual(runs.untaggedAfter, runs.untaggedBefore);
   });
   test("no draft: refused, nothing written", () => {
     assert.equal(runs.noDraft.status, 1, runs.noDraft.stderr);
