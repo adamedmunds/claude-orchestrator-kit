@@ -1,0 +1,9 @@
+#!/bin/sh
+# Moves a repo from the old per-repo kit to the plugin (scripts/kit-migrate.mjs), run inside the repo:
+#   orchestrator-kit-migrate [--mode just-me|whole-repo] [--proof-pages local|publish] [--branch <name>]
+#   orchestrator-kit-migrate --apply --expect <plan id> [the same options]
+#   orchestrator-kit-migrate claude-md [--apply --expect <id>]
+#   orchestrator-kit-migrate commit
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-migrate.cmd instead.
+exec node "$(dirname "$0")/../scripts/kit-migrate.mjs" "$@"

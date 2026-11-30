@@ -17,8 +17,8 @@ export const MIN_NODE_TEXT = MIN_NODE.join(".");
 export const FABLE_MODEL = "claude-fable-5-2";
 export const FABLE_EFFORT = "high";
 
-// .env files Claude's file tools may not read, in every project: the legacy
-// template's rules (template/.claude/settings.json) re-rooted with **/, plus
+// .env files Claude's file tools may not read, in every project: the old
+// per-repo kit's rules (its .claude/settings.json) re-rooted with **/, plus
 // the other common real ones. Listed one by one rather than as .env*, so
 // committed examples like .env.example stay readable.
 export const ENV_DENY_RULES = [

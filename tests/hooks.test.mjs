@@ -1216,11 +1216,13 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
     });
   // People copy the README's example into their config, so it must be
   // plain JSON (no comments) that loadConfig accepts, with every known key.
-  test("the README's guard-config.json example is plain JSON that loads", () => {
+  test("the README's config example is plain JSON that loads", () => {
     const readme = fs.readFileSync(path.join(kit, "README.md"), "utf8").replace(/\r\n/g, "\n");
-    const section = readme.slice(readme.indexOf("## guard-config.json"));
+    const heading = "## The config: .claude/orchestrator-kit.json";
+    assert.ok(readme.includes(heading), `no ${heading} heading`);
+    const section = readme.slice(readme.indexOf(heading));
     const m = /```(\w*)\n([\s\S]*?)\n```/.exec(section);
-    assert.ok(m, "no code block under ## guard-config.json");
+    assert.ok(m, `no code block under ${heading}`);
     assert.equal(m[1], "json");
     const example = JSON.parse(m[2]);
     assert.deepEqual(Object.keys(example).sort(), Object.keys(DEFAULTS).sort());

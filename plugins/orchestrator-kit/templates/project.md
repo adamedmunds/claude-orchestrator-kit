@@ -6,7 +6,7 @@ The workflow facts the orchestrator kit's agents need for this repo. Only the ki
 
 <fill in>
 
-Where tickets live and how the orchestrator reads them. Example: Jira project ABC at example.atlassian.net, read through the Atlassian MCP server.
+Where tickets live, and the tool or command that reads a ticket, comments on one and creates one. The orchestrator reads tickets, and `/refine` also comments and creates. Example: Jira project ABC at example.atlassian.net, through the Atlassian MCP server: `getJiraIssue` to read, `addCommentToJiraIssue` to comment, `createJiraIssue` to create. Or: none.
 
 ## Notes folder
 
