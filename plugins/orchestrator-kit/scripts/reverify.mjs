@@ -5,7 +5,8 @@
 // check again what a script can, and rebuild the evidence at the new HEAD,
 // without sending the verifier back for what doesn't need it.
 //
-//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
+//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <url> ...]
+//       [--service-url <url> ...]
 //       (--runner node-test | --command '<template>')
 //       [--library <library.json>] [--decisions <decisions.tsv>]
 //       [--pr <number>] [--page-url <url>] [--query-timeout <seconds>]
@@ -23,22 +24,20 @@
 //   - a screenshot or file the draft names isn't in the evidence folder
 //     (re-verifying takes no new screenshots: a draft entry's `from` is
 //     ignored, and the file already there stands, with its takenAt);
-//   - the app isn't one to trust with the new commit. An app started before
+//   - an app isn't one to trust with the new commit. An app started before
 //     the latest commit may still run the old code, and would pass it as the
-//     new. So --app-url must be on this machine (localhost, 127.0.0.1 or
-//     [::1]); exactly one process must be listening on its port (none, or
-//     more than one, is refused); that process's start time must be
-//     readable; and it must have started in a later second than HEAD last
-//     moved in the worktree. HEAD last moved at the time of the worktree's
-//     newest HEAD reflog entry (`git reflog -1 --date=unix`, to the second;
-//     not the commit's date, which a pull or cherry-pick can leave in the
-//     past). The listener comes from Get-NetTCPConnection through
-//     powershell.exe on Windows, and from `lsof -nP -iTCP:<port>
-//     -sTCP:LISTEN -t` elsewhere (`ss -ltnp` on a Linux without lsof); its
-//     start time from Win32_Process's CreationDate on Windows, and from
-//     `ps -o lstart= -p <pid>` elsewhere. The message names the process and
-//     its pid, so a proxy in front of the app (Docker's, say) is
-//     recognisable. Then the app must answer HTTP at --app-url;
+//     new. So each --app-url (one for each app process the verification
+//     guide starts; the first is the one the acceptance cases run against)
+//     must be on this machine (localhost, 127.0.0.1 or [::1]); exactly one
+//     process must be listening on its port (none, or more than one, is
+//     refused); that process's start time must be readable; and it must
+//     have started in a later second than HEAD last moved in the worktree
+//     (app-check.mjs, which the evidence build shares, says how both are
+//     found). The message names the process and its pid, so a proxy in
+//     front of the app (Docker's, say) is recognisable. Then each app must
+//     answer HTTP at its URL. --service-url names a service of the shared
+//     local stack (as the build takes it: trusted, never the ticket's app);
+//     it's passed to the build, and a port given as both is refused;
 //   - Playwright isn't installed, or there's no shell for the queries.
 // It also stops with nothing written when none of the ticket's acceptance
 // cases ran at all, when changed-cases can't run or prove-tests can't start,
@@ -74,8 +73,14 @@
 // first, unless the run has already exited (its pid may be another's by then).
 //
 // Then it rebuilds evidence.json through the evidence build (planBuild and
-// writeBuild in evidence-build.mjs), so every refusal of
-// `orchestrator-kit-evidence build` still applies, from the draft with each
+// writeBuild in evidence-build.mjs, given every --app-url), so every refusal
+// of `orchestrator-kit-evidence build` still applies, its app check
+// included: every re-run result must have started after the apps did and
+// been answered only by the processes listening on their ports, and no
+// tracked file may have been written since the first app started (so a
+// unit test that rewrites a tracked file, a golden file say, makes the
+// rebuild refuse: that's for the repo's verification guide). It rebuilds from
+// the draft with each
 // PASS or FAIL item judged again:
 //   - everything it re-ran passed: PASS, checked at HEAD;
 //   - something failed: FAIL at HEAD, with a note saying what failed and the
@@ -106,13 +111,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { checkApp, REVERIFY_WORDS } from "./app-check.mjs";
 import { answers, CONFIG, CouldNotRun, findPlaywright } from "./classify-library.mjs";
 import { checkDraft, checkSource, EVIDENCE_FILE, findResults, idKey, IMAGE_EXTS, planBuild, stepItemId, writeBuild } from "./evidence-build.mjs";
 import { KINDS, meetsExpect, needsVerifier, prReadiness, readEvidence, validateEvidence } from "./evidence-format.mjs";
 import { excerptOf, readReport, ReportError, resultsForFile } from "./test-report.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
+export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <another app's URL> ...]
+           [--service-url <a shared local stack service's URL> ...]
            (--runner node-test | --command '<template with {file} and {report}>')
            [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]
            [--query-timeout <seconds>]`;
@@ -355,106 +362,6 @@ export function draftProblems(draft, evidenceDir) {
     }
   }
   return problems;
-}
-
-// --- the app -----------------------------------------------------------------
-
-// When process `pid` started (a Date), or null when it isn't running or that
-// can't be read. ps on macOS and Linux; Win32_Process through PowerShell on
-// Windows.
-export function processStart(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    process.kill(pid, 0);
-  } catch (e) {
-    if (e.code !== "EPERM") return null;
-  }
-  let text;
-  if (process.platform === "win32") {
-    const cmd = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }`;
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: 30000 });
-    text = r.status === 0 ? r.stdout.trim() : "";
-  } else {
-    const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 30000, env: { ...process.env, LC_ALL: "C" } });
-    text = r.status === 0 ? r.stdout.trim() : "";
-  }
-  const t = Date.parse(text);
-  return text && !Number.isNaN(t) ? new Date(t) : null;
-}
-
-// When HEAD last moved in `worktree` (unix seconds), from its newest HEAD
-// reflog entry, or null.
-export function headMovedAt(worktree) {
-  const r = git(["reflog", "-1", "--format=%gd", "--date=unix", "HEAD"], worktree);
-  const m = /@\{(\d+)\}/.exec(r.out);
-  return r.ok && m ? Number(m[1]) : null;
-}
-
-// The names this machine goes by in a URL.
-const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
-// The TCP port an http(s) URL names.
-const portOf = (url) => Number(url.port || (url.protocol === "https:" ? 443 : 80));
-
-// The processes listening on TCP `port` on this machine:
-// { listeners: [{ pid, name, started }] } (started: a Date, or null when it
-// can't be read), or { error } when that can't be found out. Windows:
-// Get-NetTCPConnection through powershell.exe; elsewhere lsof, or ss on a
-// Linux without lsof.
-export function listenersOn(port) {
-  if (process.platform === "win32") {
-    const cmd = `$c = Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue; foreach ($id in @($c | Select-Object -ExpandProperty OwningProcess -Unique)) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$id + [char]9 + $n + [char]9 + $t }`;
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: 60000 });
-    if (r.status !== 0) return { error: `Get-NetTCPConnection failed: ${firstLine(r.stderr) || r.error?.message || `exit ${r.status}`}` };
-    const listeners = r.stdout
-      .split(/\r?\n/)
-      .filter((l) => l.trim())
-      .map((l) => {
-        const [pid, name, t] = l.split("\t");
-        const ms = Date.parse(t);
-        return { pid: Number(pid), name: name || "(unknown)", started: t && !Number.isNaN(ms) ? new Date(ms) : null };
-      });
-    return { listeners };
-  }
-  let pids;
-  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8", timeout: 60000 });
-  if (!lsof.error && (lsof.status === 0 || (lsof.status === 1 && !lsof.stdout.trim() && !lsof.stderr.trim()))) pids = lsof.stdout.split(/\s+/).filter(Boolean).map(Number);
-  else {
-    const ss = spawnSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8", timeout: 60000 });
-    if (ss.error || ss.status !== 0) return { error: "neither lsof nor ss could list the processes listening on it" };
-    pids = [...ss.stdout.matchAll(/pid=(\d+)/g)].map((m) => Number(m[1]));
-  }
-  const listeners = [...new Set(pids)].map((pid) => {
-    const comm = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 30000 });
-    return { pid, name: comm.status === 0 && comm.stdout.trim() ? path.basename(comm.stdout.trim()) : "(unknown)", started: processStart(pid) };
-  });
-  return { listeners };
-}
-
-// Why the app at `url` can't be trusted to run HEAD's code, or null. It
-// must be on this machine, exactly one process must be listening on its
-// port, and that process must have started in a later second than HEAD
-// last moved (`moved`, unix seconds; the reflog is to the second).
-// `found` is listenersOn's answer for the port.
-export function appProblem({ url, found, moved }) {
-  let u;
-  try {
-    u = new URL(url);
-  } catch {
-    return `${url} isn't a URL`;
-  }
-  if (!LOCAL_HOSTS.includes(u.hostname))
-    return `--app-url must be the ticket's app on this machine (localhost, 127.0.0.1 or [::1]), not ${u.hostname}: re-verifying checks that the app listening there started after the latest commit`;
-  const port = portOf(u);
-  if (found.error) return `can't tell which process is listening on port ${port} (${found.error}), so can't tell whether the app at ${url} runs the latest commit`;
-  const named = (l) => `${l.name}, pid ${l.pid}`;
-  if (!found.listeners.length) return `nothing is listening on port ${port} (${url}): start the ticket's app from the worktree, then re-verify`;
-  if (found.listeners.length > 1)
-    return `more than one process is listening on port ${port} (${found.listeners.map(named).join("; ")}), so it isn't clear which runs the app at ${url}: stop the others, restart the app from the worktree, then re-verify`;
-  const [app] = found.listeners;
-  if (moved === null) return `can't tell when HEAD last moved in the worktree (no HEAD reflog), so can't tell whether the app at ${url} (${named(app)}) runs the latest commit`;
-  if (app.started === null) return `can't read when the process listening on port ${port} (${named(app)}) started, so can't tell whether it runs the latest commit`;
-  if (Math.floor(app.started.getTime() / 1000) <= moved) return `the app at ${url} (${named(app)}) was started before the latest commit; restart it from the worktree, then re-verify`;
-  return null;
 }
 
 // --- running things ----------------------------------------------------------
@@ -706,14 +613,20 @@ export function parseArgs(argv) {
     "--page-url": "pageUrl",
     "--query-timeout": "queryTimeout",
   };
-  const opts = {};
+  const opts = { appUrls: [], serviceUrls: [] };
   for (let i = 0; i < argv.length; i++) {
-    const k = valued[argv[i]];
+    const k = argv[i] === "--service-url" ? "serviceUrl" : valued[argv[i]];
     if (!k) return { error: `Unknown argument "${argv[i]}".` };
-    if (opts[k] !== undefined) return { error: `${argv[i]} is given twice.` };
+    // --app-url and --service-url may be given more than once: one for each
+    // app process, and one for each service of the shared local stack.
+    if (k !== "appUrl" && k !== "serviceUrl" && opts[k] !== undefined) return { error: `${argv[i]} is given twice.` };
     if (i + 1 >= argv.length || !argv[i + 1]) return { error: `${argv[i]} needs a value.` };
-    opts[k] = argv[++i];
+    if (k === "appUrl") opts.appUrls.push(argv[++i]);
+    else if (k === "serviceUrl") opts.serviceUrls.push(argv[++i]);
+    else opts[k] = argv[++i];
   }
+  // The first --app-url is the one the acceptance cases run against.
+  opts.appUrl = opts.appUrls[0];
   for (const k of ["worktree", "evidenceDir", "appUrl"]) if (!opts[k]) return { error: `--${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)} is required.` };
   const isUrl = (u, protocols) => {
     try {
@@ -722,7 +635,16 @@ export function parseArgs(argv) {
       return false;
     }
   };
-  if (!isUrl(opts.appUrl, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${opts.appUrl}".` };
+  for (const u of opts.appUrls) if (!isUrl(u, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${u}".` };
+  for (const u of opts.serviceUrls) if (!isUrl(u, ["http:", "https:", "ws:", "wss:"])) return { error: `--service-url must be an http(s) or ws(s) URL, not "${u}".` };
+  const portOfUrl = (u) => {
+    const p = new URL(u);
+    return Number(p.port || (p.protocol === "https:" || p.protocol === "wss:" ? 443 : 80));
+  };
+  for (const u of opts.appUrls) {
+    const clash = opts.serviceUrls.find((s) => portOfUrl(s) === portOfUrl(u));
+    if (clash) return { error: `--app-url ${u} and --service-url ${clash} name the same port: a service of the shared stack isn't the ticket's app.` };
+  }
   if (!!opts.runner === !!opts.command) return { error: "Give one of --runner node-test or --command '<template>'." };
   if (opts.runner && opts.runner !== "node-test") return { error: `--runner must be node-test, not "${opts.runner}" (use --command for vitest or jest).` };
   // prove-tests's rules for the template, so both runs take the same one.
@@ -785,14 +707,13 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   if (!baseRef) throw new Refused(`neither origin/${old.base} nor ${old.base} is a branch git knows in ${worktree}`);
 
   // The app: on this machine, started after the latest commit, and answering.
-  let appUrl = null;
-  try {
-    appUrl = new URL(opts.appUrl);
-  } catch {}
-  const found = appUrl && LOCAL_HOSTS.includes(appUrl.hostname) ? listenersOn(portOf(appUrl)) : { listeners: [] };
-  const stale = appProblem({ url: opts.appUrl, found, moved: headMovedAt(worktree) });
-  if (stale) throw new Refused(stale);
-  if (!(await answers(opts.appUrl))) throw new Refused(`nothing answers at ${opts.appUrl}: start the ticket's app (as the verification guide says), then run this again`);
+  const appUrls = opts.appUrls ?? [opts.appUrl];
+  for (const url of appUrls) {
+    const { problem: stale } = checkApp(url, worktree, REVERIFY_WORDS);
+    if (stale) throw new Refused(stale);
+  }
+  for (const url of appUrls)
+    if (!(await answers(url))) throw new Refused(`nothing answers at ${url}: start the ticket's app (as the verification guide says), then run this again`);
 
   const oldById = new Map(old.checklist.map((i) => [i.id, i]));
   const items = draft.checklist.filter(isObj);
@@ -896,6 +817,11 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
       sections,
       decisionsFile: opts.decisions ? path.resolve(opts.decisions) : null,
       existing: old,
+      // The build checks the app again, and that every result it takes ran
+      // after the app started.
+      appUrl: appUrls,
+      serviceUrl: opts.serviceUrls ?? [],
+      appWords: REVERIFY_WORDS,
     });
     for (const n of plan.notes) if (!/^the library ran at /.test(n)) say(`Note: ${n}`);
     if (plan.problems.length)

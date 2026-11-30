@@ -4,10 +4,22 @@
 // is the reference page's own example; the acceptance results are written
 // here exactly as templates/acceptance/_kit/ac.ts writes them, and the section
 // files as the scripts write them.
+//
+// Every build needs the app the results ran against (--app-url), which must
+// have started after HEAD last moved, after the worktree's files were
+// written, and before the results and the library run. Here that app is this
+// test process, listening on a free port on 127.0.0.1, and the worktree is
+// made to look untouched since long ago: every git command records its HEAD
+// moves (the reflog) as long ago, through GIT_COMMITTER_DATE, and before each
+// build every file in the worktree, .git included, is dated 2020. These
+// tests are about the build's other rules. The app rules are tested with
+// real times and real servers in evidence-build-app.test.mjs.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { listenersOn } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import { parseDecisions, planBuild, stepItemId, writeBuild } from "../plugins/orchestrator-kit/scripts/evidence-build.mjs";
 import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import { commitAll, fixtureRepo, git, plugin, runScript, tempDir } from "./setup-helpers.mjs";
@@ -24,11 +36,35 @@ const VIDEO = Buffer.from("not really a webm, but the bytes must arrive intact")
 
 const tmp = tempDir("orch-kit-build-");
 after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+process.env.GIT_COMMITTER_DATE = "2020-01-01T00:00:00Z";
+let appUrl, appPort, appProcess;
+const app = http.createServer((req, res) => res.end("ok"));
+before(async () => {
+  app.listen(0, "127.0.0.1");
+  await new Promise((r) => app.once("listening", r));
+  appPort = app.address().port;
+  appUrl = `http://127.0.0.1:${appPort}`;
+  // The process the helper would record as answering: this one.
+  const [l] = listenersOn(appPort).listeners;
+  appProcess = { pid: l.pid, name: l.name, started: l.started.toISOString() };
+  // Every result written below starts in a later second than the app.
+  await new Promise((r) => setTimeout(r, 1100));
+});
+after(() => app.close());
 let n = 0;
+// Every file under `dir`, .git included, dated long before the app started.
+const LONG_AGO = new Date("2020-01-01T00:00:00Z");
+function ageFiles(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) ageFiles(full);
+    else if (e.isFile()) fs.utimesSync(full, LONG_AGO, LONG_AGO);
+  }
+}
 
 // The acceptance-results.json ac.ts writes for one test, with `steps` as
 // [label, status, startMs, endMs].
-function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps, retry = 0, video = "video.webm", commit, dirty = false, status }) {
+function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps, retry = 0, video = "video.webm", commit, dirty = false, status, startedAt = new Date().toISOString() }) {
   const failed = steps.find((s) => s[1] !== "passed");
   return {
     title,
@@ -38,11 +74,12 @@ function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps,
     status: status ?? (failed ? "failed" : "passed"),
     ...(failed ? { error: "Error: expect(locator).toHaveText(expected) failed" } : {}),
     retry,
-    startedAt: "2026-11-30T14:00:01.120Z",
-    videoStartedAt: "2026-11-30T14:00:01.500Z",
+    startedAt,
+    videoStartedAt: startedAt,
     video,
     commit,
     dirty,
+    app: { baseURL: appUrl, servers: [{ address: "127.0.0.1", host: "127.0.0.1", port: appPort, seen: "page", local: true, process: appProcess }] },
     steps: steps.map(([label, status, startMs, endMs]) => ({ label, startMs, endMs, status, ...(status === "failed" ? { error: "Error: expect failed" } : {}) })),
   };
 }
@@ -104,7 +141,7 @@ function scenario({ steps = GOOD_STEPS, apiSteps = API_STEPS, main = {}, extraRe
       maintenance: [{ file: "acceptance/refunds/refund.spec.ts", test: "issue a refund", summary: "fills the new Reason field" }],
     },
     library: {
-      commit: head, baseCommit: base, ranAt: "2026-11-30T14:01:30Z", total: 6, passed: 5, failed: 1, ticketFailed: 0,
+      commit: head, baseCommit: base, ranAt: new Date().toISOString(), total: 6, passed: 5, failed: 1, ticketFailed: 0,
       brokeIt: [], alreadyBroken: [], unreliable: [{ file: "acceptance/health/health.spec.ts", test: "the page loads within a second", branch: { passed: 2, runs: 3 }, base: { passed: 3, runs: 3 }, fixTicket: null }],
       setAside: 1,
     },
@@ -150,6 +187,7 @@ function build(s, { draft, extra = [], without = [] } = {}) {
     "--draft": s.draftFile,
     "--worktree": s.wt,
     "--evidence-dir": s.evidence,
+    "--app-url": appUrl,
     "--acceptance": path.join(s.wt, "acceptance", ".results"),
     "--tests-fail-before": path.join(s.files, "tests.json"),
     "--changed-cases": path.join(s.files, "changed.json"),
@@ -157,6 +195,7 @@ function build(s, { draft, extra = [], without = [] } = {}) {
     "--decisions": s.log,
   };
   const args = ["build", ...Object.entries(opts).filter(([k]) => !without.includes(k)).flat(), ...extra];
+  ageFiles(s.wt);
   return runScript("evidence.mjs", args, s.dir);
 }
 const evidenceOf = (s) => JSON.parse(fs.readFileSync(path.join(s.evidence, "evidence.json"), "utf8"));
@@ -509,7 +548,8 @@ describe("writing", () => {
     // A newer run's video, then one of the files to copy goes missing
     // before the copy.
     fs.writeFileSync(path.join(s.out, "refunds-refund-reason-a-refund-records-its-reason-chromium", "video.webm"), "a newer video");
-    const plan = planBuild({ draft: DRAFT, worktree: s.wt, evidenceDir: s.evidence, acceptanceDir: path.join(s.wt, "acceptance", ".results"), existing: evidenceOf(s) });
+    ageFiles(s.wt);
+    const plan = planBuild({ draft: DRAFT, worktree: s.wt, evidenceDir: s.evidence, acceptanceDir: path.join(s.wt, "acceptance", ".results"), existing: evidenceOf(s), appUrl });
     assert.deepEqual(plan.problems, []);
     // The newer video is copied before this file, which is the last.
     const last = plan.copies.at(-1);
