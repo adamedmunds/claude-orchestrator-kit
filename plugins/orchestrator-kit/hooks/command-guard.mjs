@@ -26,7 +26,9 @@
 // a commit on main); one the guard can't follow (`git checkout -`) makes a
 // later git command in that checkout that needs the branch a deny. After a
 // command that moves a branch (a commit, merge, checkout...), a gated push or
-// `gh pr create` on the same line is a deny: its commit doesn't exist yet.
+// `gh pr create` on the same line is a deny: its commit doesn't exist yet. A
+// push whose branch or commit is computed when it runs ($B, a loop variable)
+// is a deny; `$(git branch --show-current)` and the like are read as HEAD.
 //
 // Only commands that would actually run count. The command line is parsed
 // (quotes, escapes, comments, redirections, line continuations, heredoc and

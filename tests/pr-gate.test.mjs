@@ -568,6 +568,26 @@ describe("review round 2", () => {
     fs.rmSync(evidenceFile);
     assert.match(judge(`cmd /c "cd /d ${wt} && gh pr create --base main"`, main, { ps: true }).reason, /a PR for it needs the ticket's evidence first/);
   });
+  test("a pushed branch or commit computed at run time is blocked; the current branch's name is HEAD", () => {
+    for (const c of [
+      "B=feat/abc-2-other; git push origin $B",
+      "for b in main dev; do git push origin $b; done",
+      `git push origin $SHA:${BR}`,
+      "git push origin HEAD:$(cat branch.txt)",
+      "git push origin --delete $B",
+    ])
+      assert.match(judge(c, wt, { openPr: prOpen(7) }).reason, /Can't tell which branch or commit this push sends/, c);
+    for (const c of ["git push -u origin $(git branch --show-current)", "git push origin $(git rev-parse --abbrev-ref HEAD)", "git push origin `git branch --show-current`"])
+      assert.equal(decision(c, wt, { openPr: prOpen(7) }), "allow", c);
+    assert.match(judge("git push origin $(git branch --show-current)", main).reason, /Never push to main/);
+    fs.rmSync(evidenceFile);
+    assert.equal(decision("gh pr create --head $(git branch --show-current)", wt), "deny");
+  });
+  test("a word with many brace groups is read as computed, not multiplied out", () => {
+    const started = Date.now();
+    assert.match(judge(`git push origin ${"{a,b}".repeat(26)}`, wt).reason, /Can't tell which branch/);
+    assert.ok(Date.now() - started < 5000);
+  });
   test("a note in the checklist section isn't taken for an item", () =>
     assert.deepEqual(briefChecklistIds("## Done checklist\n- AC1 (web): a\nIE11: not supported, see the ticket.\nAC2 (unit): b\n").ids, ["AC1", "AC2"]));
 });

@@ -400,15 +400,22 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
   }
   for (let r of refspecs) {
     r = r.replace(/^\+/, "");
+    // A branch or commit computed when the command runs ($B, a loop
+    // variable, $(...)) could be anything, a protected branch or another
+    // ticket's: the guard can't check it, so it denies.
+    if (/[$`]/.test(r))
+      return {
+        decision: "deny",
+        reason: "Can't tell which branch or commit this push sends (it's computed when the command runs), so it can't be checked against protected branches or the ticket's evidence. Name the branch itself, or push HEAD.",
+      };
     const colon = r.indexOf(":");
     let src = colon === -1 ? r : r.slice(0, colon);
     let dst = colon === -1 ? r : r.slice(colon + 1);
-    // HEAD, @, or anything computed at run time ($var, $(...), `...`) is the
-    // current branch as far as we can tell.
-    if (dst === "HEAD" || dst === "@" || /[$`]/.test(dst)) dst = current();
+    // HEAD and @ are the current branch.
+    if (dst === "HEAD" || dst === "@") dst = current();
     if (isProtected(dst)) return denyPush;
     if (deleting || src === "") continue; // a deletion
-    if (src === "@" || /[$`]/.test(src)) src = "HEAD";
+    if (src === "@") src = "HEAD";
     dst = dst.replace(/^refs\/heads\//, "");
     if (dst && !dst.startsWith("refs/")) pushes.push({ src, dst });
   }
@@ -607,7 +614,8 @@ function prCreate(w, cwd, home, config, ctx) {
         reason: "Can't tell which branch this PR is for, so it can't be checked against the ticket's evidence. Give `--head` the branch name itself.",
       };
     head = head.slice(head.indexOf(":") + 1); // owner:branch
-  } else head = ctx.branchAt(dir) ?? "";
+  }
+  if (head === undefined || head === "HEAD" || head === "@") head = ctx.branchAt(dir) ?? "";
   if (!head) return null; // detached: gh fails on its own
   if (base !== undefined && unknowable(base)) base = undefined;
   const pushed = ctx.pushed.has(head) ? ctx.pushed.get(head) : undefined;
@@ -650,6 +658,9 @@ export function simpleCommands(src, ps) {
   let s = src.replace(/@(['"])\r?\n[\s\S]*?\r?\n\1@/g, " "); // PowerShell here-strings
   s = stripHeredocs(s);
   s = ps ? s.replace(/`\r?\n/g, " ") : s.replace(/\\\r?\n/g, " ");
+  // The checked-out branch's name, computed (`$(git branch --show-current)`
+  // and the like), is HEAD: in a refspec it pushes the same thing.
+  s = s.replace(CURRENT_BRANCH, "HEAD");
   const esc = ps ? "`" : "\\";
 
   const cmds = [];
@@ -753,6 +764,9 @@ export function simpleCommands(src, ps) {
   return cmds;
 }
 
+const CURRENT_BRANCH =
+  /\$\(\s*git\s+(?:branch\s+--show-current|rev-parse\s+--abbrev-ref\s+HEAD|symbolic-ref\s+--short\s+HEAD)\s*\)|`\s*git\s+(?:branch\s+--show-current|rev-parse\s+--abbrev-ref\s+HEAD|symbolic-ref\s+--short\s+HEAD)\s*`/g;
+
 // Stand-ins for the unquoted { } , of a brace expansion while a word is read.
 const OB = "\u0001";
 const CB = "\u0002";
@@ -763,6 +777,9 @@ const LITERAL = { [OB]: "{", [CB]: "}", [CM]: "," };
 // `abd acd`. A {...} with no comma at its own level stays as written
 // (`{}`, `@{u}`, `{1..3}`). At most 64 words come out.
 function expandBraces(w) {
+  // Many groups multiply out to more words than are worth building: read
+  // the word as computed ($), which a push or a branch rule denies.
+  if (w.split(OB).length - 1 > 8) return [`$${w.replace(/[\u0001-\u0003]/g, (c) => LITERAL[c])}`];
   for (let i = 0; i < w.length; i++) {
     if (w[i] !== OB) continue;
     let depth = 0;
