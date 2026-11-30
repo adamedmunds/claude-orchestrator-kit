@@ -99,6 +99,15 @@ describe("header", () => {
     assert.doesNotMatch(head, /✅/);
     assert.match(head, /4\/5 checks pass, ❌ 1 fails/);
   });
+  test("a deferred owner check is ready for a PR but isn't all green", () => {
+    const d = full();
+    d.checklist[4] = { id: "AC5", text: "Support agree", kind: "owner", status: "OWNER CHECK", checkedAt: null, evidence: [], owner: { deferred: true, note: "Next week", deferredOn: "2026-11-30T10:00:00Z" } };
+    const html = render(d);
+    assert.ok(!ids(html).includes("not-ready"));
+    const head = visible(sectionOf(html, "top"));
+    assert.doesNotMatch(head, /✅/);
+    assert.match(head, /4\/5 checks pass, 1 waits for the owner/);
+  });
 });
 
 describe("not ready for a PR", () => {
