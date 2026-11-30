@@ -50,7 +50,7 @@ const posix = (p) => p.split(path.sep).join("/");
 
 // Extensions allowed for copied files, by what they are.
 const VIDEO_EXTS = [".webm"];
-const IMAGE_EXTS = [".png", ".jpg", ".jpeg"];
+export const IMAGE_EXTS = [".png", ".jpg", ".jpeg"];
 
 // What's wrong with `file` as a file to publish with the evidence, or null:
 // it must be a plain file (not a link), inside `inside` when that's given
@@ -95,7 +95,7 @@ function git(args, cwd) {
 
 // An item id as written in a step's label or the draft, for comparing:
 // "AC 2", "ac2" and "AC-2" are the same item.
-const idKey = (s) => String(s).replace(/[\s-]+/g, "").toLowerCase();
+export const idKey = (s) => String(s).replace(/[\s-]+/g, "").toLowerCase();
 // The item id a step label claims: the text before its first colon, when it
 // looks like an id (letters then a number: "AC 2", "AC2", "R3.1"). null when
 // the step names no item.
@@ -121,7 +121,7 @@ function stableName(spec, titlePath) {
 }
 
 // Every acceptance-results.json under `dir`.
-function findResults(dir) {
+export function findResults(dir) {
   const found = [];
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -177,7 +177,7 @@ export function parseDecisions(text, problems, file = "the decision log") {
 // Checks the draft's shape: required keys there, no keys the draft format
 // doesn't have. The final file is checked against the format afterwards;
 // this catches what the build itself relies on, and typos.
-function checkDraft(draft, problems) {
+export function checkDraft(draft, problems) {
   const p = (where, msg) => problems.push(`draft ${where}: ${msg}`);
   if (!isObj(draft)) return p("(file)", "must be a JSON object");
   const keys = (obj, where, required, optional) => {

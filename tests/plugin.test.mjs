@@ -601,6 +601,25 @@ describe("proof pages: local or published, per repo", () => {
     assert.match(section, /orchestrator-kit-proof-page '/);
     assert.match(section, /orchestrator-kit-pr-body '/);
   });
+  test("the orchestrator re-verifies with the kit's command, then updates the page, the PR body and the PR", () => {
+    const rv = /^## Re-verifying\n([\s\S]*?)(?=^## )/m.exec(orch)?.[1] ?? "";
+    assert.ok(rv, "no ## Re-verifying section");
+    const m = /`(orchestrator-kit-reverify) --worktree '[^`]*--runner 'node-test'`/.exec(rv);
+    assert.ok(m, "no reverify command line");
+    assert.ok(fs.existsSync(path.join(plugin, "bin", m[1])));
+    assert.match(rv, /Restart the ticket's app from the worktree after every new commit/);
+    for (const part of [
+      "**Needs the verifier:**",
+      "**Needs the owner:**",
+      "`proofPages` is `publish`",
+      "push the commit first",
+      "gh pr edit <number> --body-file",
+      "gh pr comment <number> --body-file",
+      "Evidence updated for commit",
+      'End the comment with "🤖 Sent via Claude Code"',
+    ])
+      assert.ok(rv.includes(part), part);
+  });
   test("the example config says local; kit-init asks work or personal and passes --proof-pages", () => {
     assert.equal(readJson(path.join(plugin, "templates", "orchestrator-kit.json")).proofPages, "local");
     const skill = fs.readFileSync(path.join(plugin, "skills", "kit-init", "SKILL.md"), "utf8");
