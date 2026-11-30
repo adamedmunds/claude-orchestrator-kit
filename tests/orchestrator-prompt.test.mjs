@@ -92,9 +92,16 @@ describe("the orchestrator's flow: what it must do", () => {
   test("apps restart after every new commit, before the verifier or a re-verify", () => {
     const apps = section(orch, "Apps");
     assert.match(apps, /\*\*Restart it after every new commit on the branch\*\*, before the verifier or a re-verify runs/);
-    assert.match(apps, /`orchestrator-kit-reverify` and the verifier's `orchestrator-kit-evidence build` refuse an app that started before/);
-    assert.match(apps, /`--app-url 'none'` only when there are no acceptance results at all/);
-    assert.match(verifier, /\(2\) restart every process the guide starts for the ticket's app, from the worktree/);
+    assert.match(apps, /`orchestrator-kit-reverify` and the verifier's `orchestrator-kit-evidence build` check every app process: one `--app-url` per process the guide starts for the ticket/);
+    assert.match(apps, /the first is the URL the acceptance cases run against/);
+    assert.match(apps, /made with an older `acceptance\/_kit\/ac\.ts`, or that talked to a local port that isn't one of the `--app-url`s/);
+    assert.match(apps, /A refusal names its cause: a tracked file written after the app started .*or HEAD's log written after the app started .*The fix is the same: restart, run again, build\./);
+    assert.match(apps, /`--app-url 'none'`, alone, only when the ticket has no acceptance results and no library run at HEAD/);
+    assert.match(section(orch, "Re-verifying"), /Give `--app-url '<another app process URL>'` again for each other process the guide starts for the ticket .*the first `--app-url` is the one the acceptance cases run against/);
+    assert.match(verifier, /one `--app-url` per process the guide starts for the ticket, the ticket's URL first/);
+    assert.match(verifier, /made with an older `acceptance\/_kit\/ac\.ts`, or that talked to a local port that isn't one of the `--app-url`s/);
+    assert.match(verifier, /a test that calls another local app process needs that process's URL given too, restarted like the rest/);
+    assert.match(verifier, /Give the build `--app-url 'none'`, alone, only when the ticket has no acceptance results and no library run at HEAD/);
   });
   test("the base app: a worktree of origin/<base>, its URL and commit to the verifier, the migration-slot exception", () => {
     const apps = section(orch, "Apps");
@@ -176,8 +183,8 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.doesNotMatch(verifier, /After your last commit, run the two checks/);
   });
   test("commit, restart, run the cases, build: in that order", () => {
-    assert.match(verifier, /always in this order: \(1\) commit; \(2\) restart every process the guide starts for the ticket's app, from the worktree, on the same port; \(3\) run the ticket's cases \(or the whole library, for the run before the PR\) against the restarted app; \(4\) build\./);
-    assert.match(section(orch, "Apps"), /the order is always: commit, restart every app process, run the cases against the restarted app \(a re-verify runs them itself\), then build/);
+    assert.match(verifier, /after every commit, always in this order: \(1\) restart every process the guide starts for the ticket's app, from the worktree, on the same ports; \(2\) run the ticket's cases \(or the whole library and the sort, for the run before the PR\) against them; \(3\) build\./);
+    assert.match(section(orch, "Apps"), /after every commit the order is always: restart every app process from the worktree, run the cases against them \(a re-verify runs them itself; before the PR, the whole library and its sort\), then build/);
   });
   test("the board shows how many checks are set aside", () => {
     assert.match(orch, /\*\*how many acceptance checks are set aside\*\* \(tagged `@flaky`: `setAside` in the latest whole-library run's `library\.json`/);
