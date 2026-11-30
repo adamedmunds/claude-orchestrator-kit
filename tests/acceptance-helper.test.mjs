@@ -57,6 +57,10 @@ test("soft", async ({ page }) => {
     await expect(page.getByRole("heading", { name: "Helper check" })).toBeVisible();
   });
 });
+
+test("request only", async ({ request }) => {
+  expect((await request.get("/")).ok()).toBe(true);
+});
 `;
 
 describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, () => {
@@ -127,7 +131,17 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   });
   test("the run ends failed (two tests fail on purpose) and writes a results file per test", () => {
     assert.equal(run.code, 1, run.out);
-    assert.deepEqual(Object.keys(results).sort(), ["failing", "passing", "soft"], run.out);
+    assert.deepEqual(Object.keys(results).sort(), ["failing", "passing", "request only", "soft"], run.out);
+  });
+  test("each results file records the app it checked: the base URL, and the server the page's responses came from", () => {
+    const port = server.address().port;
+    for (const title of ["passing", "failing", "soft"])
+      assert.deepEqual(results[title].app, { baseURL: `http://127.0.0.1:${port}`, servers: [{ address: "127.0.0.1", port, seen: "page" }] }, title);
+  });
+  test("a test with no page records the server one connection to the base URL reaches", () => {
+    const port = server.address().port;
+    assert.equal(results["request only"].status, "passed", run.out);
+    assert.deepEqual(results["request only"].app, { baseURL: `http://127.0.0.1:${port}`, servers: [{ address: "127.0.0.1", port, seen: "connection" }] });
   });
 
   test("a passing step: passed, timed against the video, which exists; the banner kept out of the page's way", () => {

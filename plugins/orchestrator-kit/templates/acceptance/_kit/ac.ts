@@ -28,11 +28,19 @@
 //   { title, titlePath, file, tags, status, error?, retry, startedAt,
 //     videoStartedAt, video,          // video: relative to this file; null if there's no video file
 //     commit, dirty,                  // the repo's HEAD, and whether it had uncommitted changes
+//     app: { baseURL, servers: [{ address, port, seen }] },
 //     steps: [{ label, startMs, endMs, status: "passed" | "failed" | "interrupted", error? }] }
 // `commit` and `dirty` pin the result to the code it checked: the kit's
 // evidence build only takes results run at the commit it covers, with
 // nothing uncommitted (acceptance/.results/ aside). Both are null outside a
 // git repo. They're read once per worker.
+// `app` says which app the test checked: the base URL it ran against, and
+// the address and port of the server that answered. `seen: "page"` is the
+// server of a page response from the base URL's origin (the browser's own
+// connection); when the test had none (a test of the API alone), one
+// connection to the base URL's host and port is made when the test ends,
+// and that server is recorded with `seen: "connection"`. The evidence build
+// compares them with the process listening on the app's port.
 // Times are from when the page was opened, which is when its video starts
 // (to within a few tens of ms).
 //
@@ -40,13 +48,15 @@
 // before the step's actions, so even a quick step is readable on video.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
 
 export { expect };
 
 type Step = { label: string; startMs: number; endMs: number | null; status: string; error?: string };
-type Record = { steps: Step[]; firstPage: Page | null; startedAt: number };
+type Server = { address: string; port: number; seen: "page" | "connection" };
+type Record = { steps: Step[]; firstPage: Page | null; startedAt: number; servers: Promise<Server | null>[] };
 type PageState = { videoStart: number; label: string | null };
 
 const HOLD_MS = Math.max(0, Number(process.env.ACCEPTANCE_BANNER_MS ?? 600) || 0);
@@ -63,20 +73,76 @@ export const test = base.extend<{ acResults: Record }>({
   // ends (torn down last, after the page and its video are closed).
   acResults: [
     async ({}, use, testInfo) => {
-      const record: Record = { steps: [], firstPage: null, startedAt: Date.now() };
+      const record: Record = { steps: [], firstPage: null, startedAt: Date.now(), servers: [] };
       records.set(testInfo, record);
       await use(record);
-      writeResults(testInfo, record);
+      writeResults(testInfo, record, await appRecord(testInfo, record));
     },
     { auto: true },
   ],
   // The page's video starts when the page is opened, just before this runs.
-  page: async ({ page, acResults }, use) => {
+  // The server of each response from the app's origin is asked for at once,
+  // while the page is open.
+  page: async ({ page, acResults }, use, testInfo) => {
     watch(page);
     acResults.firstPage ??= page;
+    const app = originOf(testInfo.project.use.baseURL);
+    page.on("response", (response) => {
+      if (app === null || originOf(response.url()) !== app) return;
+      acResults.servers.push(
+        response
+          .serverAddr()
+          .then((a): Server | null => (a ? { address: a.ipAddress, port: a.port, seen: "page" } : null))
+          .catch(() => null),
+      );
+    });
     await use(page);
   },
 });
+
+// A URL's origin, or null.
+function originOf(url: string | undefined): string | null {
+  try {
+    return url ? new URL(url).origin : null;
+  } catch {
+    return null;
+  }
+}
+
+// The app the test checked: its base URL and the servers that answered
+// (see `app` above).
+async function appRecord(testInfo: TestInfo, record: Record): Promise<{ baseURL: string | null; servers: Server[] }> {
+  const baseURL = testInfo.project.use.baseURL ?? null;
+  const servers: Server[] = [];
+  for (const s of await Promise.all(record.servers))
+    if (s && !servers.some((x) => x.address === s.address && x.port === s.port)) servers.push(s);
+  if (!servers.length && baseURL) {
+    const s = await connectTo(baseURL);
+    if (s) servers.push(s);
+  }
+  return { baseURL, servers };
+}
+
+// The server one connection to `url`'s host and port reaches, or null.
+function connectTo(url: string): Promise<Server | null> {
+  return new Promise((resolve) => {
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      return resolve(null);
+    }
+    const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+    const socket = net.connect({ host: u.hostname.replace(/^\[|\]$/g, ""), port });
+    const done = (s: Server | null) => {
+      socket.destroy();
+      resolve(s);
+    };
+    socket.setTimeout(5000, () => done(null));
+    socket.once("connect", () => done({ address: socket.remoteAddress ?? "", port: socket.remotePort ?? port, seen: "connection" }));
+    socket.once("error", () => done(null));
+  });
+}
 
 // Runs `fn` as the step `label`, with the banner shown on `page`.
 export async function ac<T>(page: Page, label: string, fn: () => Promise<T> | T): Promise<T> {
@@ -197,7 +263,7 @@ const firstLine = (e: unknown): string =>
     .split(/\r?\n/)
     .find((l) => l.trim()) ?? "";
 
-function writeResults(testInfo: TestInfo, record: Record): void {
+function writeResults(testInfo: TestInfo, record: Record, app: { baseURL: string | null; servers: Server[] }): void {
   const file = testInfo.outputPath(RESULTS);
   const dir = path.dirname(file);
   const posix = (p: string) => p.split(path.sep).join("/");
@@ -218,6 +284,7 @@ function writeResults(testInfo: TestInfo, record: Record): void {
     videoStartedAt: state ? new Date(state.videoStart).toISOString() : null,
     video: video ? posix(path.relative(dir, video)) : null,
     ...readCheckout(testInfo.config.rootDir),
+    app,
     steps: record.steps.map((s) => ({ ...s, status: s.status === "running" ? "interrupted" : s.status })),
   };
   fs.mkdirSync(dir, { recursive: true });

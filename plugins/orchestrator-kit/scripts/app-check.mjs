@@ -9,17 +9,24 @@
 //   - exactly one process is listening on its port (none, or more than one,
 //     fails), and that process's start time can be read;
 //   - that process started in a later second than HEAD last moved in the
-//     worktree. HEAD last moved at the time of the worktree's newest HEAD
-//     reflog entry (`git reflog -1 --date=unix`, to the second; not the
-//     commit's date, which a pull or cherry-pick can leave in the past).
+//     worktree. HEAD last moved at the latest of: the time of the worktree's
+//     newest HEAD reflog entry (`git reflog -1 --date=unix`, to the second;
+//     not the commit's date, which a pull or cherry-pick can leave in the
+//     past), and when the files git writes as HEAD or its branch moves were
+//     last written: the worktree's logs/HEAD, and the branch's reflog and
+//     loose ref (`git rev-parse --git-path`). The files catch a reflog entry
+//     back-dated with GIT_COMMITTER_DATE, and the branch moved from another
+//     checkout (`git update-ref` in the main repo).
 // The listener comes from MSFT_NetTCPConnection (the CIM class
 // Get-NetTCPConnection reads, queried directly: four times faster) through
-// powershell.exe on Windows, and from `lsof -nP -iTCP:<port> -sTCP:LISTEN -t` elsewhere (`ss
-// -ltnp` on a Linux without lsof); its start time from Win32_Process's
-// CreationDate on Windows (to the millisecond), and from `ps -o lstart= -p
-// <pid>` elsewhere (to the second). The messages name the process and its
-// pid, so a proxy in front of the app (Docker's, say) is recognisable.
+// powershell.exe on Windows, and from `lsof -nP -iTCP:<port> -sTCP:LISTEN
+// -Fpn` elsewhere (`ss -ltnp` on a Linux without lsof), with the local
+// addresses it listens on; its start time from Win32_Process's CreationDate
+// on Windows (to the millisecond), and from `ps -o lstart= -p <pid>`
+// elsewhere (to the second). The messages name the process and its pid, so
+// a proxy in front of the app (Docker's, say) is recognisable.
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 
 const firstLine = (s) => String(s ?? "").split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
@@ -27,11 +34,11 @@ const firstLine = (s) => String(s ?? "").split(/\r?\n/).find((l) => l.trim())?.t
 // What the messages say, for each command: who checks, what to do once the
 // app is fixed, and what to add to "started before the latest commit". The
 // build's results must come from the app as it runs now, so after a restart
-// the ticket's cases run again before the build.
+// the ticket's cases (or the whole library) run again before the build.
 export const REVERIFY_WORDS = { checker: "re-verifying", next: "re-verify", stale: "" };
 export const BUILD_WORDS = {
   checker: "the build",
-  next: "run the ticket's acceptance cases against it again, then build again",
+  next: "run the ticket's acceptance cases against it again, or the whole library and classify it again when the build includes --library, then build again",
   stale: " (every commit counts, a commit of acceptance/ too)",
 };
 
@@ -58,17 +65,33 @@ export function processStart(pid) {
   return text && !Number.isNaN(t) ? new Date(t) : null;
 }
 
-// The latest moment a process read as started at `started` (a Date) may
-// really have started, in ms: the time itself on Windows, the end of its
-// second elsewhere (ps gives whole seconds).
+// The latest and earliest moments a process read as started at `started` (a
+// Date) may really have started, in ms: the time itself on Windows; the end,
+// or the start, of its second elsewhere (ps gives whole seconds).
 export const latestStart = (started) => (process.platform === "win32" ? started.getTime() : Math.floor(started.getTime() / 1000) * 1000 + 999);
+export const earliestStart = (started) => (process.platform === "win32" ? started.getTime() : Math.floor(started.getTime() / 1000) * 1000);
 
-// When HEAD last moved in `worktree` (unix seconds), from its newest HEAD
-// reflog entry, or null.
+// When HEAD last moved in `worktree` (unix seconds), or null when it has no
+// HEAD reflog: the latest of its newest HEAD reflog entry's time and when
+// logs/HEAD, the branch's reflog and the branch's loose ref file were last
+// written (whichever of them exist).
 export function headMovedAt(worktree) {
-  const r = spawnSync("git", ["reflog", "-1", "--format=%gd", "--date=unix", "HEAD"], { cwd: worktree, encoding: "utf8" });
+  const run = (args) => spawnSync("git", args, { cwd: worktree, encoding: "utf8" });
+  const r = run(["reflog", "-1", "--format=%gd", "--date=unix", "HEAD"]);
   const m = /@\{(\d+)\}/.exec(r.stdout ?? "");
-  return r.status === 0 && m ? Number(m[1]) : null;
+  if (r.status !== 0 || !m) return null;
+  const ref = run(["symbolic-ref", "-q", "HEAD"]);
+  const branch = ref.status === 0 ? ref.stdout.trim() : "";
+  const names = ["logs/HEAD", ...(branch ? [`logs/${branch}`, branch] : [])];
+  const where = run(["rev-parse", ...names.flatMap((n) => ["--git-path", n])]);
+  const files = where.status === 0 ? where.stdout.split(/\r?\n/).filter(Boolean).map((p) => path.resolve(worktree, p)) : [];
+  let moved = Number(m[1]);
+  for (const file of files) {
+    try {
+      moved = Math.max(moved, Math.floor(fs.statSync(file).mtimeMs / 1000));
+    } catch {}
+  }
+  return moved;
 }
 
 // The names this machine goes by in a URL.
@@ -76,37 +99,72 @@ export const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 // The TCP port an http(s) URL names.
 export const portOf = (url) => Number(url.port || (url.protocol === "https:" ? 443 : 80));
 
+// An IP address as Windows, lsof, ss or a browser writes it, for comparing:
+// no brackets or zone, lower case, an IPv4-mapped IPv6 address as its IPv4.
+export function normalAddress(a) {
+  const s = String(a ?? "")
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .replace(/%.*$/, "")
+    .toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+  return mapped ? mapped[1] : s;
+}
+// Whether a socket listening on `listening` (an address, or a wildcard: *,
+// :: or 0.0.0.0) takes connections made to `address`.
+export function listensFor(listening, address) {
+  const l = normalAddress(listening);
+  const a = normalAddress(address);
+  return l === "*" || l === "::" || (l === "0.0.0.0" && !a.includes(":")) || l === a;
+}
+
 // The processes listening on TCP `port` on this machine:
-// { listeners: [{ pid, name, started }] } (started: a Date, or null when it
-// can't be read), or { error } when that can't be found out. Windows:
-// MSFT_NetTCPConnection's listening connections (State 2, Listen) through
-// powershell.exe; elsewhere lsof, or ss on a Linux without lsof.
+// { listeners: [{ pid, name, started, addresses }] } (started: a Date, or
+// null when it can't be read; addresses: the local addresses it listens on,
+// as normalAddress gives them), or { error } when that can't be found out.
+// Windows: MSFT_NetTCPConnection's listening connections (State 2, Listen)
+// through powershell.exe; elsewhere lsof, or ss on a Linux without lsof.
 export function listenersOn(port) {
   if (process.platform === "win32") {
-    const cmd = `$c = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort=${port} AND State=2' -ErrorAction Stop; foreach ($id in @($c | Select-Object -ExpandProperty OwningProcess -Unique)) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$id + [char]9 + $n + [char]9 + $t }`;
+    const cmd = `$c = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort=${port} AND State=2' -ErrorAction Stop; if ($c) { foreach ($g in @($c | Group-Object -Property OwningProcess)) { $id = $g.Name; $a = (@($g.Group | ForEach-Object { [string]$_.LocalAddress }) | Sort-Object -Unique) -join ','; $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$id + [char]9 + $n + [char]9 + $t + [char]9 + $a } }`;
     const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: 60000 });
     if (r.status !== 0) return { error: `listing the listening TCP connections (MSFT_NetTCPConnection) failed: ${firstLine(r.stderr) || r.error?.message || `exit ${r.status}`}` };
     const listeners = r.stdout
       .split(/\r?\n/)
       .filter((l) => l.trim())
       .map((l) => {
-        const [pid, name, t] = l.split("\t");
+        const [pid, name, t, a = ""] = l.split("\t");
         const ms = Date.parse(t);
-        return { pid: Number(pid), name: name || "(unknown)", started: t && !Number.isNaN(ms) ? new Date(ms) : null };
+        return { pid: Number(pid), name: name || "(unknown)", started: t && !Number.isNaN(ms) ? new Date(ms) : null, addresses: a.trim().split(",").filter(Boolean).map(normalAddress) };
       });
     return { listeners };
   }
-  let pids;
-  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8", timeout: 60000 });
-  if (!lsof.error && (lsof.status === 0 || (lsof.status === 1 && !lsof.stdout.trim() && !lsof.stderr.trim()))) pids = lsof.stdout.split(/\s+/).filter(Boolean).map(Number);
-  else {
+  // pid -> the local addresses it listens on.
+  const byPid = new Map();
+  const add = (pid, address) => {
+    if (!byPid.has(pid)) byPid.set(pid, new Set());
+    if (address) byPid.get(pid).add(normalAddress(address));
+  };
+  // "127.0.0.1:3000", "[::1]:3000", "*:3000" -> the address.
+  const hostOf = (local) => local.replace(/:\d+$/, "");
+  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpn"], { encoding: "utf8", timeout: 60000 });
+  if (!lsof.error && (lsof.status === 0 || (lsof.status === 1 && !lsof.stdout.trim() && !lsof.stderr.trim()))) {
+    let pid = null;
+    for (const line of lsof.stdout.split(/\r?\n/)) {
+      if (line.startsWith("p")) add((pid = Number(line.slice(1))), null);
+      else if (line.startsWith("n") && pid !== null) add(pid, hostOf(line.slice(1)));
+    }
+  } else {
     const ss = spawnSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8", timeout: 60000 });
     if (ss.error || ss.status !== 0) return { error: "neither lsof nor ss could list the processes listening on it" };
-    pids = [...ss.stdout.matchAll(/pid=(\d+)/g)].map((m) => Number(m[1]));
+    for (const line of ss.stdout.split(/\r?\n/).filter((l) => l.trim())) {
+      const local = line.trim().split(/\s+/)[3] ?? "";
+      for (const m of line.matchAll(/pid=(\d+)/g)) add(Number(m[1]), hostOf(local));
+    }
   }
-  const listeners = [...new Set(pids)].map((pid) => {
+  const listeners = [...byPid].map(([pid, addresses]) => {
     const comm = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 30000 });
-    return { pid, name: comm.status === 0 && comm.stdout.trim() ? path.basename(comm.stdout.trim()) : "(unknown)", started: processStart(pid) };
+    return { pid, name: comm.status === 0 && comm.stdout.trim() ? path.basename(comm.stdout.trim()) : "(unknown)", started: processStart(pid), addresses: [...addresses] };
   });
   return { listeners };
 }
@@ -144,8 +202,8 @@ export function appProblem({ url, found, moved, words = REVERIFY_WORDS }) {
 
 // The whole check for the app at `url` and the worktree: { problem, app }.
 // problem is appProblem's answer; app the one process listening (with its
-// start time) when there is no problem, else null. The port is only looked
-// up for a URL on this machine.
+// start time and addresses) when there is no problem, else null. The port
+// is only looked up for a URL on this machine.
 export function checkApp(url, worktree, words = REVERIFY_WORDS) {
   let u = null;
   try {

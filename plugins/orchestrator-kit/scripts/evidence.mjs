@@ -21,10 +21,11 @@
 //       results files into the folder), the scripts' section files and the
 //       decision log. --app-url is the ticket's app the acceptance results
 //       ran against: it must be on this machine, the one process listening
-//       on its port must have started after HEAD last moved, and every
-//       result must have started after it (scripts/app-check.mjs). "none"
-//       is for a ticket with no acceptance results; without --app-url the
-//       build is refused. Exit 0 when written; exit 1, writing nothing, when
+//       on its port must have started after HEAD last moved and after every
+//       tracked file was written, and every result (and a library run at
+//       HEAD) must have started after it and been answered by it ("The
+//       app" in scripts/evidence-build.mjs). "none" is for a build with no
+//       app checks; without --app-url the build is refused. Exit 0 when written; exit 1, writing nothing, when
 //       it can't be (every problem is listed).
 //
 // Exit 2 for a usage error. The rules are in scripts/evidence-format.mjs;

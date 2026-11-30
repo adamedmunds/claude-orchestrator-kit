@@ -72,19 +72,24 @@ orchestrator-kit-evidence build --draft '<evidence folder>/draft.json' --worktre
 orchestrator-kit-evidence check '<evidence folder>/evidence.json'
 ```
 
-`--app-url` is required. It is the URL of the ticket's app that the acceptance cases ran against, or `none` for a ticket with no acceptance results. The acceptance helper stamps each result with the worktree's HEAD, not with the code the app was running, so the build checks the app itself:
+`--app-url` is required. It is the URL of the ticket's app that the acceptance cases ran against, or `none` for a build with no app checks (no acceptance results for the ticket, and no library run at HEAD). The acceptance helper stamps each result with the worktree's HEAD, not with the code the app was running, so the build checks the app itself:
 
 - the URL is on this machine (`localhost`, `127.0.0.1` or `[::1]`);
 - exactly one process is listening on its port;
-- that process started after HEAD last moved in the worktree (a commit, checkout or merge there);
-- every one of the ticket's results started after that process did, so the app wasn't restarted or replaced between the run and the build.
+- that process started after HEAD last moved in the worktree: a commit, checkout or merge there, or the branch moved from another checkout;
+- no file git tracks, outside `acceptance/`, was written after that process started. Putting a file back with `git restore` or `git checkout -- <file>` doesn't move HEAD, and the app may still run what was there before;
+- every one of the ticket's results started after that process did, so the app wasn't restarted or replaced between the run and the build;
+- every result records the app it checked (the helper writes this): its base URL is `--app-url`'s, and the server that answered it is one that process listens on. Results from an older helper are refused: update the repo's `acceptance/_kit/` from the kit;
+- when `library.json` ran at HEAD, its run started after that process did too.
 
-So after every commit (your own commits of `acceptance/` too): restart the app from the worktree, run the ticket's cases against it, then build. Restarting after the cases ran isn't enough: their results came from the app before the restart. What the build can't check: that the cases ran against this URL (the results don't record it), and that the process runs this worktree's code rather than another checkout's or an old build's. The message names the process and its pid, so a proxy in front of the app (Docker's, say) is recognisable. Requests, screenshots and checks by hand carry no time, so they aren't checked against the app.
+So after every commit (your own commits of `acceptance/` too): restart the app from the worktree, run the ticket's cases against it (or the whole library, and classify it again, when the build includes `--library`), then build. Restarting after the cases ran isn't enough: their results came from the app before the restart.
+
+What the build can't check: that the process runs this worktree's code rather than another checkout's, an old build's or files outside git; and what the results and `library.json` say about themselves, which a hand-edited file could change. The message names the process and its pid, so a proxy in front of the app (Docker's, say) is recognisable. An app whose dev server writes a tracked file as it runs (Next.js writes `next-env.d.ts`) is refused by the files check, and the message names the file: that's for the repo's verification guide to sort out. Requests, screenshots and checks by hand carry only what you write, with no start time to compare, so they aren't checked against the app.
 
 The build refuses, writing nothing and listing every problem, when:
 
 - the worktree has uncommitted changes (gitignored output, such as `acceptance/.results/`, doesn't count): commit your `acceptance/` changes first;
-- `--app-url` is missing; it isn't on this machine; nothing, or more than one process, is listening on its port; that process started before HEAD last moved, or before one of the ticket's results started; or it is `none` while the ticket has acceptance results;
+- `--app-url` is missing; it isn't on this machine; nothing, or more than one process, is listening on its port; that process started before HEAD last moved, before a tracked file outside `acceptance/` was last written, before one of the ticket's results started, or before a library run at HEAD started; a result doesn't record its app, ran against another URL, or was answered by another server; or it is `none` while the ticket has acceptance results or the library ran at HEAD;
 - an acceptance result for the ticket didn't run at HEAD, ran with uncommitted changes, or is for a spec that isn't in HEAD: re-run the ticket's cases after committing;
 - a test behind a `PASS` failed (even after the step that names the item), or one of its attempts failed and a retry passed;
 - a step names an item id the draft doesn't have;

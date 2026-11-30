@@ -32,7 +32,8 @@
 //     moved in the worktree. HEAD last moved at the time of the worktree's
 //     newest HEAD reflog entry (`git reflog -1 --date=unix`, to the second;
 //     not the commit's date, which a pull or cherry-pick can leave in the
-//     past). The listener comes from MSFT_NetTCPConnection (what
+//     past), or later when git wrote logs/HEAD or the branch's reflog or ref
+//     file later (a back-dated reflog entry, an update-ref from elsewhere). The listener comes from MSFT_NetTCPConnection (what
 //     Get-NetTCPConnection reads) through powershell.exe on Windows, and from `lsof -nP -iTCP:<port>
 //     -sTCP:LISTEN -t` elsewhere (`ss -ltnp` on a Linux without lsof); its
 //     start time from Win32_Process's CreationDate on Windows, and from

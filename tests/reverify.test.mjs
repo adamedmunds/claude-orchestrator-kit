@@ -721,7 +721,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
       const r = runScript(name, args, wt);
       assert.equal(r.status, 0, `${name}: ${r.stderr}`);
     }
-    const library = { commit: sha.A, baseCommit: null, ranAt: "2026-11-30T14:00:00Z", total: 3, passed: 3, failed: 0, ticketFailed: 0, brokeIt: [], alreadyBroken: [], unreliable: [], setAside: 0 };
+    // The library ran at A against this app (so after it started).
+    const library = { commit: sha.A, baseCommit: null, ranAt: new Date().toISOString(), total: 3, passed: 3, failed: 0, ticketFailed: 0, brokeIt: [], alreadyBroken: [], unreliable: [], setAside: 0 };
     fs.writeFileSync(path.join(files, "library.json"), JSON.stringify(library));
     const build = runScript(
       "evidence.mjs",
@@ -799,7 +800,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
       "db/refunds.json": JSON.stringify([{ id: 1, reason: "Damaged item" }, { id: 2, reason: "Wrong size" }]),
     });
     await restartApp();
-    fs.writeFileSync(path.join(files, "library-d.json"), JSON.stringify({ ...library, commit: sha.D }));
+    await sleep(1100); // a run that starts in a later second than the app (ps gives whole seconds on macOS and Linux)
+    fs.writeFileSync(path.join(files, "library-d.json"), JSON.stringify({ ...library, commit: sha.D, ranAt: new Date().toISOString() }));
     runs.D = reverify(["--library", path.join(files, "library-d.json")]);
     runs.dataD = read();
 
