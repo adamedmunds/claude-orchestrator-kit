@@ -270,10 +270,13 @@ describe("the draft built from, and what's kept for the verifier", () => {
 });
 
 describe("the draft's own checks, before anything runs", () => {
-  const dir = tempDir("orch-kit-reverify-draft-");
-  after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
-  fs.mkdirSync(path.join(dir, "screenshots"));
-  fs.writeFileSync(path.join(dir, "screenshots", "a.png"), "png");
+  let dir;
+  before(() => {
+    dir = tempDir("orch-kit-reverify-draft-");
+    fs.mkdirSync(path.join(dir, "screenshots"));
+    fs.writeFileSync(path.join(dir, "screenshots", "a.png"), "png");
+  });
+  after(() => dir && fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const draft = (items) => ({ ticket: "T-1", title: "t", base: "main", summary: { what: "w", why: "y", scope: "", outOfScope: "", tradeoffs: "" }, checklist: items });
   const web = (evidence, status = "PASS") => ({ id: "AC1", text: "one", kind: "web", status, evidence });
   test("a good draft has none", () => assert.deepEqual(draftProblems(draft([web([{ type: "screenshot", path: "screenshots/a.png", caption: "c" }])]), dir), []));
