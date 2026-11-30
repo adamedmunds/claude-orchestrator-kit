@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { prReadiness, validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
@@ -17,6 +18,7 @@ import {
   acceptanceFailures,
   appProblem,
   checklistDrift,
+  descendants,
   draftForBuild,
   draftProblems,
   failNote,
@@ -24,9 +26,12 @@ import {
   headMovedAt,
   judge,
   keepForVerifier,
+  killTree,
+  listenersOn,
   parseArgs,
   processStart,
   queryFailure,
+  runQuery,
   runTree,
   tagPattern,
   testFailures,
@@ -51,6 +56,17 @@ const alive = (pid) => {
   }
 };
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+// The pids of `sleep <n>` processes running on this machine.
+function sleepsFor(n) {
+  if (process.platform === "win32") {
+    const cmd = `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'sleep.exe' -and $_.CommandLine -like '*${n}*' } | ForEach-Object { $_.ProcessId }`;
+    return spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true }).stdout.split(/\s+/).filter(Boolean);
+  }
+  return spawnSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" })
+    .stdout.split("\n")
+    .filter((l) => new RegExp(`\\bsleep ${n.replace(".", "\\.")}\\b`).test(l))
+    .map((l) => l.trim().split(/\s+/)[0]);
+}
 
 // An acceptance-results.json as the kit's helper writes it; steps as [label, status, error?].
 const result = (title, steps, { status, tags = ["@SAMPLE-12"], error } = {}) => ({
@@ -290,16 +306,64 @@ describe("the draft's own checks, before anything runs", () => {
 });
 
 describe("the app, and stopping what runs too long", () => {
-  test("an app that started in a later second than HEAD last moved is fine; the same second, earlier, or unknown isn't", () => {
-    const at = (s) => new Date(s * 1000 + 999);
-    assert.equal(appProblem({ pid: 9, url: "http://x", started: new Date(1001 * 1000), moved: 1000 }), null);
+  const url = "http://127.0.0.1:3100";
+  const at = (s) => new Date(s * 1000 + 999);
+  const one = (started, name = "node.exe", pid = 9) => ({ listeners: [{ pid, name, started }] });
+  test("the one process listening on the app's port started in a later second than HEAD last moved: fine", () => {
+    assert.equal(appProblem({ url, found: one(new Date(1001 * 1000)), moved: 1000 }), null);
+    for (const local of ["http://localhost:3100/", "http://[::1]:3100", "https://127.0.0.1/"]) assert.equal(appProblem({ url: local, found: one(at(2000)), moved: 1000 }), null, local);
+  });
+  test("it started in the same second or earlier: refused, naming the process and its pid", () => {
     assert.equal(
-      appProblem({ pid: 9, url: "http://x", started: at(1000), moved: 1000 }),
-      "the app at http://x (pid 9) was started before the latest commit; restart it from the worktree, then re-verify",
+      appProblem({ url, found: one(at(1000), "com.docker.backend.exe", 77), moved: 1000 }),
+      "the app at http://127.0.0.1:3100 (com.docker.backend.exe, pid 77) was started before the latest commit; restart it from the worktree, then re-verify",
     );
-    assert.match(appProblem({ pid: 9, url: "http://x", started: at(900), moved: 1000 }), /was started before the latest commit/);
-    assert.match(appProblem({ pid: 9, url: "http://x", started: null, moved: 1000 }), /isn't running, or its start time can't be read/);
-    assert.match(appProblem({ pid: 9, url: "http://x", started: at(2000), moved: null }), /can't tell when HEAD last moved/);
+    assert.match(appProblem({ url, found: one(at(900)), moved: 1000 }), /was started before the latest commit/);
+  });
+  test("nothing listening, more than one process, a start time or HEAD move that can't be read, a lookup that failed: refused", () => {
+    assert.match(appProblem({ url, found: { listeners: [] }, moved: 1000 }), /^nothing is listening on port 3100 \(http:\/\/127\.0\.0\.1:3100\)/);
+    assert.match(
+      appProblem({ url, found: { listeners: [{ pid: 9, name: "node.exe", started: at(2000) }, { pid: 10, name: "npm.exe", started: at(2000) }] }, moved: 1000 }),
+      /^more than one process is listening on port 3100 \(node\.exe, pid 9; npm\.exe, pid 10\)/,
+    );
+    assert.match(appProblem({ url, found: one(null), moved: 1000 }), /^can't read when the process listening on port 3100 \(node\.exe, pid 9\) started/);
+    assert.match(appProblem({ url, found: one(at(2000)), moved: null }), /can't tell when HEAD last moved/);
+    assert.match(appProblem({ url, found: { error: "no lsof" }, moved: 1000 }), /^can't tell which process is listening on port 3100 \(no lsof\)/);
+  });
+  test("an app that isn't on this machine: refused, whatever is listening here", () => {
+    assert.match(appProblem({ url: "http://app.test:3100", found: one(at(2000)), moved: 1000 }), /^--app-url must be the ticket's app on this machine .*not app\.test/);
+    assert.match(appProblem({ url: "http://10.0.0.5:3100", found: one(at(2000)), moved: 1000 }), /not 10\.0\.0\.5/);
+  });
+  test("the process listening on a port is found, with its name and start time; a free port has none", async () => {
+    const server = net.createServer().listen(0, "127.0.0.1");
+    await new Promise((r) => server.once("listening", r));
+    try {
+      const { port } = server.address();
+      const found = listenersOn(port);
+      assert.equal(found.error, undefined, found.error);
+      assert.equal(found.listeners.length, 1, JSON.stringify(found));
+      const [l] = found.listeners;
+      assert.equal(l.pid, process.pid);
+      assert.match(l.name, /node/i);
+      assert.ok(l.started && Math.abs(l.started.getTime() - processStart(process.pid).getTime()) < 2000, String(l.started));
+      server.close();
+      await new Promise((r) => server.once("close", r));
+      assert.deepEqual(listenersOn(port).listeners, []);
+    } finally {
+      server.close();
+    }
+  });
+  test("a process tree is walked deepest first, and a reused parent pid doesn't pull another process's children in", () => {
+    const procs = [
+      { pid: 10, ppid: 1, created: 100 },
+      { pid: 11, ppid: 10, created: 110 },
+      { pid: 12, ppid: 11, created: 120 },
+      { pid: 13, ppid: 10, created: 130 },
+      // 20's parent was a process 11 that ended before today's 11 was created.
+      { pid: 20, ppid: 11, created: 105 },
+      { pid: 30, ppid: 2, created: 140 },
+    ];
+    assert.deepEqual(descendants(10, procs), [12, 13, 11, 10]);
   });
   test("a process's start time is read; a process that has ended has none", () => {
     const mine = processStart(process.pid);
@@ -330,29 +394,71 @@ describe("the app, and stopping what runs too long", () => {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
-  test("a command that runs too long is stopped with everything it started", { skip: findShell() ? false : "needs a POSIX sh" }, async () => {
+  test("a query that runs too long is stopped with everything it started", { skip: findShell() ? false : "needs a POSIX sh" }, async () => {
     const dir = tempDir("orch-kit-reverify-tree-");
     try {
       const pidFile = path.join(dir, "child.pid").replace(/\\/g, "/");
       fs.writeFileSync(path.join(dir, "slow.mjs"), SLOW);
-      const r = await runTree(findShell(), ["-c", `node slow.mjs '${pidFile}'; echo done`], { cwd: dir, timeoutMs: 2000 });
+      const r = await runQuery(findShell(), `node slow.mjs '${pidFile}'; echo done`, dir, 2);
       assert.equal(r.timedOut, true);
       const pid = Number(fs.readFileSync(pidFile, "utf8"));
       assert.ok(pid > 0);
-      await new Promise((res) => setTimeout(res, 500));
+      await sleep(500);
       assert.equal(alive(pid), false, `the shell's child ${pid} is still running`);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
+  test("a run that isn't a shell (a test runner, Playwright) is stopped with the processes it started", async () => {
+    const dir = tempDir("orch-kit-reverify-node-tree-");
+    try {
+      const pidFile = path.join(dir, "child.pid");
+      fs.writeFileSync(path.join(dir, "slow.mjs"), SLOW);
+      const parent = `require("node:child_process").spawn(process.execPath, ["slow.mjs", ${JSON.stringify(pidFile)}], { stdio: "inherit" }); setTimeout(() => {}, 60000);`;
+      const r = await runTree(process.execPath, ["-e", parent], { cwd: dir, timeoutMs: 2000 });
+      assert.equal(r.timedOut, true);
+      const pid = Number(fs.readFileSync(pidFile, "utf8"));
+      await sleep(500);
+      assert.equal(alive(pid), false, `the run's child ${pid} is still running`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+  test("a run that has already exited isn't killed by its pid (it may be another process's by now)", async () => {
+    const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { windowsHide: true });
+    try {
+      await new Promise((r) => other.once("spawn", r));
+      killTree({ pid: other.pid, exited: true, msys: null });
+      await sleep(300);
+      assert.equal(alive(other.pid), true, "an exited run's pid was killed");
+    } finally {
+      other.kill();
+    }
+  });
+  // The shell's own children, in the shapes that slip past a kill by the
+  // shell's pid: after a command, in the background with the shell gone, in
+  // a subshell in a pipeline. Each sleeps for a length no other process
+  // uses, to be found by it afterwards.
+  for (const [n, command] of [
+    ["31.1", "sleep 31.1; echo x"],
+    ["31.2", "sleep 31.2 & exit 0"],
+    ["31.3", "(sleep 31.3; echo y) | cat"],
+  ])
+    test(`a query \`${command}\` that runs too long leaves no sleep running`, { skip: findShell() ? false : "needs a POSIX sh" }, async () => {
+      const started = Date.now();
+      const r = await runQuery(findShell(), command, os.tmpdir(), 1);
+      assert.ok(Date.now() - started < 20000, `took ${Date.now() - started} ms`);
+      // `sleep 31.2 & exit 0` ends at once; only the sleep holds its output.
+      assert.ok(r.timedOut || r.code === 0, JSON.stringify(r));
+      await sleep(500);
+      assert.deepEqual(sleepsFor(n), [], `a sleep ${n} is still running`);
+    });
 });
 
 describe("arguments", () => {
-  const base = ["--worktree", "w", "--evidence-dir", "e", "--app-pid", "4242", "--app-url", "http://127.0.0.1:3100"];
-  test("the app's pid is required and a number; the query timeout is seconds, 60 unless given", () => {
-    assert.match(parseArgs(base.filter((a, i) => i !== 4 && i !== 5).concat("--runner", "node-test")).error, /--app-pid is required/);
-    assert.match(parseArgs(base.map((a) => (a === "4242" ? "app" : a)).concat("--runner", "node-test")).error, /--app-pid must be the app's process id/);
-    assert.equal(parseArgs([...base, "--runner", "node-test"]).opts.appPid, 4242);
+  const base = ["--worktree", "w", "--evidence-dir", "e", "--app-url", "http://127.0.0.1:3100"];
+  test("there's no --app-pid (the process listening on the app's port is found); the query timeout is seconds, 60 unless given", () => {
+    assert.match(parseArgs([...base, "--runner", "node-test", "--app-pid", "4242"]).error, /Unknown argument "--app-pid"/);
     assert.equal(parseArgs([...base, "--runner", "node-test"]).opts.queryTimeout, 60);
     assert.equal(parseArgs([...base, "--runner", "node-test", "--query-timeout", "2"]).opts.queryTimeout, 2);
     for (const bad of ["0", "1.5", "x", "3601"]) assert.match(parseArgs([...base, "--runner", "node-test", "--query-timeout", bad]).error, /--query-timeout must be/);
@@ -366,7 +472,7 @@ describe("arguments", () => {
     assert.match(parseArgs([...base, "--command", "x {file}"]).error, /\{report\}/);
     assert.match(parseArgs([...base, "--command", "x '{file}' {report}"]).error, /don't quote/);
     assert.match(parseArgs(["--worktree", "w", "--evidence-dir", "e", "--runner", "node-test"]).error, /--app-url is required/);
-    assert.match(parseArgs([...base.slice(0, 6), "--app-url", "localhost:3100", "--runner", "node-test"]).error, /http\(s\) URL/);
+    assert.match(parseArgs([...base.slice(0, 4), "--app-url", "localhost:3100", "--runner", "node-test"]).error, /http\(s\) URL/);
     assert.match(parseArgs([...base, "--runner", "node-test", "--pr", "x"]).error, /PR number/);
     assert.equal(parseArgs([...base, "--runner", "node-test", "--pr", "12"]).opts.pr, 12);
     assert.match(parseArgs([...base, "--runner", "node-test", "--page-url", "http://x"]).error, /https URL/);
@@ -528,8 +634,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     commitAll(wt, message);
     return git(wt, "rev-parse", "HEAD");
   };
-  const reverify = (more = [], { url = app.url, dir = evidence, pid = app.child.pid } = {}) =>
-    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--app-pid", String(pid), "--runner", "node-test", ...more], wt, env);
+  const reverify = (more = [], { url = app.url, dir = evidence } = {}) =>
+    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--runner", "node-test", ...more], wt, env);
   // A copy of the evidence folder, for a run that mustn't touch the real one.
   const copyEvidence = (name) => {
     const dir = path.join(tmp, name);
@@ -652,14 +758,21 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
 
     // C: breaks the web check for AC1.
     sha.C = commit("rename the heading again", { "src/app.mjs": appText().replace("<h2>Refunds issued</h2>", "<h2>Refunds made</h2>") });
-    // First with the app still running B's code: refused before anything runs.
+    // First with the app still running B's code, and an unrelated process
+    // started since the commit (it isn't the one listening): refused before
+    // anything runs.
     const report = path.join(wt, "acceptance", ".results", "report.json");
+    await sleep(1100);
+    const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { windowsHide: true });
+    started.push(unrelated);
     runs.beforeStale = snapshot(evidence);
     runs.reportBeforeStale = fs.readFileSync(report);
     runs.staleApp = reverify();
+    runs.stalePid = app.child.pid;
     runs.afterStale = snapshot(evidence);
     runs.reportAfterStale = fs.readFileSync(report);
-    runs.deadPid = reverify([], { pid: spawnSync(process.execPath, ["-e", "0"]).pid });
+    await stopChild(unrelated);
+    runs.notLocal = reverify([], { url: app.url.replace("127.0.0.1", "app.test") });
     await restartApp();
     runs.C = reverify();
     runs.dataC = read();
@@ -849,9 +962,9 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.match(runs.D.stderr, /Library: from .*library-d\.json; it ran at \w{7}, which is HEAD\./);
   });
 
-  test("nothing answers at --app-url: refused, nothing run, nothing written", () => {
+  test("nothing at --app-url: refused, nothing run, nothing written", () => {
     assert.equal(runs.deadApp.status, 1, runs.deadApp.stderr);
-    assert.match(runs.deadApp.stderr, /Not re-verified, nothing written: nothing answers at http:\/\/127\.0\.0\.1:9/);
+    assert.match(runs.deadApp.stderr, /Not re-verified, nothing written: nothing is listening on port 9 \(http:\/\/127\.0\.0\.1:9\)/);
     assert.equal(runs.deadApp.stdout, "");
     assert.deepEqual(runs.afterDead, runs.before);
     assert.ok(runs.reportAfterDead.equals(runs.reportBefore), "the acceptance cases ran");
@@ -893,15 +1006,18 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.ok(runs.shotsB[1].equals(runs.shotsA[1]), "ac5.png changed");
     for (const id of ["AC1", "AC5"]) assert.equal(item(runs.dataB, id).evidence.find((e) => e.type === "screenshot").takenAt, sha.A, id);
   });
-  test("C, with the app still running the code from before C: refused before anything runs, nothing written", () => {
+  test("C, with the app still running the code from before C (and another process started since): refused before anything runs, naming the app's process", () => {
     assert.equal(runs.staleApp.status, 1, runs.staleApp.stdout + runs.staleApp.stderr);
-    assert.match(runs.staleApp.stderr, /Not re-verified, nothing written: the app at http:\/\/127\.0\.0\.1:\d+ \(pid \d+\) was started before the latest commit; restart it from the worktree, then re-verify/);
+    assert.match(
+      runs.staleApp.stderr,
+      new RegExp(`Not re-verified, nothing written: the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.stalePid}\\) was started before the latest commit; restart it from the worktree, then re-verify`),
+    );
     assert.deepEqual(runs.afterStale, runs.beforeStale);
     assert.ok(runs.reportAfterStale.equals(runs.reportBeforeStale), "the acceptance cases ran");
   });
-  test("an app pid that isn't running: refused", () => {
-    assert.equal(runs.deadPid.status, 1, runs.deadPid.stderr);
-    assert.match(runs.deadPid.stderr, /\(pid \d+\) isn't running, or its start time can't be read/);
+  test("an app URL that isn't this machine's: refused", () => {
+    assert.equal(runs.notLocal.status, 1, runs.notLocal.stderr);
+    assert.match(runs.notLocal.stderr, /--app-url must be the ticket's app on this machine \(localhost, 127\.0\.0\.1 or \[::1\]\), not app\.test/);
   });
   test("C: the screenshot the failing test no longer takes doesn't stop it (the file already there stands)", () => {
     assert.equal(runs.C.status, 0, runs.C.stderr);

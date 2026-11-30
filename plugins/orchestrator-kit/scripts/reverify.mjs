@@ -5,8 +5,7 @@
 // check again what a script can, and rebuild the evidence at the new HEAD,
 // without sending the verifier back for what doesn't need it.
 //
-//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir>
-//       --app-url <url> --app-pid <pid>
+//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
 //       (--runner node-test | --command '<template>')
 //       [--library <library.json>] [--decisions <decisions.tsv>]
 //       [--pr <number>] [--page-url <url>] [--query-timeout <seconds>]
@@ -24,17 +23,22 @@
 //   - a screenshot or file the draft names isn't in the evidence folder
 //     (re-verifying takes no new screenshots: a draft entry's `from` is
 //     ignored, and the file already there stands, with its takenAt);
-//   - the app isn't the one to check: nothing answers at --app-url, or the
-//     process --app-pid (the ticket's dev server, whose PID the verification
-//     guide has the orchestrator keep when it starts it) isn't running, its
-//     start time can't be read, or it started before HEAD last moved in the
-//     worktree. An app started before the latest commit may still be running
-//     the old code, and would pass it as the new. HEAD last moved at the time
-//     of the worktree's newest HEAD reflog entry (`git reflog -1 --date=unix`,
-//     to the second; not the commit's date, which a pull or cherry-pick can
-//     leave in the past), and the app must have started in a later second.
-//     The start time comes from `ps -o lstart= -p <pid>` (macOS, Linux), or
-//     on Windows from Win32_Process's CreationDate through powershell.exe;
+//   - the app isn't one to trust with the new commit. An app started before
+//     the latest commit may still run the old code, and would pass it as the
+//     new. So --app-url must be on this machine (localhost, 127.0.0.1 or
+//     [::1]); exactly one process must be listening on its port (none, or
+//     more than one, is refused); that process's start time must be
+//     readable; and it must have started in a later second than HEAD last
+//     moved in the worktree. HEAD last moved at the time of the worktree's
+//     newest HEAD reflog entry (`git reflog -1 --date=unix`, to the second;
+//     not the commit's date, which a pull or cherry-pick can leave in the
+//     past). The listener comes from Get-NetTCPConnection through
+//     powershell.exe on Windows, and from `lsof -nP -iTCP:<port>
+//     -sTCP:LISTEN -t` elsewhere (`ss -ltnp` on a Linux without lsof); its
+//     start time from Win32_Process's CreationDate on Windows, and from
+//     `ps -o lstart= -p <pid>` elsewhere. The message names the process and
+//     its pid, so a proxy in front of the app (Docker's, say) is
+//     recognisable. Then the app must answer HTTP at --app-url;
 //   - Playwright isn't installed, or there's no shell for the queries.
 // It also stops with nothing written when none of the ticket's acceptance
 // cases ran at all, when changed-cases can't run or prove-tests can't start,
@@ -60,9 +64,14 @@
 //   - prove-tests (--runner or --command) and changed-cases (with --evidence,
 //     so the reasons already written carry over), against origin/<base>, or
 //     <base> when there is no origin/<base>.
-// Whatever runs out of time is stopped with everything it started (on
-// Windows `taskkill /T /F`; elsewhere its own process group is killed), and
-// so is whatever is running when this command is interrupted.
+// Whatever runs out of time is stopped with everything it started, and so is
+// whatever is running when this command is interrupted. On macOS and Linux
+// that is its own process group. On Windows a query's sh first notes its
+// MSYS pid, and its MSYS process group is killed through MSYS's own `kill`
+// (Windows' parent links don't reach a shell's children once their parent
+// has exited or exec'd); then every process below the run's own, found by
+// walking Win32_Process's parent ids, is stopped with `taskkill /F`, deepest
+// first, unless the run has already exited (its pid may be another's by then).
 //
 // Then it rebuilds evidence.json through the evidence build (planBuild and
 // writeBuild in evidence-build.mjs), so every refusal of
@@ -103,7 +112,7 @@ import { KINDS, meetsExpect, needsVerifier, prReadiness, readEvidence, validateE
 import { excerptOf, readReport, ReportError, resultsForFile } from "./test-report.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> --app-pid <pid>
+export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url>
            (--runner node-test | --command '<template with {file} and {report}>')
            [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]
            [--query-timeout <seconds>]`;
@@ -381,14 +390,70 @@ export function headMovedAt(worktree) {
   return r.ok && m ? Number(m[1]) : null;
 }
 
-// Why the app process can't be trusted to run HEAD's code, or null. The
-// reflog is to the second, so the app must have started in a later second.
-export function appProblem({ pid, url, started, moved }) {
-  const app = `the app at ${url} (pid ${pid})`;
-  if (moved === null) return `can't tell when HEAD last moved in the worktree (no HEAD reflog), so can't tell whether ${app} runs the latest commit`;
-  if (started === null) return `${app} isn't running, or its start time can't be read: start the ticket's app from the worktree, then re-verify with its pid`;
-  if (Math.floor(started.getTime() / 1000) <= moved)
-    return `${app} was started before the latest commit; restart it from the worktree, then re-verify`;
+// The names this machine goes by in a URL.
+const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+// The TCP port an http(s) URL names.
+const portOf = (url) => Number(url.port || (url.protocol === "https:" ? 443 : 80));
+
+// The processes listening on TCP `port` on this machine:
+// { listeners: [{ pid, name, started }] } (started: a Date, or null when it
+// can't be read), or { error } when that can't be found out. Windows:
+// Get-NetTCPConnection through powershell.exe; elsewhere lsof, or ss on a
+// Linux without lsof.
+export function listenersOn(port) {
+  if (process.platform === "win32") {
+    const cmd = `$c = Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue; foreach ($id in @($c | Select-Object -ExpandProperty OwningProcess -Unique)) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$id + [char]9 + $n + [char]9 + $t }`;
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: 60000 });
+    if (r.status !== 0) return { error: `Get-NetTCPConnection failed: ${firstLine(r.stderr) || r.error?.message || `exit ${r.status}`}` };
+    const listeners = r.stdout
+      .split(/\r?\n/)
+      .filter((l) => l.trim())
+      .map((l) => {
+        const [pid, name, t] = l.split("\t");
+        const ms = Date.parse(t);
+        return { pid: Number(pid), name: name || "(unknown)", started: t && !Number.isNaN(ms) ? new Date(ms) : null };
+      });
+    return { listeners };
+  }
+  let pids;
+  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8", timeout: 60000 });
+  if (!lsof.error && (lsof.status === 0 || (lsof.status === 1 && !lsof.stdout.trim() && !lsof.stderr.trim()))) pids = lsof.stdout.split(/\s+/).filter(Boolean).map(Number);
+  else {
+    const ss = spawnSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8", timeout: 60000 });
+    if (ss.error || ss.status !== 0) return { error: "neither lsof nor ss could list the processes listening on it" };
+    pids = [...ss.stdout.matchAll(/pid=(\d+)/g)].map((m) => Number(m[1]));
+  }
+  const listeners = [...new Set(pids)].map((pid) => {
+    const comm = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 30000 });
+    return { pid, name: comm.status === 0 && comm.stdout.trim() ? path.basename(comm.stdout.trim()) : "(unknown)", started: processStart(pid) };
+  });
+  return { listeners };
+}
+
+// Why the app at `url` can't be trusted to run HEAD's code, or null. It
+// must be on this machine, exactly one process must be listening on its
+// port, and that process must have started in a later second than HEAD
+// last moved (`moved`, unix seconds; the reflog is to the second).
+// `found` is listenersOn's answer for the port.
+export function appProblem({ url, found, moved }) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return `${url} isn't a URL`;
+  }
+  if (!LOCAL_HOSTS.includes(u.hostname))
+    return `--app-url must be the ticket's app on this machine (localhost, 127.0.0.1 or [::1]), not ${u.hostname}: re-verifying checks that the app listening there started after the latest commit`;
+  const port = portOf(u);
+  if (found.error) return `can't tell which process is listening on port ${port} (${found.error}), so can't tell whether the app at ${url} runs the latest commit`;
+  const named = (l) => `${l.name}, pid ${l.pid}`;
+  if (!found.listeners.length) return `nothing is listening on port ${port} (${url}): start the ticket's app from the worktree, then re-verify`;
+  if (found.listeners.length > 1)
+    return `more than one process is listening on port ${port} (${found.listeners.map(named).join("; ")}), so it isn't clear which runs the app at ${url}: stop the others, restart the app from the worktree, then re-verify`;
+  const [app] = found.listeners;
+  if (moved === null) return `can't tell when HEAD last moved in the worktree (no HEAD reflog), so can't tell whether the app at ${url} (${named(app)}) runs the latest commit`;
+  if (app.started === null) return `can't read when the process listening on port ${port} (${named(app)}) started, so can't tell whether it runs the latest commit`;
+  if (Math.floor(app.started.getTime() / 1000) <= moved) return `the app at ${url} (${named(app)}) was started before the latest commit; restart it from the worktree, then re-verify`;
   return null;
 }
 
@@ -408,19 +473,75 @@ export function findShell() {
   return null;
 }
 
-// Stops process `pid` and everything it started: taskkill /T on Windows; on
-// macOS and Linux its process group (it was started as a group's leader).
-export function killTree(pid) {
-  if (!pid) return;
-  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-  else
+// Every process on this Windows machine: [{ pid, ppid, created }] (created
+// in ms), from one Win32_Process listing.
+function windowsProcesses() {
+  const cmd =
+    "Get-CimInstance Win32_Process | ForEach-Object { $t = ''; if ($_.CreationDate) { $t = $_.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$_.ProcessId + [char]9 + [string]$_.ParentProcessId + [char]9 + $t }";
+  const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: 60000 });
+  return String(r.stdout ?? "")
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => {
+      const [pid, ppid, t] = l.split("\t");
+      return { pid: Number(pid), ppid: Number(ppid), created: Date.parse(t) || 0 };
+    });
+}
+
+// `root` and the processes below it, deepest first, from a listing of every
+// process. A process counts as a child only when it was created after its
+// parent, so a parent's pid that Windows has since given to another process
+// doesn't pull that process's children in.
+export function descendants(root, processes) {
+  const byPid = new Map(processes.map((p) => [p.pid, p]));
+  const order = [root];
+  const seen = new Set([root]);
+  for (let i = 0; i < order.length; i++) {
+    const parent = byPid.get(order[i]);
+    for (const p of processes)
+      if (p.ppid === order[i] && !seen.has(p.pid) && (!parent || p.created >= parent.created)) {
+        seen.add(p.pid);
+        order.push(p.pid);
+      }
+  }
+  return order.reverse();
+}
+
+// Stops a run started by runTree and everything it started. `run` is
+// { pid, exited, msys }: msys ({ shell, pidFile }) when the run is Git for
+// Windows' sh, which wrote its own MSYS pid to pidFile.
+//   - Windows, msys: its MSYS process group, from MSYS's own kill. MSYS
+//     keeps that group when Windows' parent links are already broken (a
+//     command whose shell has exited or exec'd), and after the shell itself
+//     has ended.
+//   - Windows: each process below the run's, deepest first (taskkill /F),
+//     but only while the run hasn't exited: after that its pid may be
+//     another process's.
+//   - macOS, Linux: its process group (it was started as the group's
+//     leader); a group's id isn't given out again while the group has a
+//     member.
+export function killTree(run) {
+  if (!run?.pid) return;
+  if (process.platform !== "win32") {
     try {
-      process.kill(-pid, "SIGKILL");
+      process.kill(-run.pid, "SIGKILL");
     } catch {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {}
+      if (!run.exited)
+        try {
+          process.kill(run.pid, "SIGKILL");
+        } catch {}
     }
+    return;
+  }
+  if (run.msys) {
+    let group = "";
+    try {
+      group = fs.readFileSync(run.msys.pidFile, "utf8").trim();
+    } catch {}
+    if (/^[1-9]\d*$/.test(group)) spawnSync(run.msys.shell, ["-c", `kill -KILL -- -${group}`], { windowsHide: true, stdio: "ignore", timeout: 30000 });
+  }
+  if (!run.exited)
+    for (const pid of descendants(run.pid, windowsProcesses())) spawnSync("taskkill", ["/PID", String(pid), "/F"], { windowsHide: true, stdio: "ignore", timeout: 30000 });
 }
 
 // What's running now, so an interruption of the command stops it too.
@@ -428,15 +549,16 @@ const running = new Set();
 function stopOnSignals() {
   for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]])
     process.on(signal, () => {
-      for (const pid of running) killTree(pid);
+      for (const run of running) killTree(run);
       process.exit(code);
     });
 }
 
 // Runs `command` with `args` and waits for it: { status, stdout, stderr,
 // timedOut, error }. Past `timeoutMs` it is stopped with everything it
-// started (a shell's children too), and waited for at most 5 more seconds.
-export function runTree(command, args, { cwd, env = childEnv, timeoutMs, shell = false }) {
+// started (a shell's children too; see killTree), and waited for at most 5
+// more seconds. `msys`: see killTree.
+export function runTree(command, args, { cwd, env = childEnv, timeoutMs, shell = false, msys = null }) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -444,12 +566,14 @@ export function runTree(command, args, { cwd, env = childEnv, timeoutMs, shell =
     } catch (error) {
       return resolve({ status: null, stdout: "", stderr: "", timedOut: false, error });
     }
+    const run = { pid: child.pid, exited: false, msys };
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let done = false;
     let grace = null;
-    if (child.pid) running.add(child.pid);
+    if (run.pid) running.add(run);
+    child.on("exit", () => (run.exited = true));
     child.stdout.setEncoding("utf8").on("data", (c) => (stdout += c));
     child.stderr.setEncoding("utf8").on("data", (c) => (stderr += c));
     const finish = (r) => {
@@ -457,12 +581,12 @@ export function runTree(command, args, { cwd, env = childEnv, timeoutMs, shell =
       done = true;
       clearTimeout(timer);
       clearTimeout(grace);
-      running.delete(child.pid);
+      running.delete(run);
       resolve({ stdout, stderr, timedOut, ...r });
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      killTree(child.pid);
+      killTree(run);
       // Something holding its output open past the kill: don't wait for it.
       grace = setTimeout(() => {
         child.stdout.destroy();
@@ -475,8 +599,27 @@ export function runTree(command, args, { cwd, env = childEnv, timeoutMs, shell =
   });
 }
 
-async function runQuery(shell, command, cwd, seconds) {
-  const r = await runTree(shell, ["-c", command], { cwd, timeoutMs: seconds * 1000 });
+// Runs a query's `command` with `sh -c`, at most `seconds`. On Windows the
+// shell first writes its MSYS pid (its process group's id) to a file, then
+// runs the command exactly as `sh -c` would (passed through the
+// environment, so nothing in it is re-quoted), so a timeout can stop the
+// whole group.
+export async function runQuery(shell, command, cwd, seconds) {
+  let r;
+  if (process.platform === "win32") {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-query-"));
+    const pidFile = path.join(dir, "group");
+    try {
+      r = await runTree(shell, ["-c", 'printf %s "$$" > "$OKIT_GROUP_FILE"; exec sh -c "$OKIT_QUERY"'], {
+        cwd,
+        env: { ...childEnv, OKIT_GROUP_FILE: pidFile, OKIT_QUERY: command },
+        timeoutMs: seconds * 1000,
+        msys: { shell, pidFile },
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  } else r = await runTree(shell, ["-c", command], { cwd, timeoutMs: seconds * 1000 });
   return { output: String(r.stdout ?? "").trim(), code: r.status, timedOut: r.timedOut, seconds, stderr: `${r.stderr ?? ""}${r.error ? r.error.message : ""}` };
 }
 
@@ -555,7 +698,6 @@ export function parseArgs(argv) {
     "--worktree": "worktree",
     "--evidence-dir": "evidenceDir",
     "--app-url": "appUrl",
-    "--app-pid": "appPid",
     "--runner": "runner",
     "--command": "command",
     "--library": "library",
@@ -572,7 +714,7 @@ export function parseArgs(argv) {
     if (i + 1 >= argv.length || !argv[i + 1]) return { error: `${argv[i]} needs a value.` };
     opts[k] = argv[++i];
   }
-  for (const k of ["worktree", "evidenceDir", "appUrl", "appPid"]) if (!opts[k]) return { error: `--${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)} is required.` };
+  for (const k of ["worktree", "evidenceDir", "appUrl"]) if (!opts[k]) return { error: `--${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)} is required.` };
   const isUrl = (u, protocols) => {
     try {
       return protocols.includes(new URL(u).protocol);
@@ -581,8 +723,6 @@ export function parseArgs(argv) {
     }
   };
   if (!isUrl(opts.appUrl, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${opts.appUrl}".` };
-  if (!/^[1-9]\d*$/.test(opts.appPid)) return { error: `--app-pid must be the app's process id, not "${opts.appPid}".` };
-  opts.appPid = Number(opts.appPid);
   if (!!opts.runner === !!opts.command) return { error: "Give one of --runner node-test or --command '<template>'." };
   if (opts.runner && opts.runner !== "node-test") return { error: `--runner must be node-test, not "${opts.runner}" (use --command for vitest or jest).` };
   // prove-tests's rules for the template, so both runs take the same one.
@@ -644,8 +784,13 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   const baseRef = [`origin/${old.base}`, old.base].find((ref) => git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], worktree).ok);
   if (!baseRef) throw new Refused(`neither origin/${old.base} nor ${old.base} is a branch git knows in ${worktree}`);
 
-  // The app: running the latest commit's code, and answering.
-  const stale = appProblem({ pid: opts.appPid, url: opts.appUrl, started: processStart(opts.appPid), moved: headMovedAt(worktree) });
+  // The app: on this machine, started after the latest commit, and answering.
+  let appUrl = null;
+  try {
+    appUrl = new URL(opts.appUrl);
+  } catch {}
+  const found = appUrl && LOCAL_HOSTS.includes(appUrl.hostname) ? listenersOn(portOf(appUrl)) : { listeners: [] };
+  const stale = appProblem({ url: opts.appUrl, found, moved: headMovedAt(worktree) });
   if (stale) throw new Refused(stale);
   if (!(await answers(opts.appUrl))) throw new Refused(`nothing answers at ${opts.appUrl}: start the ticket's app (as the verification guide says), then run this again`);
 

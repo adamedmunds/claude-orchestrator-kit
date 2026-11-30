@@ -607,7 +607,7 @@ describe("proof pages: local or published, per repo", () => {
     const m = /`(orchestrator-kit-reverify) --worktree '[^`]*--runner 'node-test'`/.exec(rv);
     assert.ok(m, "no reverify command line");
     assert.ok(fs.existsSync(path.join(plugin, "bin", m[1])));
-    assert.match(m[0], /--app-pid '/);
+    assert.match(rv, /Restart the ticket's app from the worktree after every new commit/);
     for (const part of [
       "**Needs the verifier:**",
       "**Needs the owner:**",
