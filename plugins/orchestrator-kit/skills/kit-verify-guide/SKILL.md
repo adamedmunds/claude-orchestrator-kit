@@ -22,7 +22,7 @@ It is the only place the repo's verification facts are kept: how to start the lo
 ## Steps
 
 1. **Find the guide.** It is `.claude/skills/verify-app/SKILL.md` in the main checkout (`git rev-parse --git-common-dir` tells you where that is from a worktree).
-   - Missing: run `orchestrator-kit-init --guide-only` from the main checkout. It copies only the guide template's missing files and writes nothing else. Never run the full `orchestrator-kit-init` from this skill; if the repo isn't set up for the kit at all, point the user at `/kit-init` and stop (`PROOF RUN: NOT RUN (the repo isn't set up for the kit)`).
+   - Missing: run `orchestrator-kit-init '--guide-only'` from the main checkout, from the Bash tool with each argument in single quotes, never from PowerShell (there the kit's commands go through a `.cmd` file, and cmd runs any `&` or `|` in an argument as a command). It copies only the guide template's missing files and writes nothing else. Never run the full `orchestrator-kit-init` from this skill; if the repo isn't set up for the kit at all, point the user at `/kit-init` and stop (`PROOF RUN: NOT RUN (the repo isn't set up for the kit)`).
    - Already filled in (no `<fill in>` lines left): this is upkeep, not creation. Point the user at `/kit-maintain-guide` and stop with `PROOF RUN: NOT RUN (the guide is already filled in; use /kit-maintain-guide)`, unless they asked to write it again from scratch.
 
 2. **Interview the repo, not the user.** Answer these by reading the repo, and ask the user only what it can't show:

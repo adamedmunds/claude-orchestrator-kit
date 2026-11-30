@@ -5,7 +5,7 @@ description: Sets up the current git repo for the orchestrator kit. Asks whether
 
 # Orchestrator kit: repo setup
 
-Set up the repo the session is in for the orchestrator kit. The kit's commands are on the PATH in Bash and PowerShell: `orchestrator-kit-init` and `orchestrator-kit-doctor` (the same as `node <plugin folder>/scripts/kit-init.mjs` and `.../doctor.mjs`).
+Set up the repo the session is in for the orchestrator kit. The kit's commands are on the PATH: `orchestrator-kit-init` and `orchestrator-kit-doctor` (the same as `node <plugin folder>/scripts/kit-init.mjs` and `.../doctor.mjs`). Run the kit's commands from the Bash tool, with each argument in single quotes, never from PowerShell: there they go through a `.cmd` file, and cmd runs any `&` or `|` in an argument as a separate command.
 
 **Never edit `CLAUDE.md` or `CLAUDE.local.md`**, anywhere in the repo, not even to add a line pointing at the kit. They shape every Claude session in the repo, not just the kit's. Read them; never write them. The kit's workflow facts go in its own project file instead.
 

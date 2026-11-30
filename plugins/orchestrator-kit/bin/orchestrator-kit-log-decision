@@ -1,0 +1,6 @@
+#!/bin/sh
+# Appends one row to a decision log (scripts/log-decision.mjs):
+#   orchestrator-kit-log-decision <logfile> <phase> <decision> <why> <principle> <evidence> <result>
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-log-decision.cmd instead.
+exec node "$(dirname "$0")/../scripts/log-decision.mjs" "$@"

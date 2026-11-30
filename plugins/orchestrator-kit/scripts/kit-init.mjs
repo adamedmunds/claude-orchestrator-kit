@@ -28,7 +28,7 @@
 // used (after a backup); a usable file is never replaced. JSON files
 // (settings, package.json) are merged in place, keeping their formatting.
 // A file it changes that git can't restore is backed up first
-// (<file>.bak-<timestamp>). Anything it would read or merge is checked
+// (in <git dir>/orchestrator-kit-backups/<timestamp>/, which git never shows). Anything it would read or merge is checked
 // first, so a problem stops it before it writes anything. It stops in a repo
 // that still has the old per-repo kit, never writes through a symlink or
 // junction, and never writes CLAUDE.md or CLAUDE.local.md (see writeFile).
@@ -49,6 +49,8 @@ import {
   readJsonFile,
   readTextFile,
   safeWrite,
+  timestamp,
+  WriteError,
 } from "./kit-lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -152,38 +154,52 @@ export function watchMode(cmd) {
   if (/\bvitest\b/.test(cmd) && !/\bvitest\s+(run|bench)\b|--run\b/.test(cmd)) return "vitest watches unless run as `vitest run`";
   return null;
 }
+// Why a test script must never be the verify gate, or null: it changes
+// files (updates snapshots), opens a UI, collects coverage, or watches.
+export function skipReason(cmd) {
+  const m = /(?:^|\s)(-u|--update|--updateSnapshot|--ui|--coverage)(?=[\s=]|$)/.exec(cmd);
+  if (m)
+    return {
+      "--ui": "it opens a UI (--ui)",
+      "--coverage": "it collects coverage (--coverage), which is slow and can fail on thresholds",
+    }[m[1]] ?? `it updates snapshots (${m[1]}), so a failing test would rewrite its expectation and pass`;
+  return watchMode(cmd);
+}
 const NPM_STUB = /no test specified/;
 const isTestLike = (name) => name === "test" || name.startsWith("test:") || name === "check";
 
 // The steps for scripts/verify.mjs from the repo's npm scripts:
 //   { steps, unused: [test-like scripts not used], skipped: [{ name, why }] }
+// Tests: `test`, else `test:ci`, else `test:unit`, else every other test:*
+// script (not e2e-like ones); never one that skipReason rules out.
 export function verifySteps(root, pkg) {
   const s = isObject(pkg?.scripts) ? pkg.scripts : {};
   const deps = { ...(pkg?.dependencies ?? {}), ...(pkg?.devDependencies ?? {}) };
   const steps = [];
   const skipped = [];
-  const usable = (name) => {
-    if (typeof s[name] !== "string") return false;
-    if (name === "test" && NPM_STUB.test(s[name])) return skipped.push({ name, why: "it's npm's placeholder" }) && false;
-    const why = watchMode(s[name]);
-    if (why) return skipped.push({ name, why }) && false;
-    return true;
-  };
+  const subTests = Object.keys(s).filter((n) => n.startsWith("test:")).sort();
+  // Every test-like script is judged, so each one ruled out is listed.
+  const ok = new Set();
+  for (const name of ["test", ...subTests, "check"]) {
+    if (typeof s[name] !== "string") continue;
+    const why = name === "test" && NPM_STUB.test(s[name]) ? "it's npm's placeholder" : skipReason(s[name]);
+    if (why) skipped.push({ name, why });
+    else ok.add(name);
+  }
   const run = (name) => (name === "test" ? "npm test" : `npm run ${name}`);
   const used = new Set();
-  const subTests = Object.keys(s).filter((n) => n.startsWith("test:")).sort();
-  if (usable("test")) {
+  if (ok.has("test")) {
     steps.push({ name: "unit tests", cmd: "npm test", limit: 240 });
     used.add("test");
   } else {
-    const ok = subTests.filter(usable);
-    const pick = ok.includes("test:unit") ? ["test:unit"] : ok.filter((n) => !/e2e|playwright|cypress|integration/.test(n));
-    for (const n of pick) {
+    const usable = subTests.filter((n) => ok.has(n));
+    const pick = ["test:ci", "test:unit"].find((n) => ok.has(n));
+    for (const n of pick ? [pick] : usable.filter((x) => !/e2e|playwright|cypress|integration/.test(x))) {
       steps.push({ name: n, cmd: run(n), limit: 240 });
       used.add(n);
     }
   }
-  if (usable("check")) {
+  if (ok.has("check")) {
     steps.push({ name: "check", cmd: run("check"), limit: 180 });
     used.add("check");
   }
@@ -469,11 +485,24 @@ function main() {
       spawnSync("git", ["diff", "--quiet", "HEAD", "--", rel], { cwd: root }).status === 0
     );
   };
+  // Backups go in the git folder, where git never shows them (a copy of
+  // settings.local.json can hold tokens): one folder per run,
+  // <git common dir>/orchestrator-kit-backups/<timestamp>/<repo path>.
+  let backupRun = null;
+  const backupPath = (file) => {
+    if (!backupRun) {
+      const base = path.join(path.resolve(commonDir), "orchestrator-kit-backups", timestamp());
+      backupRun = base;
+      for (let i = 2; fs.existsSync(backupRun); i++) backupRun = `${base}-${i}`;
+    }
+    const rel = path.relative(root, file);
+    return path.join(backupRun, rel.startsWith("..") || path.isAbsolute(rel) ? path.join("_outside", path.basename(file)) : rel);
+  };
   // Writes `rel`; returns a note about the backup, if one was made.
   const put = (rel, content) => {
     if (dryRun) return "";
     const file = path.resolve(root, rel);
-    const saved = writeFile(file, content, { backup: !restorable(file), stopAt: root });
+    const saved = writeFile(file, content, { backupTo: restorable(file) ? null : backupPath(file), stopAt: root });
     return saved ? `; old file kept as ${path.relative(root, saved).split(path.sep).join("/")}` : "";
   };
 
@@ -485,7 +514,7 @@ function main() {
   else {
     put(CONFIG_REL, configText);
     did("wrote", CONFIG_REL, `protectedBranches: ${protectedBranches.join(", ")}${branches.source ? ` (default branch from ${branches.source})` : ""}`);
-    if (!branches.branch) warnings.push("Couldn't tell the default branch (detached HEAD, no origin/HEAD), so protectedBranches is [\"main\"]. Check it.");
+    if (branches.warning) warnings.push(branches.branch ? branches.warning : `${branches.warning} For now it's ["main"].`);
   }
 
   // The project file.
@@ -618,7 +647,7 @@ if (invoked) {
     process.exitCode = main();
   } catch (e) {
     console.error(
-      e instanceof ForbiddenWrite || e instanceof LinkError ? `${e.message} Stopped part way; check git status.` : `orchestrator-kit-init failed: ${e?.stack ?? e}`,
+      e instanceof ForbiddenWrite || e instanceof LinkError || e instanceof WriteError ? `${e.message} Stopped part way; check git status.` : `orchestrator-kit-init failed: ${e?.stack ?? e}`,
     );
     process.exitCode = 1;
   }

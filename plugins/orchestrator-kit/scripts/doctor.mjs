@@ -116,8 +116,17 @@ try {
 
 if (!config) warn("Protected branches", ...NEEDS_CONFIG);
 else {
+  // The same choice kit-init makes. The current branch is only a guess (it
+  // could be a feature branch), so it's never a pass.
   const def = defaultBranch(root);
-  if (!def.branch) warn("Protected branches", "couldn't tell the default branch (detached HEAD, no origin/HEAD)", "check protectedBranches in .claude/orchestrator-kit.json by hand");
+  if (!def.branch || def.guessed)
+    warn(
+      "Protected branches",
+      def.branch
+        ? `couldn't find the default branch (no origin/HEAD, no main or master); the current branch is ${def.branch}, and protectedBranches is ${JSON.stringify(config.protectedBranches)}`
+        : "couldn't tell the default branch (detached HEAD, no origin/HEAD, no main or master)",
+      "check protectedBranches in .claude/orchestrator-kit.json by hand: the first one is the branch tickets build on",
+    );
   else if (!config.protectedBranches.includes(def.branch))
     warn(
       "Protected branches",
@@ -143,8 +152,9 @@ function fenceStep(open, line) {
   if (m && m[1][0] === open.ch && m[1].length >= open.n) return { open: null, isFence: true };
   return { open, isFence: false };
 }
-// Sections by heading (## and ###): { heading: [lines] }. A heading inside a
-// code fence is part of the section, not a heading.
+// Sections by heading (## and ###): { heading: [[lines], ...] }, one entry
+// per copy of a heading. A heading inside a code fence is part of the
+// section, not a heading.
 function sections(text) {
   const out = {};
   let cur = null;
@@ -153,35 +163,45 @@ function sections(text) {
     const inFence = !!open;
     ({ open } = fenceStep(open, line));
     const m = !inFence && !open && /^#{2,3}\s+(.+?)\s*$/.exec(line);
-    if (m) out[(cur = m[1])] = [];
-    else if (cur) out[cur].push(line);
+    if (m) (out[m[1]] ??= []).push((cur = []));
+    else if (cur) cur.push(line);
   }
   return out;
 }
 // The template's headings that hold a placeholder, checked in `text`. A
 // heading is filled in when it has a line that isn't the template's own
 // text, with no placeholder, TODO or TBD left. (Parameters like <worktree>
-// or <port> are fine: one word, no spaces.) { missing, unfilled, mine }
+// or <port> are fine: one word, no spaces.) Every copy of a heading must be
+// filled in, since an agent may read any of them, and a heading that
+// appears more than once is reported too (each fact in one place).
+// { missing, unfilled, duplicated, mine }
 const PLACEHOLDER = /<fill[^>]*>|<[^<>\s][^<>\n]*\s[^<>\n]*>|\bTODO\b|\bTBD\b/;
 function unfilledHeadings(templateText, text, placeholder = PLACEHOLDER) {
   const template = sections(templateText);
   const mine = sections(text);
   const missing = [];
   const unfilled = [];
-  for (const [heading, lines] of Object.entries(template)) {
+  const duplicated = [];
+  for (const [heading, [lines]] of Object.entries(template)) {
     if (!lines.some((l) => l.includes("<fill in>"))) continue;
     if (!(heading in mine)) {
       missing.push(heading);
       continue;
     }
-    if (!ownLines(lines, mine[heading]).length || mine[heading].some((l) => placeholder.test(l))) unfilled.push(heading);
+    if (mine[heading].length > 1) duplicated.push(heading);
+    const filled = (copy) => ownLines(lines, copy).length > 0 && !copy.some((l) => placeholder.test(l));
+    if (!mine[heading].every(filled)) unfilled.push(heading);
   }
-  return { missing, unfilled, mine };
+  return { missing, unfilled, duplicated, mine };
 }
 // The lines of a section that aren't the template's own text.
 const ownLines = (templateLines, lines) => lines.map((l) => l.trim()).filter((l) => l && !templateLines.some((t) => t.trim() === l));
-const unfilledText = ({ missing, unfilled }) =>
-  [unfilled.length && `not filled in: ${unfilled.join(", ")}`, missing.length && `headings missing: ${missing.join(", ")}`].filter(Boolean);
+const unfilledText = ({ missing, unfilled, duplicated }) =>
+  [
+    unfilled.length && `not filled in: ${unfilled.join(", ")}`,
+    missing.length && `headings missing: ${missing.join(", ")}`,
+    duplicated.length && `headings more than once: ${duplicated.join(", ")} (keep each fact in one place)`,
+  ].filter(Boolean);
 
 // The verification facts the project file used to hold, under these
 // headings; they live in the verification guide now.
@@ -297,9 +317,11 @@ const linkedFiles = (index) =>
     const text = fs.readFileSync(guideFile, "utf8");
     const check = unfilledHeadings(templateText, text, GUIDE_PLACEHOLDER);
     const problems = unfilledText(check);
-    // The health check must say what to run: a URL, or a command.
+    // The health check must say what to run: a URL, or a command (in every
+    // copy of the section, since an agent may read any of them).
     const health = "Health check";
-    if (health in check.mine && !check.unfilled.includes(health) && !namesHealthCheck(ownLines(sections(templateText)[health] ?? [], check.mine[health])))
+    const templateHealth = sections(templateText)[health]?.[0] ?? [];
+    if (health in check.mine && !check.unfilled.includes(health) && !check.mine[health].every((copy) => namesHealthCheck(ownLines(templateHealth, copy))))
       problems.push("the Health check section names no URL or command to run (curl, npm, node, ...)");
     const front = /^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
     if (!front || !/^name:\s*["']?verify-app["']?\s*$/m.test(front[1]))
@@ -369,6 +391,12 @@ const unreadableText = unreadable.map((l) => `${l.file} ${l.error}`).join("; ");
   }
   if (offKeys.length) failed(label, `switched off: ${offKeys.join(", ")}`, "set it to true there, or remove the line");
   else if (unreadable.length) warn(label, `can't tell: ${unreadableText}`, "fix the settings file by hand");
+  else if (!keys.length)
+    warn(
+      label,
+      `${PLUGIN} isn't in enabledPlugins in any settings layer, so the doctor can't confirm it's installed (a --plugin-dir session doesn't list it)`,
+      "check /plugin in Claude Code, and install it from the marketplace if it's missing",
+    );
   else
     pass(
       label,
