@@ -124,17 +124,21 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     }
     return null;
   };
-  // A child process listening on :: (every address) on `port` (0: a free
-  // one): { child, said, port }.
-  const listenEverywhere = async (port) => {
+  // A child process listening on `host` (:: unless given: every address) on
+  // `port` (0: a free one): { child, said, port }. Every one is stopped in
+  // after().
+  const children = [];
+  const listenEverywhere = async (port, host = "::") => {
     const child = spawn(
       process.execPath,
-      ["-e", `const s = require("node:http").createServer((q, r) => r.end("wild")).listen(${port}, "::", () => console.log("up " + s.address().port)).on("error", (e) => { console.log(e.code); process.exit(0); })`],
+      ["-e", `const s = require("node:http").createServer((q, r) => r.end("child")).listen(${port}, "${host}", () => console.log("up " + s.address().port)).on("error", (e) => { console.log(e.code); process.exit(0); })`],
       { windowsHide: true },
     );
+    children.push(child);
     const said = await new Promise((r) => child.stdout.once("data", (c) => r(String(c).trim())));
     return { child, said: said.split(" ")[0], port: Number(said.split(" ")[1]) };
   };
+  const cache2 = {};
   const results = {};
   let run, head, dirtyRun;
   const listenersFile = path.join(tmp, "listeners.json");
@@ -237,6 +241,35 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
       cache.b = resultIn(cacheOut, "cache b");
     }
 
+    // Again, with the first lookup finding both an exact listener (this
+    // process, on 127.0.0.1) and a child on ::. After the first test the
+    // exact one stops and another child binds 127.0.0.1: the second test
+    // must record that child, though the address is one the cached exact
+    // listener had (a wildcard listener there means the lookup is redone).
+    const c2 = await listenEverywhere(0);
+    cache2.said = c2.said;
+    if (c2.said === "up") {
+      const exact = http.createServer((req, res) => res.end("first"));
+      cache2.bound = await new Promise((r) => {
+        exact.once("error", (e) => r(e.code));
+        exact.listen(c2.port, "127.0.0.1", () => r("up"));
+      });
+      if (cache2.bound === "up") {
+        const out2 = path.join(tmp, "cache2-output");
+        const flag2 = path.join(tmp, "cache2-flag");
+        const running = playwright(["--grep", "@CACHE", "--workers", "1", "--output", out2], { CACHE_URL: `http://127.0.0.1:${c2.port}/`, CACHE_FLAG: flag2 });
+        for (let i = 0; i < 600 && !resultIn(out2, "cache a"); i++) await new Promise((r) => setTimeout(r, 100));
+        exact.closeAllConnections();
+        await new Promise((r) => exact.close(r));
+        const next = await listenEverywhere(c2.port, "127.0.0.1");
+        cache2.next = next;
+        fs.writeFileSync(flag2, "go");
+        cache2.run = await running;
+        cache2.a = resultIn(out2, "cache a");
+        cache2.b = resultIn(out2, "cache b");
+      } else exact.close();
+    }
+
     // A lookup that takes longer than ACCEPTANCE_LOOKUP_MS (1 ms) records an
     // error, and the test still passes.
     const slowOut = path.join(tmp, "slow-output");
@@ -264,7 +297,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     other?.close();
     wildExact?.close();
     cacheExact?.close();
-    for (const child of [wildChild, cacheChild]) if (child && child.exitCode === null && child.signalCode === null) {
+    for (const child of [wildChild, cacheChild, ...children]) if (child && child.exitCode === null && child.signalCode === null) {
       const gone = new Promise((r) => child.once("exit", r));
       child.kill();
       await gone;
@@ -331,6 +364,12 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     assert.ok(cache.a && cache.b, cache.run?.out);
     assert.equal(cache.a.app.servers[0].process?.pid, cacheChild.pid, JSON.stringify(cache.a.app));
     assert.equal(cache.b.app.servers[0].process?.pid, process.pid, JSON.stringify(cache.b.app));
+  });
+  test("one worker: the exact listener the first lookup found replaced by another process (a listener on :: beside it): the second test records the new one", (t) => {
+    if (cache2.said !== "up" || cache2.bound !== "up") return t.skip(`can't listen on :: and 127.0.0.1 on one port here (${cache2.said}, ${cache2.bound})`);
+    assert.ok(cache2.a && cache2.b && cache2.next?.said === "up", `${cache2.run?.out} ${cache2.next?.said}`);
+    assert.equal(cache2.a.app.servers[0].process?.pid, process.pid, JSON.stringify(cache2.a.app));
+    assert.equal(cache2.b.app.servers[0].process?.pid, cache2.next.child.pid, JSON.stringify(cache2.b.app));
   });
   test("a lookup that takes too long records an error (which the build refuses) instead of failing the test", () => {
     assert.ok(slow.result, slow.run.out);

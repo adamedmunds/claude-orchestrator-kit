@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -538,6 +539,13 @@ test("the API refuses over 1000", { tag: "@${TICKET}" }, async ({ page, request 
   });
 });
 `;
+// A case that reaches a shared local service when SERVICE_URL is set.
+const SERVICE_SPEC = `import { test } from "../_kit/ac";
+
+test("the shared service, when there is one", { tag: "@${TICKET}" }, async ({ request }) => {
+  if (process.env.SERVICE_URL) await request.get(process.env.SERVICE_URL);
+});
+`;
 // An existing case on main, which the ticket changes (a flagged change).
 const LIST_SPEC = (heading) => `import { test, expect } from "../_kit/ac";
 
@@ -660,8 +668,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     commitAll(wt, message);
     return git(wt, "rev-parse", "HEAD");
   };
-  const reverify = (more = [], { url = app.url, dir = evidence } = {}) =>
-    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--runner", "node-test", ...more], wt, env);
+  const reverify = (more = [], { url = app.url, dir = evidence, extraEnv = {} } = {}) =>
+    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--runner", "node-test", ...more], wt, { ...env, ...extraEnv });
   // A copy of the evidence folder, for a run that mustn't touch the real one.
   const copyEvidence = (name) => {
     const dir = path.join(tmp, name);
@@ -698,6 +706,7 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
       "db/refunds.json": JSON.stringify([{ id: 1, reason: "Damaged item" }]),
       "acceptance/refunds/reason.spec.ts": WEB_SPEC,
       "acceptance/refunds/list.spec.ts": LIST_SPEC("Refunds issued"),
+      "acceptance/refunds/service.spec.ts": SERVICE_SPEC,
     });
     await restartApp();
 
@@ -913,6 +922,22 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     } finally {
       second.close();
     }
+
+    // The ticket's cases reach a shared local service (this test process,
+    // started before every commit): refused without --service-url, rebuilt
+    // with it.
+    const service = http.createServer((req, res) => res.end("ok")).listen(0, "127.0.0.1");
+    await new Promise((r) => service.once("listening", r));
+    try {
+      const serviceUrl = `http://127.0.0.1:${service.address().port}/`;
+      runs.servicePort = service.address().port;
+      runs.beforeService = snapshot(evidence);
+      runs.serviceNotGiven = reverify([], { extraEnv: { SERVICE_URL: serviceUrl } });
+      runs.afterServiceNotGiven = snapshot(evidence);
+      runs.serviceGiven = reverify(["--service-url", serviceUrl], { extraEnv: { SERVICE_URL: serviceUrl } });
+    } finally {
+      service.close();
+    }
   });
   after(async () => {
     try {
@@ -1098,5 +1123,11 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.match(runs.E.stderr, new RegExp(`The tests-fail-before check didn't run at ${sha.E.slice(0, 7)}, so the evidence keeps the one from ${sha.D.slice(0, 7)}`));
     assert.ok(prReadiness(runs.dataE, sha.E).some((m) => m.startsWith(`the new tests were run without the change as they were at commit ${sha.D.slice(0, 7)}`)));
   });
+  test("the ticket's cases reached a shared service not given with --service-url: refused, nothing written", () => {
+    assert.equal(runs.serviceNotGiven.status, 1, runs.serviceNotGiven.stdout + runs.serviceNotGiven.stderr);
+    assert.match(runs.serviceNotGiven.stderr, new RegExp(`port ${runs.servicePort} isn't any --app-url's or --service-url's`));
+    assert.deepEqual(runs.afterServiceNotGiven, runs.beforeService);
+  });
+  test("...and given with --service-url, it rebuilds", () => assert.equal(runs.serviceGiven.status, 0, runs.serviceGiven.stdout + runs.serviceGiven.stderr));
   test("the worktree is left clean", () => assert.equal(git(wt, "status", "--porcelain"), ""));
 });
