@@ -67,6 +67,10 @@ test("other origin", async ({ page }) => {
   await page.goto(process.env.OTHER_URL);
 });
 
+test("request redirected", async ({ request }) => {
+  await request.get("/to-other");
+});
+
 test("nothing asked", async () => {});
 
 test("listeners", async () => {
@@ -87,14 +91,19 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   let run, head, dirtyRun;
   const listenersFile = path.join(tmp, "listeners.json");
   before(async () => {
+    // An app on another port, which a test reaches by an absolute URL or a
+    // redirect.
+    other = http.createServer((req, res) => res.end("another app"));
+    await new Promise((r) => other.listen(0, "127.0.0.1", r));
     server = http.createServer((req, res) => {
+      if (req.url === "/to-other") {
+        res.writeHead(302, { location: `http://127.0.0.1:${other.address().port}/` });
+        return res.end();
+      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(PAGE);
     });
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
-    // An app on another port, which a test reaches by an absolute URL.
-    other = http.createServer((req, res) => res.end("another app"));
-    await new Promise((r) => other.listen(0, "127.0.0.1", r));
     const proj = path.join(tmp, "proj");
     fs.mkdirSync(proj);
     fs.writeFileSync(path.join(proj, "package.json"), JSON.stringify({ name: "helper-check", private: true }));
@@ -188,7 +197,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   });
   test("the run ends failed (two tests fail on purpose) and writes a results file per test", () => {
     assert.equal(run.code, 1, run.out);
-    assert.deepEqual(Object.keys(results).sort(), ["failing", "listeners", "nothing asked", "other origin", "passing", "request only", "soft"], run.out);
+    assert.deepEqual(Object.keys(results).sort(), ["failing", "listeners", "nothing asked", "other origin", "passing", "request only", "request redirected", "soft"], run.out);
   });
   // The process listening on `port` (this test process), as app-check.mjs names it.
   const me = (port) => {
@@ -213,6 +222,15 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     const port = server.address().port;
     assert.equal(results["request only"].status, "passed", run.out);
     assert.deepEqual(results["request only"].app.servers, [{ address: null, host: "127.0.0.1", port, seen: "request", local: true, process: me(port) }]);
+  });
+  test("a request redirected to another port records both: where it went and where it ended", () => {
+    const port = server.address().port;
+    const otherPort = other.address().port;
+    assert.equal(results["request redirected"].status, "passed", run.out);
+    assert.deepEqual(results["request redirected"].app.servers, [
+      { address: null, host: "127.0.0.1", port, seen: "request", local: true, process: me(port) },
+      { address: null, host: "127.0.0.1", port: otherPort, seen: "request", local: true, process: me(otherPort) },
+    ]);
   });
   test("a test that asked nothing records the server one connection to the base URL reaches", () => {
     const port = server.address().port;

@@ -894,6 +894,19 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     await restartApp();
     runs.E = reverify();
     runs.dataE = read();
+
+    // A second --app-url whose app (this test process) started before every
+    // commit: refused before anything runs.
+    const second = net.createServer().listen(0, "127.0.0.1");
+    await new Promise((r) => second.once("listening", r));
+    try {
+      runs.secondPort = second.address().port;
+      runs.beforeSecond = snapshot(evidence);
+      runs.secondStale = reverify(["--app-url", `http://127.0.0.1:${runs.secondPort}`]);
+      runs.afterSecond = snapshot(evidence);
+    } finally {
+      second.close();
+    }
   });
   after(async () => {
     try {
@@ -1038,6 +1051,14 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     );
     assert.deepEqual(runs.afterStale, runs.beforeStale);
     assert.ok(runs.reportAfterStale.equals(runs.reportBeforeStale), "the acceptance cases ran");
+  });
+  test("a second --app-url whose app started before the latest commit: refused before anything runs, naming it", () => {
+    assert.equal(runs.secondStale.status, 1, runs.secondStale.stdout + runs.secondStale.stderr);
+    assert.match(
+      runs.secondStale.stderr,
+      new RegExp(`Not re-verified, nothing written: the app at http://127\\.0\\.0\\.1:${runs.secondPort} \\(node(\\.exe)?, pid ${process.pid}\\) was started before HEAD's log was last written`),
+    );
+    assert.deepEqual(runs.afterSecond, runs.beforeSecond);
   });
   test("an app URL that isn't this machine's: refused", () => {
     assert.equal(runs.notLocal.status, 1, runs.notLocal.stderr);
