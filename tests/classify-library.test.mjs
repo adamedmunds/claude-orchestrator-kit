@@ -47,7 +47,7 @@ describe("which row a re-run case goes in", () => {
 });
 
 // A hand-made Playwright JSON report: specs as [file, describes, title, tags, statuses].
-function report(specs) {
+function report(specs, worktree = null) {
   const files = new Map();
   specs.forEach(([file, describes, title, tags, statuses], i) => {
     if (!files.has(file)) files.set(file, { title: file, file, line: 0, column: 0, specs: [], suites: [] });
@@ -66,7 +66,9 @@ function report(specs) {
       tests: statuses.map((status) => ({ projectName: "chromium", status, results: [{ status: status === "expected" ? "passed" : "failed" }] })),
     });
   });
-  return { config: { argv: WHOLE_RUN }, suites: [...files.values()], errors: [], stats: { startTime: "2026-11-30T10:00:00.000Z" } };
+  // The kit's config in `worktree`, as Playwright records it.
+  const configFile = worktree ? path.join(worktree, "acceptance", "playwright.config.ts") : undefined;
+  return { config: { argv: WHOLE_RUN, configFile }, suites: [...files.values()], errors: [], stats: { startTime: "2026-11-30T10:00:00.000Z" } };
 }
 
 describe("counting the main run", () => {
@@ -189,6 +191,12 @@ describe("the base app is checked before anything is sorted", () => {
     ["a.spec.ts", [], "new behaviour", ["SAMPLE-7"], ["expected"]],
   ]);
   const base = { worktree: tmp, report: rep, ticket: "SAMPLE-7", branchUrl: "http://127.0.0.1:1", baseUrl: "http://127.0.0.1:2", baseCommit: "main" };
+  // The library lists exactly the report's tests, from tmp's kit config.
+  const classify = (opts) => {
+    const r = { ...(opts.report ?? rep) };
+    r.config = { ...r.config, configFile: path.join(tmp, "acceptance", "playwright.config.ts") };
+    return classifyLibrary({ ...base, lister: () => readCases(opts.report ?? rep), ...opts, report: r });
+  };
   // Stands in for Playwright. `baseApp` is what is really at the base URL:
   // "base" (passes "passes", fails "new behaviour"), "branch" (a copy of the
   // branch's app: passes both) or "other" (passes nothing). "breaks" always
@@ -202,22 +210,22 @@ describe("the base app is checked before anything is sorted", () => {
   const sides = (log) => log.map(([side, , t]) => [side, t]);
   test("a base that doesn't answer: refused before any re-run", async () => {
     const log = [];
-    await assert.rejects(classifyLibrary({ ...base, rerunner: runner("base", log), probe: async (u) => u !== base.baseUrl }), /nothing answers at http:\/\/127\.0\.0\.1:2 \(the base app\)/);
+    await assert.rejects(classify({ rerunner: runner("base", log), probe: async (u) => u !== base.baseUrl }), /nothing answers at http:\/\/127\.0\.0\.1:2 \(the base app\)/);
     assert.deepEqual(log, []);
   });
   test("a base that fails a check the branch passes: refused, nothing sorted", async () => {
     const log = [];
-    await assert.rejects(classifyLibrary({ ...base, rerunner: runner("other", log), probe: async () => true }), /doesn't pass "passes".*is it running the base/);
+    await assert.rejects(classify({ rerunner: runner("other", log), probe: async () => true }), /doesn't pass "passes".*is it running the base/);
     assert.deepEqual(sides(log), [["control", ["passes"]]]);
   });
   test("the branch's own URL as the base: refused", async () => {
     const log = [];
-    await assert.rejects(classifyLibrary({ ...base, baseUrl: "http://localhost:1/", rerunner: runner("base", log), probe: async () => true }), /the base URL is the branch's URL/);
+    await assert.rejects(classify({ baseUrl: "http://localhost:1/", rerunner: runner("base", log), probe: async () => true }), /the base URL is the branch's URL/);
     assert.deepEqual(log, []);
   });
   test("a real base: passes the shared check, fails the ticket's own, then the failure is re-run on both sides", async () => {
     const log = [];
-    const { library, compared, why } = await classifyLibrary({ ...base, rerunner: runner("base", log), probe: async () => true });
+    const { library, compared, why } = await classify({ rerunner: runner("base", log), probe: async () => true });
     assert.deepEqual(sides(log), [["control", ["passes"]], ["reverse", ["new behaviour"]], ["branch", ["breaks"]], ["base", ["breaks"]]]);
     assert.deepEqual([compared, why], [true, null]);
     assert.equal(library.alreadyBroken.length, 1);
@@ -225,7 +233,7 @@ describe("the base app is checked before anything is sorted", () => {
   });
   test("a copy of the branch's app as the base (it passes the ticket's own case too): not compared, broke it", async () => {
     const log = [];
-    const { library, compared, why } = await classifyLibrary({ ...base, rerunner: runner("branch", log), probe: async () => true });
+    const { library, compared, why } = await classify({ rerunner: runner("branch", log), probe: async () => true });
     assert.deepEqual(sides(log), [["control", ["passes"]], ["reverse", ["new behaviour"]], ["branch", ["breaks"]]]);
     assert.equal(compared, false);
     assert.match(why, /couldn't confirm the app at http:\/\/127\.0\.0\.1:2 is the base: every one of this ticket's own cases .*"new behaviour"/);
@@ -235,14 +243,14 @@ describe("the base app is checked before anything is sorted", () => {
   test("one of the ticket's own cases failing on the base is enough, even when another passes there", async () => {
     const log = [];
     const two = report([...rep.suites[0].specs.map((sp) => [sp.file, [], sp.title, sp.tags, sp.tests.map((t) => t.status)]), ["a.spec.ts", [], "passes, the ticket's own", ["SAMPLE-7"], ["expected"]]]);
-    const { compared } = await classifyLibrary({ ...base, report: two, rerunner: runner("base", log), probe: async () => true });
+    const { compared } = await classify({ report: two, rerunner: runner("base", log), probe: async () => true });
     assert.deepEqual(sides(log)[1], ["reverse", ["new behaviour", "passes, the ticket's own"]]);
     assert.equal(compared, true);
   });
   test("no shared case that passed to check with (even a base answering 404 to everything): not compared, broke it", async () => {
     const log = [];
     const only = report([["a.spec.ts", [], "breaks", [], ["unexpected"]], ["a.spec.ts", [], "new behaviour", ["SAMPLE-7"], ["expected"]]]);
-    const { library, compared, why } = await classifyLibrary({ ...base, report: only, rerunner: runner("other", log), probe: async () => true });
+    const { library, compared, why } = await classify({ report: only, rerunner: runner("other", log), probe: async () => true });
     assert.deepEqual(sides(log), [["branch", ["breaks"]]]);
     assert.equal(compared, false);
     assert.match(why, /couldn't confirm .* no case outside this ticket's own passed/);
@@ -251,16 +259,33 @@ describe("the base app is checked before anything is sorted", () => {
   test("none of the ticket's own cases passed: not compared, broke it", async () => {
     const log = [];
     const noOwn = report([["a.spec.ts", [], "passes", [], ["expected"]], ["a.spec.ts", [], "breaks", [], ["unexpected"]]]);
-    const { library, compared, why } = await classifyLibrary({ ...base, report: noOwn, rerunner: runner("base", log), probe: async () => true });
+    const { library, compared, why } = await classify({ report: noOwn, rerunner: runner("base", log), probe: async () => true });
     assert.deepEqual(sides(log), [["control", ["passes"]], ["branch", ["breaks"]]]);
     assert.equal(compared, false);
     assert.match(why, /none of this ticket's own cases passed/);
     assert.deepEqual(library.brokeIt.map((c) => c.base), [null]);
   });
+  test("nothing outside the ticket failed: counts only, a valid library section, nothing re-run", async () => {
+    const log = [];
+    const quiet = report([["a.spec.ts", [], "passes", [], ["expected"]], ["a.spec.ts", [], "own", ["SAMPLE-7"], ["unexpected"]]]);
+    const { library } = await classify({ report: quiet, rerunner: runner("base", log), probe: async () => true });
+    assert.deepEqual(log, []);
+    assert.deepEqual(validLibrary(library), []);
+    assert.equal(library.commit, git(tmp, "rev-parse", "HEAD"));
+    assert.equal(library.baseCommit, null);
+    assert.equal(library.ranAt, "2026-11-30T10:00:00.000Z");
+    assert.deepEqual([library.total, library.passed, library.failed, library.ticketFailed, library.setAside], [2, 1, 1, 1, 0]);
+  });
+  test("a test the library has that the report doesn't: refused, naming it", async () => {
+    const log = [];
+    const fewer = report([["a.spec.ts", [], "breaks", [], ["unexpected"]]]);
+    await assert.rejects(classify({ report: fewer, lister: () => readCases(rep), rerunner: runner("base", log), probe: async () => true }), /2 of the library's tests aren't in it \("passes" \(acceptance\/a\.spec\.ts, chromium\), "new behaviour"/);
+    assert.deepEqual(log, []);
+  });
   test("a report from part of the library: refused before anything runs", async () => {
     const log = [];
     const filtered = { ...rep, config: { argv: [...WHOLE_RUN, "--grep", "@SAMPLE-7"] } };
-    await assert.rejects(classifyLibrary({ ...base, report: filtered, rerunner: runner("base", log), probe: async () => true }), /isn't from one run of the whole library \(it was run with --grep @SAMPLE-7\)/);
+    await assert.rejects(classify({ report: filtered, rerunner: runner("base", log), probe: async () => true }), /isn't from one run of the whole library \(it was run with --grep @SAMPLE-7\)/);
     assert.deepEqual(log, []);
   });
 });
@@ -274,7 +299,7 @@ describe("the command, without running Playwright", () => {
   const reportFile = path.join(tmp, "report.json");
   const args = (extra = []) => ["--worktree", repo, "--report", reportFile, "--ticket", "SAMPLE-7", "--branch-url", "http://127.0.0.1:1", "--base-url", "none", ...extra];
 
-  test("the verifier's prompt classifies with flags the command takes, single-quoted, writing to the run folder", () => {
+  test("the verifier's prompt classifies with flags the command takes, single-quoted, writing to the evidence folder, with a fallback when there's no base app", () => {
     const prompt = fs.readFileSync(path.join(plugin, "agents", "verifier.md"), "utf8");
     const line = /`(orchestrator-kit-classify-library [^`]+)`/.exec(prompt)?.[1];
     assert.ok(line, "no classify line");
@@ -286,8 +311,10 @@ describe("the command, without running Playwright", () => {
       assert.match(value, /^'[^']+'$/, `${flag}'s value isn't in single quotes`);
     }
     assert.match(line, /--report '<worktree>\/acceptance\/\.results\/report\.json'/);
-    assert.match(line, /--out '<run folder>\/library\.json'/);
-    assert.match(prompt, /--library '<run folder>\/library\.json'/);
+    assert.match(line, /--out '<evidence folder>\/library\.json'/);
+    assert.match(prompt, /--library '<evidence folder>\/library\.json'/);
+    assert.match(prompt, /--base-url 'none'.*blocks the PR; say so in your report/);
+    assert.doesNotMatch(prompt, /run folder/);
   });
   test("--help prints the usage on stdout and exits 0", () => {
     const res = runScript("classify-library.mjs", ["--help"], tmp);
@@ -321,27 +348,29 @@ describe("the command, without running Playwright", () => {
     assert.equal(res.status, 1, res.stderr);
     assert.ok(!fs.existsSync(out));
   });
-  test("with nothing to re-run it doesn't need Playwright: counts only, a valid library section", () => {
-    fs.writeFileSync(
-      reportFile,
-      JSON.stringify(
-        report([
-          ["refunds/a.spec.ts", [], "passes", [], ["expected"]],
-          ["refunds/a.spec.ts", [], "own", ["SAMPLE-7"], ["unexpected"]],
-        ]),
-      ),
-    );
+  test("a report from another config file is refused", () => {
+    const other = report([["refunds/a.spec.ts", [], "passes", [], ["expected"]]]);
+    other.config.configFile = path.join(repo, "acceptance", "narrow.config.ts");
+    fs.writeFileSync(reportFile, JSON.stringify(other));
     const res = runScript("classify-library.mjs", args(), tmp);
-    assert.equal(res.status, 0, res.stderr);
-    const lib = JSON.parse(res.stdout);
-    assert.deepEqual(validLibrary(lib), []);
-    assert.equal(lib.commit, git(repo, "rev-parse", "HEAD"));
-    assert.equal(lib.baseCommit, null);
-    assert.equal(lib.ranAt, "2026-11-30T10:00:00.000Z");
-    assert.deepEqual([lib.total, lib.passed, lib.failed, lib.ticketFailed, lib.setAside], [2, 1, 1, 1, 0]);
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stderr, /isn't the whole library as committed \(it was run with the config .*narrow\.config\.ts, not the kit's acceptance\/playwright\.config\.ts\)/);
+    assert.equal(res.stdout, "");
   });
-  test("a failure to re-run without Playwright installed exits 1", () => {
-    fs.writeFileSync(reportFile, JSON.stringify(report([["refunds/a.spec.ts", [], "breaks", [], ["unexpected"]]])));
+  test("uncommitted changes under acceptance/ are refused", () => {
+    fs.writeFileSync(reportFile, JSON.stringify(report([["refunds/a.spec.ts", [], "passes", [], ["expected"]]], repo)));
+    fs.mkdirSync(path.join(repo, "acceptance"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "acceptance", "new.spec.ts"), "");
+    try {
+      const res = runScript("classify-library.mjs", args(), tmp);
+      assert.equal(res.status, 1, res.stderr);
+      assert.match(res.stderr, /acceptance\/ has uncommitted changes \(\?\? acceptance\/new\.spec\.ts\)/);
+    } finally {
+      fs.rmSync(path.join(repo, "acceptance"), { recursive: true, force: true });
+    }
+  });
+  test("without Playwright installed the library can't be listed: exit 1", () => {
+    fs.writeFileSync(reportFile, JSON.stringify(report([["refunds/a.spec.ts", [], "breaks", [], ["unexpected"]]], repo)));
     const res = runScript("classify-library.mjs", args(), tmp);
     assert.equal(res.status, 1);
     assert.match(res.stderr, /@playwright\/test isn't installed/);
@@ -497,7 +526,7 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
   const flakyDir = path.join(tmp, "flaky");
   const env = { LIB_LOG: logFile, FLAKY_DIR: flakyDir, ACCEPTANCE_BANNER_MS: "0" };
   const started = [];
-  let branchApp, baseApp, wrongApp, branchCopy, main, mainReport, videos, run, dead, wrong, same, slot, copy, filtered, logAt, base;
+  let branchApp, baseApp, wrongApp, branchCopy, main, mainReport, videos, run, dead, wrong, same, slot, copy, filtered, narrow, grepped, deleted, logAt, base;
   const lines = (from = 0, to = undefined) =>
     fs
       .readFileSync(logFile, "utf8")
@@ -561,8 +590,37 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
       env: { ...rest, ...env, ACCEPTANCE_BASE_URL: branchApp.url, PLAYWRIGHT_JSON_OUTPUT_FILE: filteredReport },
     });
     logAt.push(lines().length);
-    filtered = runScript("classify-library.mjs", [...args.map((a) => (a === path.join(results, "report.json") ? filteredReport : a)), "--base-url", baseApp.url, "--base-commit", "main"], wt, env);
+    const classifyReport = (file) =>
+      runScript("classify-library.mjs", [...args.map((a) => (a === path.join(results, "report.json") ? file : a)), "--base-url", baseApp.url, "--base-commit", "main"], wt, env);
+    filtered = classifyReport(filteredReport);
     logAt.push(lines().length);
+
+    // Runs whose command line looks whole, into reports and folders of their
+    // own: one with a config of its own that filters, removed afterwards...
+    const NARROW = 'grep: /the page loads|@SAMPLE-7/,\n  testDir: ".",';
+    const kitConfig = path.join(wt, "acceptance", "playwright.config.ts");
+    const playwright = (config, report) =>
+      spawnSync(process.execPath, [pw.cli, "test", "--config", config, "--output", `${report}-output`], {
+        cwd: wt,
+        encoding: "utf8",
+        env: { ...rest, ...env, ACCEPTANCE_BASE_URL: branchApp.url, PLAYWRIGHT_JSON_OUTPUT_FILE: report },
+      });
+    const narrowConfig = path.join(wt, "acceptance", "narrow.config.ts");
+    fs.writeFileSync(narrowConfig, fs.readFileSync(kitConfig, "utf8").replace('testDir: ".",', NARROW));
+    playwright("acceptance/narrow.config.ts", path.join(tmp, "narrow.json"));
+    fs.rmSync(narrowConfig);
+    narrow = classifyReport(path.join(tmp, "narrow.json"));
+    // ...one with the filter put in the kit's own config and taken out again...
+    const kitText = fs.readFileSync(kitConfig, "utf8");
+    fs.writeFileSync(kitConfig, kitText.replace('testDir: ".",', NARROW));
+    playwright("acceptance/playwright.config.ts", path.join(tmp, "grepped.json"));
+    fs.writeFileSync(kitConfig, kitText);
+    grepped = classifyReport(path.join(tmp, "grepped.json"));
+    // ...and the whole run's report with one test taken out by hand.
+    const cut = JSON.parse(mainReport);
+    for (const suite of cut.suites) suite.specs = suite.specs.filter((sp) => sp.title !== "refunds can be exported");
+    fs.writeFileSync(path.join(tmp, "cut.json"), JSON.stringify(cut));
+    deleted = classifyReport(path.join(tmp, "cut.json"));
   });
   after(async () => {
     try {
@@ -666,6 +724,20 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.match(filtered.stderr, /isn't from one run of the whole library \(it was run with --grep @SAMPLE-7\)/);
     assert.equal(filtered.stdout, "");
     assert.equal(logAt[8], logAt[7]);
+  });
+  test("a run with a config file of its own that filters (since removed): refused", () => {
+    assert.equal(narrow.status, 1, narrow.stderr);
+    assert.match(narrow.stderr, /isn't the whole library as committed \(it was run with the config .*narrow\.config\.ts, not the kit's acceptance\/playwright\.config\.ts\)/);
+    assert.equal(narrow.stdout, "");
+  });
+  test("a run with a filter put in the kit's config and taken out again (the same command line): refused, naming what's missing", () => {
+    assert.equal(grepped.status, 1, grepped.stderr);
+    assert.match(grepped.stderr, /of the library's tests aren't in it \(.*"issued refunds are listed" \(acceptance\/refunds\/library\.spec\.ts, chromium\)/);
+    assert.equal(grepped.stdout, "");
+  });
+  test("a report with a test taken out by hand: refused, naming it", () => {
+    assert.equal(deleted.status, 1, deleted.stderr);
+    assert.match(deleted.stderr, /1 of the library's tests aren't in it \("refunds can be exported" \(acceptance\/refunds\/library\.spec\.ts, chromium\)\)/);
   });
   test("--migration-slot: no base runs, every outside failure in brokeIt with base null, and it says so", () => {
     assert.equal(slot.status, 0, slot.stderr);

@@ -12,7 +12,7 @@ Keep the draft next to the evidence, as `draft.json` in the ticket's evidence fo
 - **Acceptance entries**, from the `acceptance-results.json` files under `--acceptance` (the library's `acceptance/.results` folder). Only tests tagged with the ticket (`@ABC-123`) are read, and each must have run at the worktree's HEAD with nothing uncommitted (the acceptance helper records both in the results file). Each `ac()` step goes on the item its label names: the label's text before the first colon is the item id, so `AC 2: the refund shows as issued` goes on `AC2` (spaces, hyphens and case don't matter). One step covers one item: a step whose label names no id (`Sign in: ...`, `AC 1 and AC 2: ...`, or no colon) is left out and listed on stderr. Each test's video (a `.webm` in the results folder) and results file are copied into the evidence folder as `videos/<name>.webm` and `results/<name>.json`; an item's acceptance entries come before its other entries.
 - `testsFailBefore`, `changedCases` and `library`, from the files `prove-tests`, `changed-cases` and `classify-library` wrote (`--tests-fail-before`, `--changed-cases`, `--library`). Left out, the section is `null`.
 
-**The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the ticket's run folder (`orchestrator-kit-classify-library ... --out '<run folder>/library.json'`; it refuses a filtered run's report); (4) build, with `--acceptance` pointing at the same run's results. If you change `acceptance/` after step 3, commit, re-run just the ticket's cases (`-- --grep '@ABC-123'`), and build again with the `library.json` you already have.
+**The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the evidence folder (`orchestrator-kit-classify-library ... --out '<evidence folder>/library.json'`; it refuses a report that isn't the whole library as committed); (4) build, with `--acceptance` pointing at the same run's results. If you change `acceptance/` after step 3, commit, re-run just the ticket's cases (`-- --grep '@ABC-123'`), and build again with the `library.json` you already have.
 - `decisions`, from the ticket's decision log (`--decisions`, the `decisions.tsv` that `orchestrator-kit-log-decision` writes).
 
 ## The draft's keys
@@ -68,7 +68,7 @@ From the Bash tool, each argument in single quotes:
 ```sh
 orchestrator-kit-evidence build --draft '<evidence folder>/draft.json' --worktree '<ticket worktree>' \
   --evidence-dir '<evidence folder>' --acceptance '<ticket worktree>/acceptance/.results' \
-  --tests-fail-before '<file>' --changed-cases '<file>' --library '<file>' --decisions '<run folder>/decisions.tsv'
+  --tests-fail-before '<file>' --changed-cases '<file>' --library '<evidence folder>/library.json' --decisions '<decision log>'
 orchestrator-kit-evidence check '<evidence folder>/evidence.json'
 ```
 

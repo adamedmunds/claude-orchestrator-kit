@@ -478,6 +478,19 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   });
 
   const section = (name) => (sections[name] ? readSection(sections[name], name, problems) : null);
+
+  // The library run must be this branch's: at HEAD, or at a commit HEAD
+  // builds on (the library needn't re-run for every commit).
+  const library = section("library");
+  if (commit && typeof library?.commit === "string") {
+    const sha = library.commit.slice(0, 7);
+    if (!git(["merge-base", "--is-ancestor", library.commit, "HEAD"], worktree).ok)
+      problems.push(`the library ran at ${sha}, which isn't in this branch's history (another ticket's library?): run the whole library in this worktree and classify it`);
+    else if (library.commit !== commit) {
+      const n = Number(git(["rev-list", "--count", `${library.commit}..HEAD`], worktree).out);
+      notes.push(`the library ran at ${sha}, ${n} commit${n === 1 ? "" : "s"} before HEAD`);
+    }
+  }
   let changedCases = section("changedCases");
   if (changedCases) changedCases = mergeReasons(changedCases, Array.isArray(draft.reasons) ? draft.reasons.filter(isObj) : [], prev?.changedCases?.flagged, notes);
   else if (Array.isArray(draft.reasons) && draft.reasons.length) notes.push("the draft has reasons, but no changed-cases file was given");
@@ -507,7 +520,7 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
     checklist,
     changedCases,
     testsFailBefore: section("testsFailBefore"),
-    library: section("library"),
+    library,
     decisions,
     review: Object.hasOwn(draft, "review") ? draft.review : null,
     risk: Object.hasOwn(draft, "risk") ? draft.risk : [],

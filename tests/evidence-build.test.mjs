@@ -297,6 +297,16 @@ describe("a rebuild", () => {
     assert.equal(data.pr, 42);
     assert.equal(data.pageUrl, "https://claude.ai/artifact/abc");
   });
+  test("a library run at an earlier commit of this branch is fine, and the build says how far back", () => {
+    const lib = JSON.parse(fs.readFileSync(path.join(s.files, "library.json"), "utf8"));
+    fs.writeFileSync(path.join(s.files, "library.json"), JSON.stringify({ ...lib, commit: firstHead }));
+    const r = build(s);
+    assert.equal(r.status, 0, r.stdout);
+    assert.match(r.stderr, new RegExp(`the library ran at ${firstHead.slice(0, 7)}, 1 commit before HEAD`));
+    assert.equal(evidenceOf(s).library.commit, firstHead);
+    fs.writeFileSync(path.join(s.files, "library.json"), JSON.stringify(lib));
+    assert.equal(build(s, { draft: draftWith((d) => (delete d.reasons, d.checklist[0].evidence.push(manual))) }).status, 0);
+  });
   test("keeps the reason the last build had for the same flagged change", () =>
     assert.equal(data.changedCases.flagged[0].reason, DRAFT.reasons[0].reason));
   test("moves every check to the new HEAD", () => {
@@ -470,6 +480,17 @@ describe("refusals: exit 1, every problem listed, nothing written", () => {
     const escaping = ["shots", "..", "..", "escaped.png"].join(String.fromCharCode(92));
     refused(s, { draft: draftWith((d) => Object.assign(d.checklist[0].evidence[0], { path: escaping, from: png })) }, /isn't a path inside the evidence folder/);
     assert.ok(!fs.existsSync(path.join(s.dir, "escaped.png")));
+  });
+  test("a library run that isn't in this branch's history (another ticket's)", () => {
+    const s = scenario();
+    git(s.wt, "checkout", "-q", "-b", "other-ticket", "main");
+    fs.writeFileSync(path.join(s.wt, "other.txt"), "another ticket\n");
+    commitAll(s.wt, "another ticket's work");
+    const other = git(s.wt, "rev-parse", "HEAD");
+    git(s.wt, "checkout", "-q", "sample-12-refund-reason");
+    const lib = path.join(s.files, "library.json");
+    fs.writeFileSync(lib, JSON.stringify({ ...s.sections.library, commit: other }));
+    refused(s, {}, new RegExp(`the library ran at ${other.slice(0, 7)}, which isn't in this branch's history`));
   });
   test("every problem at once, not just the first", () => {
     const s = scenario({ steps: [...GOOD_STEPS, ["AC 9: extra", "passed", 1, 2]] });

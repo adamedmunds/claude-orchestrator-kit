@@ -20,7 +20,12 @@
 // The report must be from one run of the whole library: a run filtered with
 // --grep, a file or folder, --project, --shard, --last-failed and the like
 // leaves failures out, so it is refused (exit 1). Playwright records the
-// command line in the report.
+// command line in the report. The report isn't trusted to describe its own
+// run, though: it must come from the kit's acceptance/playwright.config.ts
+// in this worktree, acceptance/ must have nothing uncommitted, and every
+// test that `playwright test --list` finds in the library now must be in it
+// (a filter in a config file, a subset of projects, a test deleted from the
+// report: each shows up as tests missing).
 //
 // A base app that is down, isn't the base, or is a copy of the branch's app
 // would make failures look already broken. So --base-url must differ from
@@ -293,6 +298,72 @@ export function rerun({ worktree, cases, url, runs, scratch, side, cli = findPla
   return results;
 }
 
+// Every test in the library at the worktree's checkout, as readCases keys:
+// `playwright test --list` with the kit's config, into a folder of its own.
+// The URL is only there so the config loads; nothing is contacted.
+export function listLibrary({ worktree, url, cli = findPlaywright(worktree) }) {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-list-"));
+  try {
+    const reportFile = path.join(scratch, "list.json");
+    const r = spawnSync(process.execPath, [cli, "test", "--list", "--config", CONFIG, "--reporter=json", `--output=${path.join(scratch, "out")}`], {
+      cwd: worktree,
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+      env: { ...process.env, ACCEPTANCE_BASE_URL: url, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile, PLAYWRIGHT_JSON_OUTPUT_NAME: reportFile },
+    });
+    let list;
+    try {
+      list = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+    } catch {
+      const tail = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.trim().split(/\r?\n/).slice(-15).join("\n");
+      throw new CouldNotRun(`couldn't list the library's tests with ${CONFIG} (exit ${r.status}):\n${tail}`);
+    }
+    return readCases(list);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+// Whether two paths name the same file (case-insensitively on Windows).
+function samePath(a, b) {
+  const real = (p) => {
+    try {
+      return fs.realpathSync.native(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const [x, y] = [real(a), real(b)];
+  return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
+// Why the report can't be the whole library as committed, or []: it must
+// come from the kit's config in this worktree, acceptance/ must have nothing
+// uncommitted, and every test the library lists at this checkout must be in
+// it. This doesn't trust the report to describe its own run: a filter in a
+// config file, or one added to the kit's config and taken out again, shows
+// up as tests missing.
+export function notTheWholeLibrary({ worktree, report, cases, listed }) {
+  const configFile = report?.config?.configFile;
+  const expected = path.join(worktree, ...CONFIG.split("/"));
+  if (typeof configFile !== "string" || !samePath(configFile, expected))
+    return [`it was run with ${configFile ? `the config ${configFile}` : "an unknown config"}, not the kit's ${CONFIG}`];
+  const status = spawnSync("git", ["status", "--porcelain=v1", "--untracked-files=all", "--", SPEC_ROOT], { cwd: worktree, encoding: "utf8" });
+  if (status.status !== 0) return [`can't read git status in ${worktree}`];
+  if (status.stdout.trim())
+    return [`${SPEC_ROOT}/ has uncommitted changes (${status.stdout.trim().split(/\r?\n/).slice(0, 5).map((l) => l.trim()).join(", ")}): commit them, then run the whole library again`];
+  const inReport = new Set(cases.map((c) => c.key));
+  const missing = listed().filter((c) => !inReport.has(c.key));
+  if (missing.length)
+    return [
+      `${missing.length} of the library's tests aren't in it (${missing
+        .slice(0, 10)
+        .map((c) => `"${c.test}" (${c.file}${c.project ? `, ${c.project}` : ""})`)
+        .join(", ")}${missing.length > 10 ? ", ..." : ""})`,
+    ];
+  return [];
+}
+
 // --- the whole job -----------------------------------------------------------
 
 function git(args, cwd) {
@@ -347,13 +418,16 @@ export function sameApp(a, b) {
 // cases passes on the base too (a refactor, or a copy of the branch's app),
 // the base can't be told apart, so it isn't compared against: every outside
 // failure goes in brokeIt with base null, and `why` says so.
-export async function classifyLibrary({ worktree, report, ticket, branchUrl, baseUrl, baseCommit = null, runs = 3, migrationSlot = false, rerunner = rerun, probe = answers }) {
+export async function classifyLibrary({ worktree, report, ticket, branchUrl, baseUrl, baseCommit = null, runs = 3, migrationSlot = false, rerunner = rerun, probe = answers, lister = listLibrary }) {
   const commit = git(["rev-parse", "HEAD"], worktree);
   if (!commit) throw new CouldNotRun(`${worktree} isn't a git worktree with a commit`);
   const partial = partialRun(report);
   if (partial.length)
     throw new CouldNotRun(`the report isn't from one run of the whole library (${partial.join("; ")}): run the whole library (npm run acceptance, with no filter), then classify its report`);
   const cases = readCases(report);
+  const notWhole = notTheWholeLibrary({ worktree, report, cases, listed: () => lister({ worktree, url: branchUrl }) });
+  if (notWhole.length)
+    throw new CouldNotRun(`the report isn't the whole library as committed (${notWhole.join("; ")}): run the whole library (npm run acceptance, with no filter, and the kit's config as committed), then classify its report`);
   const counts = countRun(cases, ticket);
   let compare = !migrationSlot && baseUrl !== null;
   let why = migrationSlot ? "this ticket holds the migration slot" : baseUrl === null ? "no base app was given" : null;
