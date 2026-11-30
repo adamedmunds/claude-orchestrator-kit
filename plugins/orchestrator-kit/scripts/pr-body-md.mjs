@@ -32,11 +32,13 @@
 //   6. the release notes become a pointer to the proof page.
 // Never dropped or folded: a failing check, a check waiting for or confirmed
 // by the owner, a passing check with evidence from an earlier commit, a
-// change to agreed behaviour, "not reviewed yet" and the not-ready list.
+// change to agreed behaviour, "not reviewed yet", the not-ready list, and
+// the library line (with each owner's override on a failure that couldn't
+// be compared).
 // When those alone are more than MAX_LINES, the body keeps them and `over`
 // is true.
 import { prReadiness } from "./evidence-format.mjs";
-import { WHITESPACE, changeWords, confidenceWords, itemStaleness, libraryWords, linkHost, olderEvidence, oneLine, plural } from "./evidence-text.mjs";
+import { WHITESPACE, changeWords, confidenceWords, itemStaleness, libraryWords, linkHost, olderEvidence, oneLine, overrideWhen, plural } from "./evidence-text.mjs";
 
 export const MAX_LINES = 40;
 export const ATTRIBUTION = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
@@ -188,7 +190,16 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
   let lib = lw.summary;
   if (data.library) {
     const l = data.library;
-    lib += ` This change broke ${l.brokeIt.length || "none"}; ${l.alreadyBroken.length} ${l.alreadyBroken.length === 1 ? "was" : "were"} broken before it; ${l.unreliable.length} ${l.unreliable.length === 1 ? "passes" : "pass"} only sometimes.`;
+    const nc = lw.notCompared;
+    lib += ` This change broke ${lw.broke.length || "none"}${nc.length ? ` of those compared with ${data.base}` : ""}; ${l.alreadyBroken.length} ${l.alreadyBroken.length === 1 ? "was" : "were"} broken before it; ${l.unreliable.length} ${l.unreliable.length === 1 ? "passes" : "pass"} only sometimes.`;
+    // Failures that couldn't be compared, each override with the owner's
+    // words: never folded away.
+    if (nc.length) {
+      lib += ` Couldn't compare with ${data.base}: ${nc.length} ${nc.length === 1 ? "fails" : "fail"} on this branch.`;
+      for (const c of nc.filter((x) => x.override)) lib += ` Owner: not this ticket, for "${c.test}" (${c.file}): "${oneLine(c.override.note)}" (${overrideWhen(c, l)}).`;
+      const waiting = nc.filter((x) => !x.override).length;
+      if (waiting) lib += ` ${waiting} still ${waiting === 1 ? "counts" : "count"} as broken by this change.`;
+    }
     if (lw.stale) lib += ` ${lw.stale}`;
   }
   lib += ` ${lw.setAside}`;
