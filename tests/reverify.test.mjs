@@ -304,10 +304,23 @@ describe("the app, and stopping what runs too long", () => {
     const gone = spawnSync(process.execPath, ["-e", "0"]).pid;
     assert.equal(processStart(gone), null);
   });
-  test("HEAD's last move is read from the worktree's reflog", () => {
+  test("HEAD's last move is read from the worktree's reflog, not from the commit's date (a pull can bring an old commit)", () => {
     const dir = tempDir("orch-kit-reverify-reflog-");
     try {
       fixtureRepo(dir);
+      fs.writeFileSync(path.join(dir, "later.txt"), "x");
+      git(dir, "add", "-A");
+      const old = "2020-01-01T00:00:00Z";
+      const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "made long ago"], {
+        cwd: dir,
+        env: { ...process.env, GIT_COMMITTER_DATE: old, GIT_AUTHOR_DATE: old },
+      });
+      assert.equal(r.status, 0, String(r.stderr));
+      // It arrives by a fast-forward, as from a pull: HEAD moves now.
+      const pulled = git(dir, "rev-parse", "HEAD");
+      git(dir, "reset", "-q", "--hard", "HEAD~1");
+      git(dir, "merge", "-q", "--ff-only", pulled);
+      assert.equal(git(dir, "log", "-1", "--format=%cI"), "2020-01-01T00:00:00Z");
       const t = headMovedAt(dir);
       assert.ok(Math.abs(t - Date.now() / 1000) < 120, String(t));
     } finally {
