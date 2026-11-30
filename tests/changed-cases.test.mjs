@@ -299,6 +299,8 @@ describe("orchestrator-kit-changed-cases", () => {
     write("acceptance/export/csv.spec.ts", OTHER);
     write("acceptance/search/search.spec.ts", MOVED);
     write("acceptance/_kit/ac.ts", "export const x = expect(1);\n");
+    write("acceptance/_kit/self.spec.ts", OTHER);
+    write("acceptance/.results/old.spec.ts", OTHER);
     write("src/app.spec.ts", 'test("x", () => { expect(1).toBe(1); });\n');
     write("tests/unit.spec.mjs", 'test("y", () => { expect(2).toBe(2); });\n');
     commitAll(dir, "base");
@@ -308,7 +310,8 @@ describe("orchestrator-kit-changed-cases", () => {
     fs.mkdirSync(path.join(dir, "acceptance/find"), { recursive: true });
     fs.renameSync(path.join(dir, "acceptance/search/search.spec.ts"), path.join(dir, "acceptance/find/search.spec.ts"));
     write("acceptance/_kit/ac.ts", "export const x = expect(2);\n");
-    write("acceptance/.results/old.spec.ts", 'test("z", () => { expect(3).toBe(3); });\n');
+    write("acceptance/_kit/self.spec.ts", OTHER.replace('"CSV"', '"TSV"'));
+    write("acceptance/.results/old.spec.ts", OTHER.replace('"CSV"', '"TSV"'));
     write("acceptance/new/new.spec.ts", 'test("new", async () => { await expect(1).toBe(1); });\n');
     write("src/app.spec.ts", 'test("x", () => { expect(1).toBe(2); });\n');
     write("tests/unit.spec.mjs", 'test("y", () => { expect(2).toBe(3); });\n');
