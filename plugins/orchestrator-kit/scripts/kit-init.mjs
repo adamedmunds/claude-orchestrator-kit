@@ -455,7 +455,7 @@ function main() {
   const old = oldKitFiles(root);
   if (old.length)
     return fail(
-      `This repo has the old per-repo kit (${old.join(", ")}); migrate it (coming in a later phase) instead of running kit-init. Nothing was written.`,
+      `This repo has the old per-repo kit (${old.join(", ")}); migrate it with /kit-migrate (orchestrator-kit-migrate) instead of running kit-init. Nothing was written.`,
     );
 
   // --- check everything it will read or merge, before writing anything --------
