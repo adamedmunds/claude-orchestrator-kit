@@ -944,7 +944,10 @@ function commit(repo) {
   const tracked = (rel) => git(["ls-files", "--error-unmatch", "--", rel], root) !== null;
   // A CLAUDE file git doesn't track (CLAUDE.local.md is personal) stays out.
   const claude = state.claudeMd && tracked(state.claudeMd) ? [state.claudeMd] : [];
-  const forced = [...walk(GUIDE_REL), ...(state.mode === "whole-repo" ? [CONFIG_REL, PROJECT_REL, SETTINGS] : []), ...state.edited, ...claude].filter((rel) => exists(root, rel));
+  // An edited file goes in only if git tracks it: settings.local.json is
+  // this machine's (it can hold tokens), never the repo's.
+  const edited = state.edited.filter((rel) => rel !== LOCAL_SETTINGS && tracked(rel));
+  const forced = [...walk(GUIDE_REL), ...(state.mode === "whole-repo" ? [CONFIG_REL, PROJECT_REL, SETTINGS] : []), ...edited, ...claude].filter((rel) => exists(root, rel));
   const plain = ["acceptance", "scripts/verify.mjs", "package.json", "package-lock.json", ".gitignore"].filter((rel) => exists(root, rel));
   const gone = [...state.removed].filter((rel) => !exists(root, rel) && tracked(rel));
   const run = (args) => spawnSync("git", args, { cwd: root, encoding: "utf8" });

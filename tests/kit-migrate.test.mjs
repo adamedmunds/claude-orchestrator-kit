@@ -140,13 +140,25 @@ describe("migrate: stops", () => {
     assert.equal(s.status, 1);
     assert.match(s.stdout, /Ticket worktrees exist:\n.*\(feat\/abc-2-x\)/);
   });
+  test("for any worktree in the worktrees folder, whatever its branch", () => {
+    const dir = oldRepo();
+    git(dir, "worktree", "add", "-q", "-b", "wip", path.join(dir, ".claude", "worktrees", "scratch"));
+    const r = migrate(dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /Ticket worktrees exist:\n.*scratch \(wip\)/);
+  });
   test("when gh can't list the open PRs: it doesn't guess", () => {
-    for (const ghScript of [gh([], { exit: 4 }), gh([], { out: "not json" }), gh([], { out: '[{"number":1}]' })]) {
+    for (const [ghScript, why] of [
+      [gh([], { exit: 4 }), "gh exited 4: not logged in"],
+      [gh([], { out: "not json" }), "gh's answer wasn't JSON"],
+      [gh([], { out: '[{"number":1}]' }), "gh's answer wasn't a list of PRs with a number and a branch"],
+    ]) {
       const dir = oldRepo();
       const before = snapshot(dir);
       const r = migrate(dir, [], { ghScript });
       assert.equal(r.status, 1);
-      assert.match(r.stdout, /Couldn't list the open PRs \((gh exited 4: not logged in|gh's answer wasn't JSON|gh's answer wasn't a list of PRs with a number and a branch)\)\. .* it won't guess/);
+      assert.ok(r.stdout.includes(`Couldn't list the open PRs (${why}).`), r.stdout);
+      assert.match(r.stdout, /it won't guess/);
       assert.equal(planId(r), undefined);
       untouched(dir, before);
     }
@@ -241,6 +253,15 @@ describe("migrate: the check", () => {
     assert.doesNotMatch(r.stdout, /other text that isn't the kit's/);
     assert.match(r.stdout, /CLAUDE\.md itself is not edited/);
   });
+  test("a fact with a placeholder still in it isn't carried", () => {
+    const dir = oldRepo();
+    write(dir, "CLAUDE.md", read(dir, "CLAUDE.md").replace(/^- \*\*Dev server:\*\* .*$/m, "- **Dev server:** `npm run dev -- -p <port>` on <the port, e.g. 3001>"));
+    commitAll(dir, "half filled");
+    const r = migrate(dir);
+    ok(r);
+    assert.match(r.stdout, /never filled in there, so nothing to carry: .*Dev server/);
+    assert.doesNotMatch(r.stdout, /carry: Dev server/);
+  });
   test("shows the plan: the new config, each removal and each settings change", () => {
     const r = migrate(oldRepo(), ["--mode", "whole-repo"], { ghScript: gh([[12, "feat/abc-12-x"]]) });
     ok(r);
@@ -303,6 +324,11 @@ describe("migrate: --apply", () => {
     const local = json(dir, ".claude/settings.local.json");
     assert.deepEqual(local, { theme: "dark", enabledPlugins: { "superpowers@claude-plugins-official": false } });
     assert.match(read(dir, ".git/info/exclude"), /^\/\.claude\/orchestrator-kit\.json$/m);
+    // The commit leaves this machine's files out.
+    ok(migrate(dir, ["commit"]));
+    const committed = git(dir, "show", "--name-only", "--format=", "HEAD");
+    assert.doesNotMatch(committed, /settings\.local\.json|orchestrator-kit\.json|orchestrator-kit\/project\.md/);
+    assert.match(committed, /\.claude\/settings\.json/);
   });
   test("carries the CLAUDE.md facts into the project file, and into the guide as drafts; leaves CLAUDE.md untouched", () => {
     const dir = oldRepo();
@@ -345,6 +371,30 @@ describe("migrate: --apply", () => {
     assert.match(migrate(dir, ["--apply", "--expect", id, "--mode", "whole-repo"]).stderr, /Refusing to migrate/);
     untouched(dir, after);
   });
+  test("refuses another mode even when only kit-init would see the difference", () => {
+    const dir = oldRepo();
+    const s = json(dir, ".claude/settings.json");
+    delete s.enabledPlugins;
+    write(dir, ".claude/settings.json", JSON.stringify(s, null, 2));
+    commitAll(dir, "no plugin switch");
+    const id = planId(migrate(dir, ["--mode", "just-me"]));
+    const before = snapshot(dir);
+    const r = migrate(dir, ["--apply", "--expect", id, "--mode", "whole-repo"]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Refusing to migrate/);
+    untouched(dir, before);
+  });
+  test("refuses when a file git doesn't track changed since the check", () => {
+    const dir = oldRepo();
+    write(dir, ".claude/settings.orchestrator.json", read(dir, ".claude/settings.json"));
+    const id = planId(migrate(dir, ["--mode", "whole-repo"]));
+    fs.appendFileSync(file(dir, ".claude/settings.orchestrator.json"), "\n");
+    const before = snapshot(dir);
+    const r = migrate(dir, ["--apply", "--expect", id, "--mode", "whole-repo"]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Refusing to migrate/);
+    untouched(dir, before);
+  });
   test("backs up a removed file git can't restore", () => {
     const dir = oldRepo();
     write(dir, ".claude/settings.orchestrator.json", read(dir, ".claude/settings.json")); // install.mjs's side file, never committed
@@ -382,6 +432,17 @@ describe("migrate: CLAUDE.md", () => {
     // Committed with the migration.
     ok(migrate(dir, ["commit"]));
     assert.match(git(dir, "show", "--stat", "HEAD"), /CLAUDE\.md/);
+  });
+  test("a section in CLAUDE.local.md is removed there on the yes, but never committed", () => {
+    const dir = oldRepo({ claude: false });
+    write(dir, "CLAUDE.local.md", `# Mine\n\n${workflowSection(LATEST)}`);
+    migrated(dir);
+    const r = migrate(dir, ["claude-md"]);
+    assert.match(r.stdout, /The old workflow section in CLAUDE\.local\.md/);
+    ok(migrate(dir, ["claude-md", "--apply", "--expect", /--apply --expect ([0-9a-f]{16})/.exec(r.stdout)[1]]));
+    assert.equal(read(dir, "CLAUDE.local.md"), "# Mine\n");
+    ok(migrate(dir, ["commit"]));
+    assert.doesNotMatch(git(dir, "show", "--name-only", "--format=", "HEAD"), /CLAUDE/);
   });
 });
 
