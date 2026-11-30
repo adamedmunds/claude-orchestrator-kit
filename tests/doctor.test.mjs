@@ -171,7 +171,6 @@ function only(result, expected) {
   assert.equal(result.status, Object.values(want).includes("FAIL") ? 1 : 0, result.out);
 }
 
-// A copy of the plugin's hooks folder, with `replace` written over its files.
 // A copy of the plugin's hooks folder, with `replace` written over it. The
 // copy keeps the plugin's layout (scripts/ beside hooks/): the command guard
 // imports the evidence format from scripts/.

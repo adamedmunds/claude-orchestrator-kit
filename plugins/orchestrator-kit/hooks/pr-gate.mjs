@@ -60,15 +60,24 @@ export function ticketRun(branch, config) {
 const isLegacy = (branch, config) => (config.legacyPrs ?? []).some((p) => p.branch === branch);
 
 // The item ids in a brief's done-checklist: the list under a heading that
-// starts "Done checklist", up to the next heading of the same level or
-// higher, one item per line: `- AC1 (web): ...` or `1. AC1 (web): ...` (the
-// id may be in ** or backticks). Returns { ids, unlabelled } (list lines
-// that don't start with an id), or null when there is no such heading.
+// starts "Done checklist" (outside code blocks), up to the next heading of
+// the same level or higher, one item per line: `- AC1 (web): ...`,
+// `1. AC1 (web): ...` or `- [ ] AC1 (web): ...` (the id may be in ** or
+// backticks). Items indented deeper than the first are sub-points. A line
+// that isn't a list item but starts with an id and `(` or `:` (`AC6 (web):
+// ...`) counts as an item too, so a missing bullet can't hide one. Returns
+// { ids, unlabelled } (list items that don't start with an id), or null when
+// there is no such heading.
 export function briefChecklistIds(text) {
   const lines = String(text).replace(/^﻿/, "").split(/\r?\n/);
+  const FENCE = /^\s*(```|~~~)/;
+  const ID = /^(?:\*\*|__|`)?([A-Za-z][A-Za-z-]*\d+[A-Za-z0-9]*)(?:\*\*|__|`)?(?=[\s:.,)(]|$)/;
   let level = 0;
   let start = -1;
+  let fence = false;
   for (let i = 0; i < lines.length; i++) {
+    if (FENCE.test(lines[i])) fence = !fence;
+    if (fence) continue;
     const m = /^(#{1,6})\s+(?:the\s+)?done[- ]checklist\b/i.exec(lines[i]);
     if (m) {
       level = m[1].length;
@@ -79,20 +88,23 @@ export function briefChecklistIds(text) {
   if (start === -1) return null;
   const ids = [];
   const unlabelled = [];
-  let fence = false;
+  fence = false;
   let indent = null;
   for (let i = start; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    if (FENCE.test(line)) fence = !fence;
     if (fence) continue;
     const h = /^(#{1,6})\s/.exec(line);
     if (h && h[1].length <= level) break;
-    const item = /^( *)(?:[-*+]|\d{1,3}[.)])\s+(.*)$/.exec(line);
-    if (!item) continue;
-    // Items sit at the first item's indent; deeper ones are sub-points.
+    const item = /^( *)(?:[-*+]|\d{1,3}[.)])\s+(?:\[[ xX]\]\s+)?(.*)$/.exec(line);
+    if (!item) {
+      const bare = /^ {0,3}(?:\*\*|__|`)?([A-Za-z][A-Za-z-]*\d+[A-Za-z0-9]*)(?:\*\*|__|`)?\s*[(:]/.exec(line);
+      if (bare) ids.push(bare[1]);
+      continue;
+    }
     indent ??= item[1].length;
     if (item[1].length > indent) continue;
-    const id = /^(?:\*\*|__|`)?([A-Za-z][A-Za-z-]*\d+[A-Za-z0-9]*)(?:\*\*|__|`)?(?=[\s:.,)(]|$)/.exec(item[2]);
+    const id = ID.exec(item[2]);
     if (id) ids.push(id[1]);
     else unlabelled.push(item[2].trim());
   }
@@ -131,7 +143,8 @@ const files = (main, config, run) => {
 // `head` or a commit before it on the branch). Git questions run in `dir`.
 function shortfalls({ file, briefFile, branch, head, base, library, dir }) {
   const { data, errors } = readEvidence(file);
-  if (!data) return [errors[0]];
+  // The reason names the file, which the message already gives.
+  if (!data) return [`the evidence file can't be used: ${quoted(errors[0].replace(file, "it"))}`];
   const missing = prReadiness(data, head, { quote: true });
   if (missing.length === 1 && missing[0].startsWith("the evidence file isn't valid")) return missing;
   if (data.branch !== branch) missing.push(`the evidence is for the branch ${quoted(data.branch)}, not ${branch}`);
@@ -193,7 +206,9 @@ const FIX =
 //   dir     where the command runs (a folder in the repo)
 //   moved   a command earlier on the same line that moves a branch (e.g.
 //           "git commit"), or null
-export function prCreateGate({ branch, base, dir, config, moved }) {
+//   pushed  undefined when nothing earlier on the line pushes this branch;
+//           else the commit that push sends (null when it can't be known)
+export function prCreateGate({ branch, base, dir, config, moved, pushed }) {
   const t = ticketRun(branch, config);
   if (!t || isLegacy(branch, config)) return null;
   const main = mainRoot(dir);
@@ -217,9 +232,20 @@ export function prCreateGate({ branch, base, dir, config, moved }) {
     };
   const head = tip.out;
   const missing = shortfalls({ file: evidence, briefFile: brief, branch, head, base, library: "head", dir });
-  const remote = gitYesNo(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], dir);
-  if (remote.ok && remote.out !== head)
-    missing.push(`origin's ${branch} is at commit ${short(remote.out)}, not the local branch's ${short(head)}: push the branch first, so the PR shows the commit the evidence covers`);
+  // What origin will have when the PR opens: what a push earlier on this
+  // line sends, or else what origin has now.
+  if (pushed !== undefined) {
+    if (pushed !== head)
+      missing.push(
+        pushed === null
+          ? `the push earlier on this line sends a commit the guard can't know in advance, so the PR may not show ${short(head)}, the commit the evidence covers: push on its own first`
+          : `the push earlier on this line sends commit ${short(pushed)}, not the branch's latest commit, ${short(head)}, so the PR would show a commit the evidence doesn't cover`,
+      );
+  } else {
+    const remote = gitYesNo(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], dir);
+    if (remote.ok && remote.out !== head)
+      missing.push(`origin's ${branch} is at commit ${short(remote.out)}, not the local branch's ${short(head)}: push the branch first, so the PR shows the commit the evidence covers`);
+  }
   if (!missing.length) return null;
   return {
     decision: "deny",

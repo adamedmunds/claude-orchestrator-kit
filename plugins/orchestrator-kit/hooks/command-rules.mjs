@@ -63,6 +63,9 @@ export function check(command, cwd, ps, config, depth = 0, home = cwd, deps = {}
     deps,
     switched,
     moved: null,
+    // ticket branch -> the commit a push earlier on the line sends to it
+    // (null when it can't be known), for a `gh pr create` after it
+    pushed: new Map(),
     topOf,
     branchAt(dir) {
       if (switched.size) {
@@ -163,6 +166,25 @@ const base = (w) =>
     .toLowerCase()
     .replace(/\.(exe|cmd|bat|ps1)$/, "");
 
+// Commands that run the rest of their words as a command (`timeout 60 git
+// push`, `nice -n 5 git push`, `xargs gh pr create`, `stdbuf -oL git push`):
+// that command's words, or null.
+function runsRest(w) {
+  const c = base(w[0]);
+  const valued = {
+    timeout: ["-s", "--signal", "-k", "--kill-after"],
+    nice: ["-n", "--adjustment"],
+    xargs: ["-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--max-lines", "--delimiter", "--eof", "--max-chars", "--arg-file", "--replace"],
+    stdbuf: ["-i", "-o", "-e"],
+  }[c];
+  if (!valued) return null;
+  let k = 1;
+  while (k < w.length && w[k].startsWith("-") && w[k] !== "--") k += valued.includes(w[k]) ? 2 : 1;
+  if (w[k] === "--") k++;
+  if (c === "timeout") k++; // the duration
+  return k < w.length ? w.slice(k) : null;
+}
+
 // Remove redirections: `2>&1`, `>file`, `2>/dev/null`, `> file` (operator + target word).
 function dropRedirects(words) {
   const out = [];
@@ -188,19 +210,26 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
     if (LEAD.has(w[0].toLowerCase()) || /^[A-Za-z_]\w*=/.test(w[0])) w = w.slice(1);
     else if (/^\$[\w:]+$/.test(w[0]) && w[1] === "=") w = w.slice(2); // PowerShell $x = cmd
     else if (/^\$[\w:]+=$/.test(w[0])) w = w.slice(1);
+    else if (runsRest(w)) w = runsRest(w);
     else break;
   }
   const cmd = base(w[0]);
 
   // --- shell wrappers: bash -c "...", pwsh -Command "..." ---------------------
   if (depth < 3) {
-    const flag = { bash: "-c", sh: "-c", zsh: "-c", pwsh: "-command", powershell: "-command" }[cmd];
+    const flag = { bash: "-c", sh: "-c", zsh: "-c", pwsh: "-command", powershell: "-command", cmd: "/c" }[cmd];
     if (flag) {
+      const posix = ["bash", "sh", "zsh"].includes(cmd);
       const k = w.findIndex(
-        (x, i) => i > 0 && (x.toLowerCase() === flag || x.toLowerCase() === "-c"),
+        (x, i) =>
+          i > 0 &&
+          (x.toLowerCase() === flag ||
+            (cmd === "cmd" ? x.toLowerCase() === "/k" : x.toLowerCase() === "-c") ||
+            (posix && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x))), // bash -lc
       );
       if (k !== -1 && w[k + 1] !== undefined) {
-        const nestedPs = cmd === "pwsh" || cmd === "powershell";
+        // cmd /c is read like PowerShell: a backslash there is a path separator.
+        const nestedPs = !posix;
         return walk(w[k + 1], cwd ?? home, nestedPs, config, depth + 1, home, ctx);
       }
     }
@@ -249,7 +278,7 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
         return { decision: "ask", reason: "Merging a PR needs the owner's explicit OK." };
       }
     }
-    if (pos[0] === "pr" && pos[1] === "create") return prCreate(w, cwd, home, config, ctx);
+    if (pos[0] === "pr" && (pos[1] === "create" || pos[1] === "new")) return prCreate(w, cwd, home, config, ctx);
     return null;
   }
 
@@ -305,14 +334,31 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
     return null;
   }
   if (["commit", "cherry-pick", "revert", "am", "merge", "pull", "rebase", "reset"].includes(sub)) {
-    const verdict = onProtected() ? onProtectedBranch(sub, subArgs, control, current(), at) : null;
+    // `git rebase <upstream> <branch>` checks out and rebases <branch>.
+    const named = sub === "rebase" ? rebaseArgs(subArgs).pos[1]?.replace(/^refs\/heads\//, "") : undefined;
+    if (named !== undefined) {
+      const top = ctx.topOf(at());
+      if (top) ctx.switched.set(top, { branch: unknowable(named) ? UNKNOWN : named, how: ["git", sub, ...subArgs].join(" ") });
+    }
+    const b = named ?? (protectedBranches.length ? current() : "");
+    const verdict = isProtected(b) || (named !== undefined && unknowable(named) && protectedBranches.length)
+      ? onProtectedBranch(sub, subArgs, control, b, at)
+      : null;
     ctx.moved ??= `git ${sub}`;
     return verdict;
+  }
+  if (sub === "branch" || sub === "update-ref") {
+    // Moving a branch by hand: `git branch -f <b> <commit>`, `git branch -M
+    // <old> <b>`, `git update-ref refs/heads/<b> <commit>`.
+    const target = setsBranch(sub, subArgs);
+    if (target === null) return null;
+    ctx.moved ??= `git ${sub}`;
+    if (protectedBranches.length && (unknowable(target) || isProtected(target))) return rewriteDenial(target);
+    return null;
   }
 
   if (sub !== "push") return null;
   const args = subArgs;
-  if (protectedBranches.length && args.some((x) => x === "--all" || x === "--mirror")) return denyPush;
 
   const positional = [];
   for (let j = 0; j < args.length; j++) {
@@ -325,6 +371,13 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
   }
   const refspecs = positional.slice(1); // first positional is the remote
   const deleting = args.some((x) => x === "--delete" || x === "-d");
+  // Every branch at once (`--all`, `--branches`, `--mirror`, or the
+  // matching refspec `:`): neither a protected branch nor a ticket branch's
+  // evidence can be checked, so it's blocked.
+  if (args.some((x) => ["--all", "--branches", "--mirror"].includes(x)) || refspecs.some((r) => r.replace(/^\+/, "") === ":"))
+    return protectedBranches.length
+      ? denyPush
+      : { decision: "deny", reason: "That pushes every branch at once, so ticket branches can't be checked against their evidence. Push each branch by name." };
 
   // What's pushed where: { src, dst } with dst a branch name.
   const pushes = [];
@@ -353,9 +406,13 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
     let sha = null;
     if (!ctx.moved) {
       const r = gitYesNo(["rev-parse", "--verify", "--quiet", `${src}^{commit}`], at());
-      if (!r.ok) continue; // nothing by that name: git push fails on its own
+      if (!r.ok) {
+        ctx.pushed.set(dst, null);
+        continue; // nothing by that name: git push fails on its own
+      }
       sha = r.out;
     }
+    ctx.pushed.set(dst, sha);
     const verdict = pushGate({ branch: dst, sha, dir: at(), config, moved: ctx.moved, deps: ctx.deps });
     if (verdict) return verdict;
   }
@@ -371,10 +428,7 @@ function onProtectedBranch(sub, subArgs, control, b, at) {
     decision: "deny",
     reason: `That would commit to ${b}. Ticket work goes on the ticket's branch in its worktree (\`git -C <worktree> ...\` or \`cd <worktree> && ...\`, with the literal path); the main checkout stays on ${b}.`,
   };
-  const denyRewrite = {
-    decision: "deny",
-    reason: `That would move ${b} onto other commits. ${b} only moves to its own upstream (\`git rebase origin/${b}\`, \`git reset --hard origin/${b}\`); ticket work goes on the ticket's branch in its worktree.`,
-  };
+  const denyRewrite = rewriteDenial(b);
   const upstream = [`origin/${b}`, `refs/remotes/origin/${b}`, "@{u}", "@{upstream}"];
   if (["commit", "cherry-pick", "revert", "am"].includes(sub)) return control ? null : denyCommit;
   if (sub === "merge") {
@@ -397,16 +451,7 @@ function onProtectedBranch(sub, subArgs, control, b, at) {
   if (sub === "rebase") {
     if (control) return null;
     if (subArgs.includes("--root")) return denyRewrite;
-    const valued = ["-s", "--strategy", "-X", "--strategy-option", "-x", "--exec"];
-    const onto = [];
-    const pos = [];
-    for (let j = 0; j < subArgs.length; j++) {
-      const a = subArgs[j];
-      if (a === "--onto") onto.push(subArgs[++j]);
-      else if (a.startsWith("--onto=")) onto.push(a.slice("--onto=".length));
-      else if (valued.includes(a)) j++;
-      else if (!a.startsWith("-")) pos.push(a);
-    }
+    const { onto, pos } = rebaseArgs(subArgs);
     // `git rebase <upstream> <branch>` rebases <branch>, not the current one.
     if (pos[1] !== undefined && pos[1] !== b && pos[1] !== `refs/heads/${b}`) return null;
     return [...pos.slice(0, 1), ...onto].every((x) => upstream.includes(x)) ? null : denyRewrite;
@@ -423,6 +468,51 @@ function onProtectedBranch(sub, subArgs, control, b, at) {
   return denyRewrite;
 }
 
+// "That would move <b> onto other commits", for a protected branch `b`.
+function rewriteDenial(b) {
+  return {
+    decision: "deny",
+    reason: `That would move ${b} onto other commits. ${b} only moves to its own upstream (\`git rebase origin/${b}\`, \`git reset --hard origin/${b}\`); ticket work goes on the ticket's branch in its worktree.`,
+  };
+}
+
+// `git rebase`'s arguments: { onto: [--onto values], pos: [upstream, branch] }.
+function rebaseArgs(subArgs) {
+  const valued = ["-s", "--strategy", "-X", "--strategy-option", "-x", "--exec"];
+  const onto = [];
+  const pos = [];
+  for (let j = 0; j < subArgs.length; j++) {
+    const a = subArgs[j];
+    if (a === "--onto") onto.push(subArgs[++j]);
+    else if (a.startsWith("--onto=")) onto.push(a.slice("--onto=".length));
+    else if (valued.includes(a)) j++;
+    else if (!a.startsWith("-")) pos.push(a);
+  }
+  return { onto, pos };
+}
+
+// The branch a `git branch` or `git update-ref` sets to a commit, or null
+// when it sets none (listing, creating a new branch without --force,
+// deleting).
+function setsBranch(sub, subArgs) {
+  const valued = sub === "branch"
+    ? ["-u", "--set-upstream-to", "--format", "--sort", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged", "--column"]
+    : ["-m"];
+  const pos = [];
+  for (let j = 0; j < subArgs.length; j++) {
+    const a = subArgs[j];
+    if (valued.includes(a)) j++;
+    else if (a === "--") continue;
+    else if (!a.startsWith("-")) pos.push(a);
+  }
+  const strip = (b) => b?.replace(/^refs\/heads\//, "") ?? null;
+  if (sub === "update-ref") return subArgs.includes("--stdin") ? "$stdin" : strip(pos[0]);
+  const has = (...f) => subArgs.some((x) => f.includes(x));
+  if (has("-m", "-M", "--move", "-c", "-C", "--copy")) return pos.length ? strip(pos[pos.length - 1]) : null;
+  if (has("-f", "--force")) return strip(pos[0]);
+  return null;
+}
+
 // Where `git checkout|switch <args>` leaves the checkout: a branch name, ""
 // (detached), UNKNOWN (`-`, a variable), or NONE (it checks out files, or
 // nothing). `at()` is the folder to ask git in.
@@ -431,6 +521,7 @@ function switchTarget(sub, args, at) {
   let created = null;
   let detach = false;
   let files = false;
+  let track = false;
   const pos = [];
   for (let j = 0; j < args.length; j++) {
     const a = args[j];
@@ -441,6 +532,7 @@ function switchTarget(sub, args, at) {
     if (creates.includes(a)) created = args[++j] ?? "";
     else if (/^--(create|force-create|orphan)=/.test(a)) created = a.slice(a.indexOf("=") + 1);
     else if (a === "--detach" || (sub === "switch" && a === "-d")) detach = true;
+    else if (a === "-t" || a === "--track" || a.startsWith("--track=")) track = true;
     else if (a === "-" || !a.startsWith("-")) pos.push(a);
   }
   if (created !== null) return unknowable(created) || !created ? UNKNOWN : created;
@@ -448,7 +540,11 @@ function switchTarget(sub, args, at) {
   if (detach) return "";
   if (!pos.length) return NONE;
   const x = pos[0];
-  if (x === "-" || unknowable(x)) return UNKNOWN;
+  // `-` and @{-N} are an earlier branch, which the guard doesn't know.
+  if (x === "-" || /^@\{-\d+\}$/.test(x) || unknowable(x)) return UNKNOWN;
+  if (x === "@" || x === "HEAD") return NONE; // stays where it is
+  // `--track origin/<b>` makes and checks out <b>.
+  if (track) return x.replace(/^refs\/remotes\//, "").replace(/^[^/]+\//, "");
   if (sub === "switch") return x.replace(/^refs\/heads\//, "");
   // checkout: a local branch, a commit (detached), a branch only on origin
   // (git makes a local one), or else files.
@@ -468,9 +564,16 @@ function prCreate(w, cwd, home, config, ctx) {
     const a = w[j];
     if (a === "--head" || a === "-H") head = w[++j];
     else if (a.startsWith("--head=")) head = a.slice("--head=".length);
+    else if (/^-H./.test(a)) head = a.slice(2).replace(/^=/, ""); // -Hx, -H=x
     else if (a === "--base" || a === "-B") base = w[++j];
     else if (a.startsWith("--base=")) base = a.slice("--base=".length);
+    else if (/^-B./.test(a)) base = a.slice(2).replace(/^=/, "");
   }
+  if (head === undefined && cwd === null)
+    return {
+      decision: "deny",
+      reason: "Can't tell which folder this `gh pr create` runs in (a `cd` to a variable), so not which branch it's for. Give `--head` the branch name, or `cd` to the literal path.",
+    };
   const dir = cwd !== null && ctx.topOf(cwd) ? cwd : home;
   if (head !== undefined) {
     if (unknowable(head))
@@ -482,7 +585,8 @@ function prCreate(w, cwd, home, config, ctx) {
   } else head = ctx.branchAt(dir) ?? "";
   if (!head) return null; // detached: gh fails on its own
   if (base !== undefined && unknowable(base)) base = undefined;
-  return prCreateGate({ branch: head, base, dir, config, moved: ctx.moved });
+  const pushed = ctx.pushed.has(head) ? ctx.pushed.get(head) : undefined;
+  return prCreateGate({ branch: head, base, dir, config, moved: ctx.moved, pushed });
 }
 
 // Drop a package runner's own options (and a `--`) to reach the real command.
@@ -572,6 +676,8 @@ export function simpleCommands(src, ps) {
       word += c; // 2>&1, >&2
     } else if (/\s/.test(c) && c !== "\n") {
       endWord();
+    } else if ((c === "{" || c === "}") && inWord && !ps) {
+      word += c; // Bash: a brace inside a word (@{u}, ${x}, a{b,c}) is part of it
     } else if (c === "(" || c === ")") {
       endCmd();
       cmds.push(c === "(" ? OPEN : CLOSE);

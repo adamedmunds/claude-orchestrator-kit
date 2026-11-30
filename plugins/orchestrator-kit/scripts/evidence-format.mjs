@@ -43,8 +43,11 @@ function checker(errors) {
       return false;
     }
     for (const k of required) if (!Object.hasOwn(obj, k)) fail(at(where, k), "is missing");
+    // An unknown key is the file's own text: shown bare only when it's a
+    // plain name, else quoted (it reaches the gates' messages to agents).
     for (const k of Object.keys(obj))
-      if (!required.includes(k) && !optional.includes(k)) fail(at(where, k), "isn't a key of this format (a typo?)");
+      if (!required.includes(k) && !optional.includes(k))
+        fail(at(where, /^[A-Za-z_]\w{0,40}$/.test(k) ? k : show(k)), "isn't a key of this format (a typo?)");
     return true;
   }
   const has = (obj, k) => Object.hasOwn(obj, k);
