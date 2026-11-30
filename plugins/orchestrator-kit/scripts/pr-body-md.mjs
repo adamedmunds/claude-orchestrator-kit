@@ -226,7 +226,7 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
   add([
     page.url
       ? `Proof page, with the walkthrough video and the evidence for each check: ${linkTarget(page.url)}`
-      : `The proof page isn't published. It is in the notes folder at ${inlineCode(page.path)}.`,
+      : `Proof page: ${inlineCode(page.path)} in the notes folder (not published).`,
   ]);
 
   const fu = data.followUps ?? [];

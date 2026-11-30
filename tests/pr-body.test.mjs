@@ -391,14 +391,17 @@ describe("the 40-line limit", () => {
 const run = (args, opts = {}) => spawnSync(process.execPath, [script("pr-body.mjs"), ...args], { encoding: "utf8", ...opts });
 
 describe("orchestrator-kit-pr-body", () => {
-  test("with no page URL, it says the page is in the notes folder, at its path in the repo", () => {
+  // In a repo whose proofPages is "local" this is the chosen place for the
+  // page, not a fallback, so the line reads as a plain pointer.
+  test("with no page URL (a local repo), it gives the page's path in the notes folder, relative to the repo", () => {
     const repo = path.join(tmp, "repo");
     fs.mkdirSync(repo);
     git(repo, "init", "-q");
     const file = writeEvidence(repo, full(), "docs/agents/runs/SAMPLE-12-refund-reason/evidence");
     const r = run([file]);
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /\nThe proof page isn't published\. It is in the notes folder at `docs\/agents\/runs\/SAMPLE-12-refund-reason\/evidence\/index\.html`\.\n/);
+    assert.match(r.stdout, /\nProof page: `docs\/agents\/runs\/SAMPLE-12-refund-reason\/evidence\/index\.html` in the notes folder \(not published\)\.\n/);
+    assert.doesNotMatch(r.stdout, /isn't published|fallback|Artifact/);
   });
   test("the evidence's pageUrl is the link; --page overrides it", () => {
     const d = full();

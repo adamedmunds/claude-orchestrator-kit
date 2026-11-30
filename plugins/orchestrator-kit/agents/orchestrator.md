@@ -93,13 +93,17 @@ Keep each ticket's `ledger.md` up to date as you go: each slice, gate results, r
 
 ## Publishing the proof page
 
-A ticket's evidence is `<notes folder>/runs/<ticket>-<slug>/evidence/evidence.json` in the main checkout, beside the screenshots and videos it points at. Each time it is written or rewritten, publish its proof page and write its PR body from it. Run the kit's commands from the Bash tool, with each argument in single quotes.
+A ticket's evidence is `<notes folder>/runs/<ticket>-<slug>/evidence/evidence.json` in the main checkout, beside the screenshots and videos it points at. Each time it is written or rewritten, make its proof page and write its PR body from it. Run the kit's commands from the Bash tool, with each argument in single quotes.
+
+Where the page goes is `proofPages` in `.claude/orchestrator-kit.json`:
+- `local` (the default, also when the key is missing): the page stays in the evidence folder and is never published, even when the Artifact tool is available. Do steps 1 and 6 only. The PR body gives the page's path in the notes folder.
+- `publish` (a work repo): do every step. The page is published as a private claude.ai page that the owner can share with teammates.
 
 1. **Make the page:** `orchestrator-kit-proof-page '<absolute path of evidence.json>' --files-json`. It writes `index.html` next to the evidence and prints the files to publish with it, as a JSON object. Its warnings (stderr) name any file the page points at that is missing, over 15 MB, or a link or outside the evidence folder (such a file is never published). Re-run the check that makes a missing file. Tell the owner about a link or an outside file instead of copying it in.
-2. **Publish it** with the Artifact tool: `file_path` the `index.html`, `files` the JSON the command printed, the title `<ticket> proof`, and the `icon` `checklist`. The page is private; sharing it is the owner's call.
-3. **Republish to the same page** on every later run for the ticket, so its link never changes. In the same session, publish the same `file_path` again. In a later session, read the evidence's `pageUrl` with the Artifact tool's `read` action first and check that its title is `<ticket> proof` for this ticket. Only then publish with that `url`. If the title is anything else, the `pageUrl` is wrong: publish a new page instead of overwriting another artifact, and tell the owner.
-4. **Record the page's URL as `pageUrl`** in the evidence: through the verifier's draft, or when you rebuild the evidence on a re-run. Later runs and the PR body read it from there.
-5. **Without the Artifact tool,** publish nothing. The page stays in the notes folder, and the PR body says where.
+2. **Publish it** (`publish` only) with the Artifact tool: `file_path` the `index.html`, `files` the JSON the command printed, the title `<ticket> proof`, and the `icon` `checklist`. The page is private; sharing it is the owner's call.
+3. **Republish to the same page** (`publish` only) on every later run for the ticket, so its link never changes. In the same session, publish the same `file_path` again. In a later session, read the evidence's `pageUrl` with the Artifact tool's `read` action first and check that its title is `<ticket> proof` for this ticket. Only then publish with that `url`. If the title is anything else, the `pageUrl` is wrong: publish a new page instead of overwriting another artifact, and tell the owner.
+4. **Record the page's URL as `pageUrl`** (`publish` only) in the evidence: through the verifier's draft, or when you rebuild the evidence on a re-run. Later runs and the PR body read it from there. In a `local` repo, `pageUrl` stays `null`.
+5. **Without the Artifact tool** in a `publish` repo, publish nothing and tell the owner. The page stays in the notes folder, and the PR body says where.
 6. **Write the PR body:** `orchestrator-kit-pr-body '<absolute path of evidence.json>' --out '<notes folder>/runs/<ticket>-<slug>/pr-body.md'` (absolute path), then `gh pr create --base <base> --head <branch> --body-file '<that file>'`, or `gh pr edit <number> --body-file '<that file>'` for an open PR. The body is at most 40 lines. A warning on stderr means the failing checks, owner checks and changes to agreed behaviour alone are longer; the body keeps all of them.
 
 ## Understanding the code

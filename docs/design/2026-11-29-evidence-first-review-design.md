@@ -65,6 +65,7 @@ Inspiration: Cursor's pstack plugin (`cursor/plugins/pstack`, MIT): "prove it wo
 
 **Repo setup** (a skill, run in the repo, e.g. `/kit-init`):
 - writes the repo config `.claude/orchestrator-kit.json` (today's `guard-config.json` keys); **its presence is what switches the kit's repo-level hooks on**
+- asks whether it is a work repo or a personal one and writes `proofPages` in the config: `"publish"` for a work repo (proof pages are published as private claude.ai pages to share with teammates), `"local"` for a personal one (proof pages stay in the notes folder). A config without the key means `"local"`. (owner's decision, 2026-11-30)
 - turns off the `conflictingPlugins` for this repo (in `settings.local.json` or `settings.json` by mode)
 - writes the kit's project file and fills what it can find (reading CLAUDE.md, package.json and the repo, never editing CLAUDE.md), asking the owner for the rest
 - adds `acceptance/` (config + helper), the `acceptance` npm script, `@playwright/test` and Chromium
@@ -142,6 +143,7 @@ Statuses: `PASS`, `FAIL`, `OWNER CHECK` (needs the owner), `OWNER CONFIRMED` (ow
 - One fixed HTML template in the plugin, rendering `evidence.json`, published by the **orchestrator** with the JSON, screenshots and video as supporting files. One artifact per ticket, re-published to the same URL. The owner shares it on claude.ai.
 - Order: header (ticket, title, ✅ n/n, "verified at commit", branch, PR) → **Changes to agreed behaviour** (if any) → what changed / why / scope → checklist with evidence → walkthrough video with chapter links → **How it works now** (only for tickets that change how something works: `teach`-style diagrams built up step by step) → tests that prove it (folded) → decisions made without you → review summary (folded) → risk (blast radius, library results, set-aside count).
 - Fallback where the Artifact tool isn't available: the page stays in the notes folder, the PR body says so.
+- Publishing is per repo, set by `proofPages` in the kit config. Only work repos (`"publish"`) publish the page as an Artifact. In personal repos (`"local"`, the default) the page is only ever written to the evidence folder, even when the Artifact tool is available, and the PR body gives its path in the notes folder. (owner's decision, 2026-11-30)
 
 ### 10. PR body
 
