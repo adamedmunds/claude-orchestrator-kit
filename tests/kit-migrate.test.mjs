@@ -966,6 +966,8 @@ describe("reinsertSection", () => {
     const where = { lines: ["## Agent workflow", "", "facts"], anchor: "# P", anchorNth: 1, next: null };
     assert.equal(reinsertSection("# P\n\n```md\n# P\n```\n", where).text, "# P\n\n## Agent workflow\n\nfacts\n\n```md\n# P\n```\n");
     assert.equal(reinsertSection("```md\n# P\n```\n", where).text.endsWith("```\n\n## Agent workflow\n\nfacts\n"), true);
+    // A copy of the line inside a fence doesn't count: the first copy outside is the one.
+    assert.equal(reinsertSection("```md\n# P\n```\n\n# P\n\nlater\n", { ...where, next: "## Gone" }).text, "```md\n# P\n```\n\n# P\n\n## Agent workflow\n\nfacts\n\nlater\n");
   });
   test("sectionPlace records the line before, which copy of it, and the line after", () => {
     const lines = "# P\n\nKept.\n\n```\nKept.\n```\n\nKept.\n\n## Agent workflow\n\nold\n\n## Later\n".split("\n");
