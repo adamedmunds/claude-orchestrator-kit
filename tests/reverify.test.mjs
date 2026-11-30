@@ -14,22 +14,19 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { prReadiness, validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
+import { appProblem, headMovedAt, listenersOn, processStart } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import {
   acceptanceFailures,
-  appProblem,
   checklistDrift,
   descendants,
   draftForBuild,
   draftProblems,
   failNote,
   findShell,
-  headMovedAt,
   judge,
   keepForVerifier,
   killTree,
-  listenersOn,
   parseArgs,
-  processStart,
   queryFailure,
   runQuery,
   runTree,
@@ -736,6 +733,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
         wt,
         "--evidence-dir",
         evidence,
+        "--app-url",
+        app.url,
         "--acceptance",
         path.join(wt, "acceptance", ".results"),
         "--tests-fail-before",

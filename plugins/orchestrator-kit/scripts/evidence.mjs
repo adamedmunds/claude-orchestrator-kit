@@ -12,14 +12,20 @@
 //   orchestrator-kit-evidence draft-format
 //       prints the draft's format (reference/evidence-draft.md)
 //   orchestrator-kit-evidence build --draft <draft.json> --worktree <dir>
-//       --evidence-dir <dir> [--acceptance <acceptance/.results dir>]
+//       --evidence-dir <dir> --app-url <url | none>
+//       [--acceptance <acceptance/.results dir>]
 //       [--tests-fail-before <file>] [--changed-cases <file>] [--library <file>]
 //       [--decisions <decisions.tsv>]
 //       writes <evidence-dir>/evidence.json from the draft, the worktree's
 //       HEAD and branch, the acceptance results (copying their videos and
 //       results files into the folder), the scripts' section files and the
-//       decision log. Exit 0 when written; exit 1, writing nothing, when it
-//       can't be (every problem is listed).
+//       decision log. --app-url is the ticket's app the acceptance results
+//       ran against: it must be on this machine, the one process listening
+//       on its port must have started after HEAD last moved, and every
+//       result must have started after it (scripts/app-check.mjs). "none"
+//       is for a ticket with no acceptance results; without --app-url the
+//       build is refused. Exit 0 when written; exit 1, writing nothing, when
+//       it can't be (every problem is listed).
 //
 // Exit 2 for a usage error. The rules are in scripts/evidence-format.mjs;
 // the build in scripts/evidence-build.mjs.
@@ -35,7 +41,7 @@ const USAGE = `Usage: orchestrator-kit-evidence format
        orchestrator-kit-evidence ready <evidence.json> --head <full commit SHA>
        orchestrator-kit-evidence draft-format
        orchestrator-kit-evidence build --draft <draft.json> --worktree <dir> --evidence-dir <dir>
-           [--acceptance <acceptance/.results dir>] [--tests-fail-before <file>]
+           --app-url <the ticket's app URL, or none> [--acceptance <acceptance/.results dir>] [--tests-fail-before <file>]
            [--changed-cases <file>] [--library <file>] [--decisions <decisions.tsv>]`;
 
 function usage(msg) {
@@ -109,6 +115,7 @@ function build(argv) {
     "--changed-cases": "changedCases",
     "--library": "library",
     "--decisions": "decisions",
+    "--app-url": "appUrl",
   };
   const o = {};
   for (let i = 0; i < argv.length; i++) {
@@ -119,6 +126,15 @@ function build(argv) {
     o[k] = argv[++i];
   }
   for (const k of ["draft", "worktree", "evidenceDir"]) if (!o[k]) usage(`build needs --${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}.`);
+  // A missing --app-url isn't a usage error: the build lists it with every
+  // other problem.
+  if (o.appUrl !== undefined && o.appUrl !== "none") {
+    let ok = false;
+    try {
+      ok = ["http:", "https:"].includes(new URL(o.appUrl).protocol);
+    } catch {}
+    if (!ok) usage(`--app-url must be an http(s) URL or none, not "${o.appUrl}".`);
+  }
 
   let draft;
   try {
@@ -144,6 +160,7 @@ function build(argv) {
     sections: { testsFailBefore: o.testsFailBefore, changedCases: o.changedCases, library: o.library },
     decisionsFile: o.decisions ?? null,
     existing,
+    appUrl: o.appUrl,
   });
   for (const n of plan.notes) console.error(`Note: ${n}`);
   if (plan.problems.length) {

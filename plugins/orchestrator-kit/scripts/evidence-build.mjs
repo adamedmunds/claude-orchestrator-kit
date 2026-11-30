@@ -13,8 +13,34 @@
 // spec not in HEAD, or whose test failed (on any attempt) under a PASS; a
 // step naming an item the draft doesn't have; a file to copy that isn't a
 // plain file of the right type where it should be (a video outside the
-// results folder, a link); a result that fails the format's checks. Its
-// notes are worth saying but don't stop it.
+// results folder, a link); a result that fails the format's checks; and an
+// app that can't be trusted with the results (below). Its notes are worth
+// saying but don't stop it.
+//
+// The app. The acceptance helper stamps each result with the worktree's
+// HEAD, not with the code the app was running: an app started before the
+// latest commit runs the old code, and its passes would be recorded as
+// passes at HEAD. So the build is given the app's URL (appUrl), and the
+// results must have been made against an app that runs HEAD's code. What
+// the files on disk let it check:
+//   - each result ran at HEAD with nothing uncommitted (the helper's stamp);
+//   - the app at appUrl passes app-check.mjs: on this machine, exactly one
+//     process listening on its port, started in a later second than HEAD
+//     last moved in the worktree;
+//   - each result (every attempt) started after that process did (the
+//     helper's startedAt), so the process was running all through the
+//     results and is still running now: it wasn't restarted or replaced
+//     since.
+// What it can't prove: that the tests talked to this app (the results don't
+// record the URL they ran against, so a second app on another port could
+// have served them); that the process runs this worktree's code (it may
+// have been started from another checkout, from a build made before HEAD
+// moved, or be a proxy in front of an older app: the message names the
+// process so a person can tell); and the results' own times, which the
+// helper writes and a hand-edited file can change. Request, screenshot and
+// manual entries carry no time at all, so aren't checked against the app.
+// appUrl "none" is for a ticket with no acceptance results: it is refused
+// when the ticket has any results under acceptanceDir.
 //
 // Carried over from the evidence.json already there: the owner's word on an
 // item whose id, text and kind are unchanged; pr and pageUrl; reasons for
@@ -25,6 +51,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { BUILD_WORDS, checkApp, latestStart, named } from "./app-check.mjs";
 import { FORMAT, STATUSES, validateEvidence } from "./evidence-format.mjs";
 
 export const EVIDENCE_FILE = "evidence.json";
@@ -223,8 +250,9 @@ export function checkDraft(draft, problems) {
 // each must have run at `commit` with nothing uncommitted, from a spec that
 // is in that commit. Every attempt of a test is looked at: a retry that
 // passed doesn't hide one that failed. Each entry's test status is kept in
-// `testStatus`, so a PASS can't rest on a test that failed.
-function acceptanceEntries({ dir, ticket, commit, worktree, draftIds, problems, notes, copies, testStatus }) {
+// `testStatus`, so a PASS can't rest on a test that failed. Every attempt of
+// the ticket's tests goes on `ran` ({ where, startedAt }), for the app check.
+function acceptanceEntries({ dir, ticket, commit, worktree, draftIds, problems, notes, copies, testStatus, ran }) {
   const byItem = new Map();
   let files;
   try {
@@ -269,6 +297,7 @@ function acceptanceEntries({ dir, ticket, commit, worktree, draftIds, problems, 
     attempts.sort((a, b) => (a.r.retry ?? 0) - (b.r.retry ?? 0));
     const { r, file } = attempts.at(-1);
     const where = `"${r.titlePath.join(" > ")}" (${path.dirname(file)})`;
+    for (const a of attempts) ran.push({ where: `"${a.r.titlePath.join(" > ")}" (${path.dirname(a.file)})`, startedAt: a.r.startedAt });
     const retries = new Set(attempts.map((a) => a.r.retry ?? 0));
     if (retries.size < attempts.length) {
       problems.push(`there are two results for the test ${where}: keep one run's results in the folder`);
@@ -369,6 +398,41 @@ function mergeReasons(changedCases, reasons, previous, notes) {
   return { ...changedCases, flagged };
 }
 
+// What stops the build trusting the app the results ran against (see "The
+// app" at the top), added to `problems`. `ran` is every attempt of the
+// ticket's tests: [{ where, startedAt }].
+function appProblems({ appUrl, worktree, commit, ran, ticket, acceptanceDir, problems }) {
+  if (typeof appUrl !== "string" || !appUrl) {
+    problems.push(
+      "no app given: pass --app-url with the URL of the ticket's app the acceptance results ran against (the build checks it started after the latest commit), or --app-url none for a ticket with no acceptance results",
+    );
+    return;
+  }
+  if (appUrl === "none") {
+    if (ran.length)
+      problems.push(
+        `--app-url none is only for a ticket with no acceptance results, but ${acceptanceDir} has ${ran.length} for ${ticket}: pass --app-url with the URL of the app they ran against`,
+      );
+    return;
+  }
+  // Without a commit there is no HEAD to compare with (already a problem).
+  if (!commit) return;
+  const { problem, app } = checkApp(appUrl, worktree, BUILD_WORDS);
+  if (problem) {
+    problems.push(problem);
+    return;
+  }
+  const appStarted = app.started.toISOString();
+  for (const r of ran) {
+    const t = typeof r.startedAt === "string" ? Date.parse(r.startedAt) : NaN;
+    if (Number.isNaN(t)) problems.push(`the results for ${r.where} don't say when the test started (update acceptance/_kit/ac.ts from the kit, then re-run)`);
+    else if (t <= latestStart(app.started))
+      problems.push(
+        `the results for ${r.where} started at ${r.startedAt}, before the app at ${appUrl} (${named(app)}) started at ${appStarted}: they ran against an app that has been restarted or replaced since; ${BUILD_WORDS.next}`,
+      );
+  }
+}
+
 // Everything the build would write, and what stops it. Options:
 //   draft          the parsed draft
 //   worktree       the ticket worktree (its HEAD is the commit covered)
@@ -377,8 +441,11 @@ function mergeReasons(changedCases, reasons, previous, notes) {
 //   sections       { testsFailBefore, changedCases, library }: file paths or null
 //   decisionsFile  the decision log, or null
 //   existing       the evidence.json already in the folder (parsed), or null
+//   appUrl         the URL of the ticket's app the acceptance results ran
+//                  against, or "none" for a ticket with no acceptance
+//                  results; required (see "The app" above)
 //   now            the time to stamp (a Date)
-export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, now = new Date() }) {
+export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, appUrl, now = new Date() }) {
   const problems = [];
   const notes = [];
   const copies = [];
@@ -411,9 +478,11 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   if (isObj(existing) && !prev) notes.push(`the evidence.json already there is for ${existing.ticket}, not ${draft.ticket}: nothing carried over`);
 
   const testStatus = new Map();
+  const ran = [];
   const steps = acceptanceDir
-    ? acceptanceEntries({ dir: acceptanceDir, ticket: draft.ticket, commit, worktree, draftIds, problems, notes, copies, testStatus })
+    ? acceptanceEntries({ dir: acceptanceDir, ticket: draft.ticket, commit, worktree, draftIds, problems, notes, copies, testStatus, ran })
     : new Map();
+  appProblems({ appUrl, worktree, commit, ran, ticket: draft.ticket, acceptanceDir, problems });
 
   const checklist = items.map((d) => {
     const acc = steps.get(d.id) ?? [];

@@ -4,8 +4,17 @@
 // is the reference page's own example; the acceptance results are written
 // here exactly as templates/acceptance/_kit/ac.ts writes them, and the section
 // files as the scripts write them.
+//
+// Every build needs the app the results ran against (--app-url), which must
+// have started after HEAD last moved and before the results. Here that app
+// is this test process, listening on a free port, and every git command
+// records its HEAD moves (the reflog) as long ago, through
+// GIT_COMMITTER_DATE: these tests are about the build's other rules. The app
+// rules are tested with real times and real servers in
+// evidence-build-app.test.mjs.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { parseDecisions, planBuild, stepItemId, writeBuild } from "../plugins/orchestrator-kit/scripts/evidence-build.mjs";
@@ -24,11 +33,22 @@ const VIDEO = Buffer.from("not really a webm, but the bytes must arrive intact")
 
 const tmp = tempDir("orch-kit-build-");
 after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+process.env.GIT_COMMITTER_DATE = "2020-01-01T00:00:00Z";
+let appUrl;
+const app = http.createServer((req, res) => res.end("ok"));
+before(async () => {
+  app.listen(0, "127.0.0.1");
+  await new Promise((r) => app.once("listening", r));
+  appUrl = `http://127.0.0.1:${app.address().port}`;
+  // Every result written below starts in a later second than the app.
+  await new Promise((r) => setTimeout(r, 1100));
+});
+after(() => app.close());
 let n = 0;
 
 // The acceptance-results.json ac.ts writes for one test, with `steps` as
 // [label, status, startMs, endMs].
-function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps, retry = 0, video = "video.webm", commit, dirty = false, status }) {
+function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps, retry = 0, video = "video.webm", commit, dirty = false, status, startedAt = new Date().toISOString() }) {
   const failed = steps.find((s) => s[1] !== "passed");
   return {
     title,
@@ -38,8 +58,8 @@ function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps,
     status: status ?? (failed ? "failed" : "passed"),
     ...(failed ? { error: "Error: expect(locator).toHaveText(expected) failed" } : {}),
     retry,
-    startedAt: "2026-11-30T14:00:01.120Z",
-    videoStartedAt: "2026-11-30T14:00:01.500Z",
+    startedAt,
+    videoStartedAt: startedAt,
     video,
     commit,
     dirty,
@@ -150,6 +170,7 @@ function build(s, { draft, extra = [], without = [] } = {}) {
     "--draft": s.draftFile,
     "--worktree": s.wt,
     "--evidence-dir": s.evidence,
+    "--app-url": appUrl,
     "--acceptance": path.join(s.wt, "acceptance", ".results"),
     "--tests-fail-before": path.join(s.files, "tests.json"),
     "--changed-cases": path.join(s.files, "changed.json"),
@@ -509,7 +530,7 @@ describe("writing", () => {
     // A newer run's video, then one of the files to copy goes missing
     // before the copy.
     fs.writeFileSync(path.join(s.out, "refunds-refund-reason-a-refund-records-its-reason-chromium", "video.webm"), "a newer video");
-    const plan = planBuild({ draft: DRAFT, worktree: s.wt, evidenceDir: s.evidence, acceptanceDir: path.join(s.wt, "acceptance", ".results"), existing: evidenceOf(s) });
+    const plan = planBuild({ draft: DRAFT, worktree: s.wt, evidenceDir: s.evidence, acceptanceDir: path.join(s.wt, "acceptance", ".results"), existing: evidenceOf(s), appUrl });
     assert.deepEqual(plan.problems, []);
     // The newer video is copied before this file, which is the last.
     const last = plan.copies.at(-1);
