@@ -21,7 +21,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
 
 - **Claude Code v2.1.295 or later.** The guards are wired with `"onFailure": "block"`, which older versions ignore: there, a guard that fails to load or crashes lets the tool run.
 - **git 2.31 or later.** The hooks and the worktree command use `git rev-parse --path-format=absolute`.
-- **Node 16.9 or later on PATH**, on every machine with the plugin enabled. The guards fail closed, so without Node every Bash, PowerShell, Edit and Write call is blocked in every repo while the plugin is enabled, not only in kit repos.
+- **Node 16.9 or later on PATH**, on every machine with the plugin enabled. The guards fail closed, so without Node every Bash, PowerShell, Edit and Write call is blocked in every repo while the plugin is enabled, not only in kit repos. `/kit-machine-setup`, `/kit-init`, `/kit-migrate` and `orchestrator-kit-reverify` need Node 17 or later (they use `structuredClone`); the kit's own tests need Node 21.
 - **gh**, logged in, for the PR gates and `/kit-migrate`.
 - Repos are npm-based.
 
@@ -69,9 +69,9 @@ Before the plugin, the kit was copied into each repo by an installer: `.claude/a
 2. lists every local change in the old copy against the kit version it came from, with a recommendation for each: bring into the plugin, keep as repo config, or drop;
 3. on your yes to that list and the plan, converts `guard-config.json` to `.claude/orchestrator-kit.json`, removes the old copies and their wiring (keeping `scripts/verify.mjs`, the `.env` deny rules and the notes folder), adds what's new through `/kit-init`, and carries the `CLAUDE.md` workflow facts into the project file and the guide;
 4. offers to remove the old `CLAUDE.md` section, showing the exact diff, and removes it only on your yes;
-5. runs the doctor and commits it all as one commit on a branch. The PR is yours to open.
+5. runs the doctor and, on your yes to the list of files, commits the migration's files, and only those, as one commit on a branch. The PR is yours to open.
 
-Old and new can run side by side: the plugin stays quiet in a repo without `.claude/orchestrator-kit.json`, so repos can move one at a time. To roll a migration back, revert its commit; in just-for-me mode, also delete `.claude/orchestrator-kit.json` and `.claude/orchestrator-kit/`, which aren't committed.
+Old and new can run side by side: the plugin stays quiet in a repo without `.claude/orchestrator-kit.json`, so repos can move one at a time. To roll a migration back, `orchestrator-kit-migrate rollback` shows, then on your yes makes, a revert of its commit on a new branch, and removes the files git never had (in just-for-me mode, the config and the project file).
 
 ## What's in the plugin
 

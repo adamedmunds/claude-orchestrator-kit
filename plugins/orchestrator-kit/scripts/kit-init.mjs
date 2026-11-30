@@ -392,6 +392,49 @@ export function oldKitFiles(root) {
   ];
 }
 
+// Why setup in `mode` can't write what it writes, checked before anything is
+// written (the kit config itself is checked separately): package.json or the
+// mode's settings file unreadable, a file where the acceptance library needs
+// a folder, a symlink or junction on the way, or the guide's own problems.
+// kit-migrate runs the same checks before it changes anything.
+// { problems, pkg, settingsRel, settings, ignoreRel, accFiles }
+export function setupProblems(root, mode) {
+  const abs = (rel) => path.join(root, ...rel.split("/"));
+  const problems = [];
+  const pkg = readJsonFile(abs("package.json"));
+  if (pkg.error) problems.push(`package.json ${pkg.error}. Fix it first.`);
+  const settingsRel = mode === "just-me" ? ".claude/settings.local.json" : ".claude/settings.json";
+  const settings = readJsonFile(abs(settingsRel));
+  if (settings.error) problems.push(`${settingsRel} ${settings.error}. Fix it by hand first; it is merged, never replaced.`);
+  else if (settings.exists && settings.data.enabledPlugins !== undefined && !isObject(settings.data.enabledPlugins))
+    problems.push(`\`enabledPlugins\` in ${settingsRel} isn't an object. Fix it by hand first.`);
+  const ignoreRel =
+    mode === "just-me"
+      ? path.relative(root, path.resolve(root, git(["rev-parse", "--git-path", "info/exclude"], root) ?? ".git/info/exclude")).split(path.sep).join("/")
+      : ".gitignore";
+  const accFiles = acceptanceFiles().map((f) => `${ACCEPTANCE_REL}/${f}`);
+  for (const rel of [ACCEPTANCE_REL, ...new Set(accFiles.map((f) => path.posix.dirname(f)))]) {
+    const st = fs.statSync(abs(rel), { throwIfNoEntry: false });
+    if (st && !st.isDirectory()) problems.push(`${rel} exists but isn't a folder, so the acceptance library can't go there. Move it aside first.`);
+  }
+  const links = new Set(); // each link once, however many files sit behind it
+  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel, ...accFiles]) {
+    const link = findLink(abs(rel), root);
+    if (link && !links.has(link) && links.add(link)) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
+  }
+  // A file where one of its files' folders must be.
+  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, settingsRel]) {
+    const parts = rel.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      const st = fs.statSync(abs(dir), { throwIfNoEntry: false });
+      if (st && !st.isDirectory()) problems.push(`${dir} is a file, but ${rel} goes in a folder of that name. Move it aside first.`);
+    }
+  }
+  problems.push(...guideTargetProblems(root));
+  return { problems: [...new Set(problems)], pkg, settingsRel, settings, ignoreRel, accFiles };
+}
+
 // --- main ------------------------------------------------------------------------
 
 function main() {
@@ -483,29 +526,9 @@ function main() {
     .replace(/"protectedBranches": \[[^\]]*\]/, `"protectedBranches": [${protectedBranches.map((b) => JSON.stringify(b)).join(", ")}]`)
     .replace(/"proofPages": "[a-z]*"/, `"proofPages": "${proofPages ?? "local"}"`);
   config ??= JSON.parse(configText);
-  const pkgFile = abs("package.json");
-  const pkg = readJsonFile(pkgFile);
-  if (pkg.error) problems.push(`package.json ${pkg.error}. Fix it first.`);
-  const settingsRel = mode === "just-me" ? ".claude/settings.local.json" : ".claude/settings.json";
-  const settings = readJsonFile(abs(settingsRel));
-  if (settings.error) problems.push(`${settingsRel} ${settings.error}. Fix it by hand first; it is merged, never replaced.`);
-  else if (settings.exists && settings.data.enabledPlugins !== undefined && !isObject(settings.data.enabledPlugins))
-    problems.push(`\`enabledPlugins\` in ${settingsRel} isn't an object. Fix it by hand first.`);
-  const ignoreRel =
-    mode === "just-me"
-      ? path.relative(root, path.resolve(root, git(["rev-parse", "--git-path", "info/exclude"], root) ?? ".git/info/exclude")).split(path.sep).join("/")
-      : ".gitignore";
-  const accFiles = acceptanceFiles().map((f) => `${ACCEPTANCE_REL}/${f}`);
-  for (const rel of [ACCEPTANCE_REL, ...new Set(accFiles.map((f) => path.posix.dirname(f)))]) {
-    const st = fs.statSync(abs(rel), { throwIfNoEntry: false });
-    if (st && !st.isDirectory()) problems.push(`${rel} exists but isn't a folder, so the acceptance library can't go there. Move it aside first.`);
-  }
-  const links = new Set(); // each link once, however many files sit behind it
-  for (const rel of [CONFIG_REL, PROJECT_REL, VERIFY_REL, "package.json", ignoreRel, settingsRel, ...accFiles]) {
-    const link = findLink(abs(rel), root);
-    if (link && !links.has(link) && links.add(link)) problems.push(`${path.relative(root, link) || rel} is a symlink or junction; the kit never writes through one. Replace it with a real file or folder.`);
-  }
-  problems.push(...guideTargetProblems(root));
+  const setup = setupProblems(root, mode);
+  problems.push(...setup.problems);
+  const { pkg, settingsRel, settings, ignoreRel, accFiles } = setup;
   if (problems.length) {
     // Each problem once: a link on the way to both the guide and other files is one link.
     console.error(`Nothing was written:\n${[...new Set(problems)].map((p) => `  - ${p}`).join("\n")}`);

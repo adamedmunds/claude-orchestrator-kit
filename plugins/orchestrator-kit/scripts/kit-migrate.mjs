@@ -12,8 +12,14 @@
 //   orchestrator-kit-migrate claude-md [--apply --expect <id>]
 //       Shows the exact removal of the old workflow section from CLAUDE.md,
 //       or makes it. Only after --apply, so its facts are carried over first.
-//   orchestrator-kit-migrate commit
-//       Commits the migration as one commit on its branch (again: amends it).
+//   orchestrator-kit-migrate commit [--apply --expect <id>]
+//       Shows what the migration's one commit would hold, or makes it (again:
+//       amends it). Only the migration's files: never the owner's untracked
+//       files from before, this machine's own files, or anything else staged.
+//   orchestrator-kit-migrate rollback [--apply --expect <id>]
+//       Shows, or does, the undo: a revert of the migration's commit on a new
+//       branch, and the files git never had (the config and project file in
+//       just-for-me mode) removed, and the ones it changed put back.
 //
 // The check stops (exit 1, no plan id) when: it isn't the main checkout; no
 // old kit is there; .claude/orchestrator-kit.json already exists; tracked
@@ -54,7 +60,7 @@ import { fileURLToPath } from "node:url";
 import { ConfigError, DEFAULTS, loadConfig } from "../hooks/config.mjs";
 import { PatternError, ticketRun } from "../hooks/pr-gate.mjs";
 import { inside } from "../hooks/worktrees.mjs";
-import { CONFIG_REL, GUIDE_REL, guideTargetProblems, oldKitFiles, PROJECT_REL } from "./kit-init.mjs";
+import { CONFIG_REL, GUIDE_REL, oldKitFiles, PROJECT_REL, setupProblems } from "./kit-init.mjs";
 import { findLink, formatJson, isObject, kitNamedAgents, lineDiff, LinkError, readJsonFile, readTextFile, safeWrite, timestamp, WriteError } from "./kit-lib.mjs";
 import { latestText, legacyKit, legacyPaths, normalize, textHash, versionName, versionsOf } from "./legacy-kit.mjs";
 
@@ -73,7 +79,8 @@ const DEFAULT_BRANCH = "kit-migrate";
 const USAGE = `Usage: orchestrator-kit-migrate [--mode just-me|whole-repo] [--proof-pages local|publish] [--branch <name>]
        orchestrator-kit-migrate --apply --expect <plan id> [the same options]
        orchestrator-kit-migrate claude-md [--apply --expect <id>]
-       orchestrator-kit-migrate commit`;
+       orchestrator-kit-migrate commit [--apply --expect <id>]
+       orchestrator-kit-migrate rollback [--apply --expect <id>]`;
 
 // --- small helpers ---------------------------------------------------------------
 
@@ -136,10 +143,12 @@ function linkedWorktrees(root) {
   }));
 }
 
-// The open PRs, from gh: { prs: [{ number, branch }] } or { error }.
+// The open PRs, from gh: { prs: [{ number, branch }], forks } or { error }.
+// A PR from a fork is left out (its branch isn't in this repo, so no push
+// here reaches it), and listed in `forks`.
 export function openPrs(root) {
   const script = process.env.ORCH_KIT_GH_SCRIPT;
-  const args = ["pr", "list", "--state", "open", "--json", "number,headRefName", "--limit", "1000"];
+  const args = ["pr", "list", "--state", "open", "--json", "number,headRefName,isCrossRepository", "--limit", "1000"];
   const r = script
     ? spawnSync(process.execPath, [script, ...args], { cwd: root, encoding: "utf8", timeout: 60000 })
     : spawnSync("gh", args, { cwd: root, encoding: "utf8", timeout: 60000 });
@@ -155,11 +164,11 @@ export function openPrs(root) {
     return { error: "gh's answer wasn't a list of PRs with a number and a branch" };
   if (list.length >= 1000) return { error: "gh listed 1000 open PRs, the most it lists at once, so some may be missing" };
   const seen = new Set();
-  const prs = list
-    .map((p) => ({ number: p.number, branch: p.headRefName }))
-    .filter((p) => !seen.has(p.number) && seen.add(p.number))
-    .sort((a, b) => a.number - b.number);
-  return { prs };
+  const all = list.filter((p) => !seen.has(p.number) && seen.add(p.number)).sort((a, b) => a.number - b.number);
+  return {
+    prs: all.filter((p) => p.isCrossRepository !== true).map((p) => ({ number: p.number, branch: p.headRefName })),
+    forks: all.filter((p) => p.isCrossRepository === true).map((p) => ({ number: p.number, branch: p.headRefName })),
+  };
 }
 
 // --- the old copy ------------------------------------------------------------------
@@ -177,11 +186,13 @@ export function oldCopy(root) {
   for (const f of present) f.text = normalize(fs.readFileSync(abs(root, f.rel), "utf8"));
 
   const kit = legacyKit();
+  // The version the most files match; a tie goes to the earliest (a later
+  // version only counts once a file it changed matches).
   let best = kit.versions.length - 1;
   let bestScore = -1;
   kit.versions.forEach((v, i) => {
     const score = present.filter((f) => v.files[f.kitRel] === textHash(f.text)).length;
-    if (score >= bestScore) [best, bestScore] = [i, score];
+    if (score > bestScore) [best, bestScore] = [i, score];
   });
 
   for (const f of present) {
@@ -190,6 +201,7 @@ export function oldCopy(root) {
     if (exact) {
       f.status = "unchanged";
       f.version = exact.versions.includes(best) ? best : exact.versions.at(-1);
+      f.baseText = exact.text;
       continue;
     }
     // The nearest version is the base: the fewest lines changed.
@@ -203,6 +215,7 @@ export function oldCopy(root) {
     }
     f.status = "changed";
     f.base = pick.v;
+    f.baseText = pick.v.text;
     f.version = pick.v.versions.includes(best) ? best : pick.v.versions.at(-1);
     f.diff = pick.diff;
   }
@@ -210,18 +223,47 @@ export function oldCopy(root) {
   return { files: present, best, missing };
 }
 
+// A lineDiff's hunks: [{ before: [lines], after: [lines] }], each with its
+// context lines, in order ("  ..." separates hunks).
+export function diffHunks(d) {
+  const hunks = [];
+  let cur = null;
+  for (const line of d.split("\n")) {
+    if (line === "  ...") {
+      cur = null;
+      continue;
+    }
+    if (!cur) hunks.push((cur = { before: [], after: [] }));
+    const [op, text] = [line.slice(0, 1), line.slice(2)];
+    if (op !== "+") cur.before.push(text);
+    if (op !== "-") cur.after.push(text);
+  }
+  return hunks.filter((h) => h.before.join("\n") !== h.after.join("\n"));
+}
+// Whether `lines` appear in `text`'s lines one after another (trailing
+// spaces ignored).
+function hasRun(textLines, lines) {
+  const t = textLines.map((l) => l.trimEnd());
+  const want = lines.map((l) => l.trimEnd());
+  if (!want.length) return true;
+  for (let i = 0; i + want.length <= t.length; i++) if (want.every((l, k) => t[i + k] === l)) return true;
+  return false;
+}
+
 // What to recommend for a changed code file (agent, hook, worktree script),
-// by comparing the change with the plugin's version of the file.
-function codeRecommendation(f) {
+// by comparing the change with the plugin's version of the file: "drop" only
+// when the plugin has every changed hunk as the repo has it, in order with
+// its context lines, and no longer has the hunk as the kit shipped it.
+// Anything less is "decide".
+export function codeRecommendation(f) {
   const counterpart = pluginCounterpart(f.rel);
   const pluginFile = counterpart && path.join(plugin, ...counterpart.split("/"));
   if (!pluginFile || !fs.existsSync(pluginFile)) return { rec: "decide", why: "The plugin has no file of that name" };
-  const pluginLines = new Set(normalize(fs.readFileSync(pluginFile, "utf8")).split("\n").map((l) => l.trim()));
-  const { added, removed } = diffCounts(f.diff);
-  const addedIn = added.filter((l) => l.trim()).every((l) => pluginLines.has(l.trim()));
-  const removedOut = removed.filter((l) => l.trim()).every((l) => !pluginLines.has(l.trim()));
-  if (addedIn && removedOut) return { rec: "drop", why: `The plugin's ${counterpart} already has this change` };
-  return { rec: "decide", why: `The plugin's ${counterpart} doesn't have this change` };
+  const pluginLines = normalize(fs.readFileSync(pluginFile, "utf8")).split("\n");
+  const hunks = diffHunks(f.diff);
+  if (hunks.length && hunks.every((h) => hasRun(pluginLines, h.after) && !hasRun(pluginLines, h.before)))
+    return { rec: "drop", why: `The plugin's ${counterpart} already has this change, with the same lines around it` };
+  return { rec: "decide", why: `The plugin's ${counterpart} doesn't have this change as it is here` };
 }
 
 // --- the old CLAUDE.md section -----------------------------------------------------
@@ -240,6 +282,20 @@ export function workflowSection(root) {
     return { rel, read, lines, start, end };
   }
   return null;
+}
+
+// Headings in the CLAUDE files that look like the old section's but aren't
+// "## Agent workflow" exactly: ["CLAUDE.md:12: ### Agent Workflow"].
+function nearWorkflowHeadings(root) {
+  const out = [];
+  for (const rel of CLAUDE_FILES) {
+    const read = readTextFile(abs(root, rel));
+    if (!read.exists || read.error) continue;
+    read.body.split(/\r?\n/).forEach((l, i) => {
+      if (/^#{1,6}\s.*(agent\s*workflow|workflow facts)/i.test(l)) out.push(`${rel}:${i + 1}: ${l.trim()}`);
+    });
+  }
+  return out;
 }
 
 // "- **Label:** value" bullets under "### Agent workflow facts" (continuation
@@ -428,6 +484,60 @@ function ownSettings(data, kitSettings) {
   return own;
 }
 
+// Values the repo changed in the kit's own settings entries (the hook
+// wiring, the Fable modelSettings, the plugin switches), against the kit
+// version `base` (its settings.json data). The migration removes or moves
+// these entries, so each change needs a decision. [{ what, now }]
+export function kitSettingsChanges(data, base) {
+  const out = [];
+  const handlers = (s) => {
+    const list = [];
+    for (const [event, groups] of Object.entries(isObject(s?.hooks) ? s.hooks : {}))
+      for (const g of Array.isArray(groups) ? groups : [])
+        for (const h of Array.isArray(g?.hooks) ? g.hooks : [])
+          if (typeof h?.command === "string" && OLD_WIRING.test(h.command)) list.push({ event, matcher: g.matcher, h, script: OLD_WIRING.exec(h.command)[1] });
+    return list;
+  };
+  const kitHandlers = handlers(base);
+  for (const mine of handlers(data)) {
+    const kitOne = kitHandlers.find((k) => k.event === mine.event && k.script === mine.script);
+    const name = `the ${mine.event} hook running .claude/hooks/${mine.script}`;
+    if (!kitOne) {
+      out.push({ what: `${name} isn't wired that way in the kit`, field: null });
+      continue;
+    }
+    if (JSON.stringify(mine.matcher) !== JSON.stringify(kitOne.matcher))
+      out.push({ what: `${name} has matcher ${JSON.stringify(mine.matcher)} (the kit's was ${JSON.stringify(kitOne.matcher)})`, field: "matcher", script: mine.script, event: mine.event });
+    for (const k of new Set([...Object.keys(mine.h), ...Object.keys(kitOne.h)]))
+      if (k !== "command" && JSON.stringify(mine.h[k]) !== JSON.stringify(kitOne.h[k]))
+        out.push({ what: `${name} has ${k} ${JSON.stringify(mine.h[k]) ?? "removed"} (the kit's was ${JSON.stringify(kitOne.h[k]) ?? "unset"})`, field: k, script: mine.script, event: mine.event });
+  }
+  const models = isObject(base?.modelSettings) ? base.modelSettings : {};
+  for (const [m, v] of Object.entries(models)) {
+    const mineV = isObject(data?.modelSettings) ? data.modelSettings[m] : undefined;
+    if (mineV !== undefined && JSON.stringify(mineV) !== JSON.stringify(v))
+      out.push({ what: `modelSettings["${m}"] is ${JSON.stringify(mineV)} (the kit's was ${JSON.stringify(v)})`, field: "modelSettings" });
+  }
+  for (const [p, v] of Object.entries(isObject(base?.enabledPlugins) ? base.enabledPlugins : {})) {
+    const mineV = isObject(data?.enabledPlugins) ? data.enabledPlugins[p] : undefined;
+    if (mineV !== undefined && mineV !== v) out.push({ what: `enabledPlugins["${p}"] is ${JSON.stringify(mineV)} (the kit's was ${JSON.stringify(v)})`, field: "enabledPlugins" });
+  }
+  return out;
+}
+
+// What the plugin's hooks.json has for one of the old kit's hook scripts:
+// "timeout 1200" and so on, in a few words, or null.
+function pluginHookWords(script, field) {
+  try {
+    const hooks = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8")).hooks;
+    for (const groups of Object.values(hooks))
+      for (const g of groups)
+        for (const h of g.hooks ?? [])
+          if (String(h.command).includes(`/hooks/${script}`)) return field === "matcher" ? `matcher ${JSON.stringify(g.matcher)}` : `${field} ${JSON.stringify(h[field]) ?? "unset"}`;
+  } catch {}
+  return null;
+}
+
 // JSON with two-space indents, short lists of plain values on one line (as
 // the kit's config template writes them).
 const configJson = (data) =>
@@ -536,6 +646,17 @@ export function gather(root, { mode, proofPages, branch }) {
       `.claude/hooks/ has ${guardLike.join(", ")}, which look like the old kit's guards but aren't files the kit shipped. Decide what each is for (bring it into the plugin, or remove it), move or rename it, then run this again.`,
     );
   for (const f of strangers.filter((x) => !guardLike.includes(x))) notes.push(`.claude/hooks/${f} isn't the kit's, so it stays.`);
+  // Kept hooks that import one of the kit's modules, which go.
+  const settingsText = readTextFile(abs(root, SETTINGS)).text ?? "";
+  const hookImports = [];
+  for (const f of strangers.filter((x) => !guardLike.includes(x) && /\.(m?js|cjs|ts)$/.test(x))) {
+    let text = "";
+    try {
+      text = fs.readFileSync(abs(root, `.claude/hooks/${f}`), "utf8");
+    } catch {}
+    const imports = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']\.\/([^"'/]+)["']/g)].map((m) => m[1]).filter((i) => kitHookNames.has(i));
+    if (imports.length) hookImports.push({ rel: `.claude/hooks/${f}`, imports: [...new Set(imports)], wired: settingsText.includes(`hooks/${f}`) });
+  }
 
   // Kit-named agents that aren't the kit's files (another file name).
   const kitAgentFiles = new Set(copy.files.map((f) => f.rel));
@@ -590,8 +711,9 @@ export function gather(root, { mode, proofPages, branch }) {
   // package.json: the wt script goes with scripts/worktree.mjs.
   const pkg = readJsonFile(abs(root, "package.json"));
   let wtScript = null;
-  if (pkg.error) problems.push(`package.json ${pkg.error}. Fix it first.`);
-  else if (pkg.exists && isObject(pkg.data.scripts) && typeof pkg.data.scripts.wt === "string" && /scripts\/worktree\.mjs/.test(pkg.data.scripts.wt)) {
+  if (pkg.error) {
+    // kit-init's checks below say so.
+  } else if (pkg.exists && isObject(pkg.data.scripts) && typeof pkg.data.scripts.wt === "string" && /scripts\/worktree\.mjs/.test(pkg.data.scripts.wt)) {
     wtScript = pkg.data.scripts.wt;
     edits.push({ rel: "package.json", before: pkg.text, after: withoutScript(pkg, "wt") });
   }
@@ -612,7 +734,9 @@ export function gather(root, { mode, proofPages, branch }) {
       problems.push(`${path.relative(root, link).split(path.sep).join("/")} is a symlink or junction; the kit never writes or deletes through one. Replace it with a real file or folder.`);
     }
   }
-  problems.push(...guideTargetProblems(root));
+  // kit-init's own checks, so a plan never stops part way through --apply
+  // on something kit-init would refuse.
+  for (const p of setupProblems(root, mode).problems) if (!problems.includes(p)) problems.push(p);
 
   // The CLAUDE.md section's facts.
   const section = workflowSection(root);
@@ -633,7 +757,7 @@ export function gather(root, { mode, proofPages, branch }) {
   return {
     problems,
     notes,
-    report: { copy, oldRead, oldConfig, newConfig, settingsWords, wtScript, extraAgents, section, facts, legacyPrs, startBranch, remove, edits, configText },
+    report: { copy, oldRead, oldConfig, newConfig, settingsWords, wtScript, extraAgents, section, facts, legacyPrs, startBranch, remove, edits, configText, hookImports, forks: gh.forks ?? [] },
     plan,
     id: sha(JSON.stringify(plan)),
   };
@@ -684,9 +808,36 @@ function localChanges(root, report) {
       });
     }
   }
+  // Settings: values changed in the kit's own entries, which go.
+  for (const f of copy.files.filter((x) => x.kitRel === SETTINGS)) {
+    let data = null;
+    let base = null;
+    try {
+      data = JSON.parse(f.text);
+      base = JSON.parse(f.baseText);
+    } catch {}
+    if (!data || !base) continue;
+    for (const c of kitSettingsChanges(data, base)) {
+      let why;
+      if (c.field === "modelSettings")
+        why = `Machine setup sets the Fable effort in each person's user settings now (effortLevel "high"), and the migration removes the repo's value. Bringing it in means changing machine setup`;
+      else if (c.field === "enabledPlugins")
+        why = `The kit lists the plugin in conflictingPlugins, and /kit-init switches it off. To keep it on, take it out of conflictingPlugins in ${CONFIG_REL} after the migration`;
+      else
+        why = `The plugin's hooks/hooks.json wires this hook now${c.script && pluginHookWords(c.script, c.field ?? "timeout") ? ` (${pluginHookWords(c.script, c.field ?? "timeout")})` : ""}, and the migration removes the repo's wiring`;
+      out.push({ what: `${f.rel}: ${c.what}`, rec: "decide: bring into the plugin, or drop", why });
+    }
+  }
   // Settings: what the repo added stays.
   for (const [rel, words] of Object.entries(settingsWords))
     for (const k of words.own) out.push({ what: `${rel}: ${k}`, rec: "keep as repo config", why: `It stays in ${rel}` });
+  // The repo's own hooks that import a kit module the migration removes.
+  for (const h of report.hookImports ?? [])
+    out.push({
+      what: `${h.rel}: the repo's own hook, kept, imports ${h.imports.map((i) => `./${i}`).join(", ")}, which the migration removes`,
+      rec: "decide: bring into the plugin, or drop",
+      why: `Once ${h.imports.join(", ")} ${h.imports.length > 1 ? "are" : "is"} gone the hook fails to load${h.wired ? `, and ${SETTINGS} still runs it` : ""}. Bring what it does into the plugin, or remove the hook (and its wiring), before migrating`,
+    });
   for (const f of copy.files.filter((x) => x.rel === SIDE_SETTINGS))
     out.push({ what: `${SIDE_SETTINGS}: install.mjs's copy of the kit's settings, left to merge by hand`, rec: "drop", why: "The plugin and machine setup replace it" });
   for (const rel of report.extraAgents)
@@ -722,7 +873,14 @@ function printCheck(root, g, opts) {
     for (const u of facts.unplaced) console.log(`  not carried (no place for it yet; decide where it goes): ${u.label ? `${u.label}: ` : ""}${u.value}`);
     for (const l of facts.otherLines) console.log(`  other text that isn't the kit's (decide where it goes): ${l}`);
     console.log(`  ${section.rel} itself is not edited. After --apply, orchestrator-kit-migrate claude-md shows the exact removal of the section, made only on the owner's yes.`);
-  } else console.log("\nOld workflow section: none found in CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md.");
+  } else {
+    const near = nearWorkflowHeadings(root);
+    if (near.length)
+      console.log(
+        `\nOld workflow section: not found under a "## Agent workflow" heading, so nothing is carried from it. These headings look like it:\n${near.map((n) => `  ${n}`).join("\n")}\n  Ask the owner whether one of them is the old section; its facts then go into the project file and the guide by hand.`,
+      );
+    else console.log(`\nOld workflow section: none found in ${CLAUDE_FILES.join(", ")}.`);
+  }
 
   for (const n of notes) console.log(`\nNote: ${n}`);
 
@@ -734,6 +892,7 @@ function printCheck(root, g, opts) {
   console.log(`\nWhat the migration does, on a new branch ${plan.branch} from ${report.startBranch ?? "HEAD"} (mode: ${opts.mode === "just-me" ? "just for me" : "whole repo"}; proof pages: ${opts.proofPages}):`);
   console.log(`  write   ${CONFIG_REL}:\n${indent(report.configText.trimEnd(), "          ")}`);
   console.log(`          legacyPrs: ${report.legacyPrs.length ? report.legacyPrs.map((p) => `#${p.number} ${p.branch}`).join(", ") : "none (no open PRs)"}`);
+  if (report.forks.length) console.log(`          left out, as PRs from forks (no push to this repo reaches their branches): ${report.forks.map((p) => `#${p.number} ${p.branch}`).join(", ")}`);
   for (const rel of report.remove) console.log(`  remove  ${rel}`);
   for (const e of report.edits) {
     if (e.after === null) console.log(`  remove  ${e.rel} (nothing left in it)`);
@@ -746,7 +905,7 @@ function printCheck(root, g, opts) {
   const tracked = report.remove.filter((rel) => git(["ls-files", "--error-unmatch", "--", rel], root) !== null);
   if (opts.mode === "just-me" && tracked.length)
     console.log(
-      `\nNote: the old kit is committed here, so teammates use it today. Once this is merged it's gone for them too, and in just-for-me mode the new config stays on this machine. Whole-repo mode keeps the kit on for everyone. Rolling back in just-for-me mode also means deleting ${CONFIG_REL} by hand (it isn't committed).`,
+      `\nNote: the old kit is committed here, so teammates use it today. Once this is merged it's gone for them too, and in just-for-me mode the new config stays on this machine. Whole-repo mode keeps the kit on for everyone. In just-for-me mode the config isn't committed, so a plain revert leaves it, and the plugin on: roll back with orchestrator-kit-migrate rollback, which removes it.`,
     );
   console.log(`\nPlan: ${id}`);
   console.log(
@@ -754,31 +913,102 @@ function printCheck(root, g, opts) {
   );
 }
 
+// --- what changed --------------------------------------------------------------------
+
+// Where the migration (and kit-init) write. Untracked files here, ignored
+// ones included, are either the owner's from before or the migration's.
+const SCOPE = ["acceptance", ".claude", "scripts", "package.json", "package-lock.json", ".gitignore", ...CLAUDE_FILES];
+
+// Untracked files under SCOPE (ignored ones too): { rel: content hash },
+// or null when git doesn't answer.
+function untrackedFiles(root) {
+  const r = spawnSync("git", ["ls-files", "--others", "-z", "--", ...SCOPE], { cwd: root, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  if (r.status !== 0) return null;
+  const out = {};
+  for (const rel of r.stdout.split("\0").filter(Boolean)) {
+    try {
+      out[rel] = sha(fs.readFileSync(abs(root, rel)));
+    } catch {}
+  }
+  return out;
+}
+
+// What changed in the checkout since commit `start`, with `before` the
+// untracked files then (untrackedFiles):
+// { created, changed: tracked files changed, deleted: tracked files gone,
+//   changedUntracked, deletedUntracked }, each a sorted list of paths.
+function changesSince(root, start, before) {
+  const now = untrackedFiles(root) ?? {};
+  const r = spawnSync("git", ["diff", "--name-status", "--no-renames", "-z", start, "--"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const parts = r.status === 0 ? r.stdout.split("\0").filter(Boolean) : [];
+  const changed = [];
+  const deleted = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) (parts[i] === "D" ? deleted : changed).push(parts[i + 1]);
+  return {
+    created: Object.keys(now).filter((p) => !(p in before)).sort(),
+    changed: changed.sort(),
+    deleted: deleted.sort(),
+    changedUntracked: Object.keys(before).filter((p) => p in now && now[p] !== before[p]).sort(),
+    deletedUntracked: Object.keys(before).filter((p) => !(p in now)).sort(),
+  };
+}
+
+// The steps that put the checkout back as it was before `changes`, in words.
+export function undoSteps(c, { start, startBranch, branch, backups }) {
+  const steps = [];
+  if (c.created.length) steps.push(`delete the files it created:\n${c.created.map((p) => `      ${p}`).join("\n")}`);
+  if (c.changed.length || c.deleted.length)
+    steps.push(`git restore --source=${start.slice(0, 12)} --staged --worktree -- ${[...c.changed, ...c.deleted].join(" ")}`);
+  for (const p of [...c.changedUntracked, ...c.deletedUntracked])
+    steps.push(backups[p] ? `put back ${p} from its copy, ${backups[p]}` : `${p} changed and git can't restore it (no copy was made)`);
+  if (branch) steps.push(`git switch ${startBranch ?? "-"}`, `git branch -D ${branch}`);
+  return steps;
+}
+
+const statePath = (gitDir) => path.join(gitDir, STATE);
+const readState = (gitDir) => (fs.existsSync(statePath(gitDir)) ? JSON.parse(fs.readFileSync(statePath(gitDir), "utf8")) : null);
+const writeState = (gitDir, state) => fs.writeFileSync(statePath(gitDir), `${JSON.stringify(state, null, 2)}\n`);
+
+// A backup folder for this run, made on first use, in the git folder (git
+// never shows it; a copy of settings.local.json can hold tokens).
+function backupMaker(root, commonDir) {
+  let run = null;
+  const made = {};
+  const backup = (rel) => {
+    const tracked = git(["ls-files", "--error-unmatch", "--", rel], root) !== null;
+    const clean = tracked && spawnSync("git", ["diff", "--quiet", "HEAD", "--", rel], { cwd: root }).status === 0;
+    if (clean || !exists(root, rel)) return null;
+    if (!run) {
+      const base = path.join(commonDir, "orchestrator-kit-backups", timestamp());
+      run = base;
+      for (let i = 2; fs.existsSync(run); i++) run = `${base}-${i}`;
+    }
+    const to = path.join(run, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(abs(root, rel), to);
+    made[rel] = to;
+    return to;
+  };
+  return { backup, made };
+}
+
 // --- apply -------------------------------------------------------------------------
 
 function apply(repo, g, opts) {
   const { root, commonDir, gitDir } = repo;
   const { report, plan } = g;
+  const before = untrackedFiles(root);
+  if (!before) return fail("git ls-files failed here. Nothing was written.");
+  const { backup, made: backups } = backupMaker(root, commonDir);
+  // Untracked files kit-init may rewrite get a copy too.
+  for (const rel of [LOCAL_SETTINGS]) if (rel in before) backup(rel);
   const done = [];
   const say = (what) => done.push(what);
-  let backupRun = null;
-  const backup = (rel) => {
-    const tracked = git(["ls-files", "--error-unmatch", "--", rel], root) !== null;
-    const clean = tracked && spawnSync("git", ["diff", "--quiet", "HEAD", "--", rel], { cwd: root }).status === 0;
-    if (clean || !exists(root, rel)) return null;
-    if (!backupRun) {
-      const base = path.join(commonDir, "orchestrator-kit-backups", timestamp());
-      backupRun = base;
-      for (let i = 2; fs.existsSync(backupRun); i++) backupRun = `${base}-${i}`;
-    }
-    const to = path.join(backupRun, ...rel.split("/"));
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    fs.copyFileSync(abs(root, rel), to);
-    return to;
-  };
   const stopped = (msg) => {
+    const c = changesSince(root, plan.head, before);
+    const steps = undoSteps(c, { start: plan.head, startBranch: report.startBranch, branch: plan.branch, backups });
     console.error(
-      `${msg}\n\nStopped part way, on branch ${plan.branch}. Done so far:\n${done.map((d) => `  - ${d}`).join("\n") || "  - nothing"}\n${backupRun ? `Backups of files git can't restore: ${backupRun}\n` : ""}To start again: git restore --source=HEAD --staged --worktree -- . ; delete the new files git status lists; git switch ${report.startBranch ?? "-"} ; git branch -D ${plan.branch}`,
+      `${msg}\n\nStopped part way, on branch ${plan.branch}. Done so far:\n${done.map((d) => `  - ${d}`).join("\n") || "  - nothing"}\n\nTo put the repo back as it was:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}`,
     );
     return 1;
   };
@@ -799,13 +1029,13 @@ function apply(repo, g, opts) {
       const saved = backup(e.rel);
       if (e.after === null) fs.rmSync(abs(root, e.rel));
       else safeWrite(abs(root, e.rel), e.after, { stopAt: root });
-      say(`${e.after === null ? "removed" : "updated"} ${e.rel}${saved ? ` (backup: ${saved})` : ""}`);
+      say(`${e.after === null ? "removed" : "updated"} ${e.rel}${saved ? ` (copy: ${saved})` : ""}`);
     }
     // 4. The old copies.
     for (const rel of report.remove) {
       const saved = backup(rel);
       fs.rmSync(abs(root, rel));
-      say(`removed ${rel}${saved ? ` (backup: ${saved})` : ""}`);
+      say(`removed ${rel}${saved ? ` (copy: ${saved})` : ""}`);
     }
     for (const dir of [".claude/hooks", ".claude/agents", "scripts"])
       try {
@@ -828,37 +1058,42 @@ function apply(repo, g, opts) {
 
   // 6. The CLAUDE.md facts.
   const carried = [];
-  for (const file of ["project", "guide"]) {
-    const rel = file === "project" ? PROJECT_REL : `${GUIDE_REL}/SKILL.md`;
-    const read = readTextFile(abs(root, rel));
-    if (!read.exists || read.error) continue;
-    let text = read.text;
-    const items = [...(report.facts?.carry ?? []).filter((c) => c.file === file)];
-    if (file === "project") items.unshift({ heading: "Notes folder", value: `\`${report.newConfig.notesDir ?? DEFAULTS.notesDir}\` (\`notesDir\` in \`${CONFIG_REL}\`)`, label: "notesDir" });
-    // Facts for the same heading go together, one per line.
-    const byHeading = new Map();
-    for (const c of items) byHeading.set(c.heading, [...(byHeading.get(c.heading) ?? []), c.value]);
-    for (const [heading, values] of byHeading) {
-      const next = fillHeading(text, heading, values.join(file === "guide" ? " " : "\n"), { draft: file === "guide" });
-      if (next !== text) carried.push(`${rel}: ${heading}`);
-      else if (file !== "project" || heading !== "Notes folder") carried.push(`${rel}: ${heading} NOT carried (that heading is already filled in, or missing)`);
-      text = next;
+  try {
+    for (const file of ["project", "guide"]) {
+      const rel = file === "project" ? PROJECT_REL : `${GUIDE_REL}/SKILL.md`;
+      const read = readTextFile(abs(root, rel));
+      if (!read.exists || read.error) continue;
+      let text = read.text;
+      const items = [...(report.facts?.carry ?? []).filter((c) => c.file === file)];
+      if (file === "project") items.unshift({ heading: "Notes folder", value: `\`${report.newConfig.notesDir ?? DEFAULTS.notesDir}\` (\`notesDir\` in \`${CONFIG_REL}\`)`, label: "notesDir" });
+      // Facts for the same heading go together.
+      const byHeading = new Map();
+      for (const c of items) byHeading.set(c.heading, [...(byHeading.get(c.heading) ?? []), c.value]);
+      for (const [heading, values] of byHeading) {
+        const next = fillHeading(text, heading, values.join(file === "guide" ? " " : "\n"), { draft: file === "guide" });
+        if (next !== text) carried.push(`${rel}: ${heading}`);
+        else if (file !== "project" || heading !== "Notes folder") carried.push(`${rel}: ${heading} NOT carried (that heading is already filled in, or missing)`);
+        text = next;
+      }
+      if (text !== read.text) safeWrite(abs(root, rel), text, { stopAt: root });
     }
-    if (text !== read.text) safeWrite(abs(root, rel), text, { stopAt: root });
+  } catch (e) {
+    return stopped(e instanceof LinkError || e instanceof WriteError ? e.message : `orchestrator-kit-migrate failed: ${e?.stack ?? e}`);
   }
 
-  // The state, for claude-md and commit.
-  const state = {
+  // The state, for claude-md, commit and rollback: what this run changed,
+  // and the untracked files that were there before it (the owner's).
+  writeState(gitDir, {
     branch: plan.branch,
     start: plan.head,
     startBranch: report.startBranch,
     mode: opts.mode,
-    removed: [...report.remove, ...report.edits.filter((e) => e.after === null).map((e) => e.rel)],
-    edited: report.edits.filter((e) => e.after !== null).map((e) => e.rel),
+    before,
+    applied: changesSince(root, plan.head, before),
+    backups,
     claudeMd: null,
     commit: null,
-  };
-  fs.writeFileSync(path.join(gitDir, STATE), `${JSON.stringify(state, null, 2)}\n`);
+  });
 
   console.log(`Orchestrator kit migration applied in ${root}, on branch ${plan.branch}\n`);
   for (const d of done) console.log(`  ${d}`);
@@ -870,50 +1105,82 @@ function apply(repo, g, opts) {
   3. Install the acceptance library's tools (kit-init printed the step), on the owner's yes.
   4. Run orchestrator-kit-doctor. Until the migration is merged, the "on base branch" checks fail: ticket worktrees are made from the base branch.
   5. ${report.section ? `Offer to remove the old section from ${report.section.rel}: orchestrator-kit-migrate claude-md shows the exact change.` : "No old CLAUDE.md section to remove."}
-  6. orchestrator-kit-migrate commit: one commit on ${plan.branch}, for a PR the owner opens.`);
+  6. orchestrator-kit-migrate commit shows what one commit on ${plan.branch} would hold; with --apply --expect <id>, on the owner's yes, it makes it.`);
   return 0;
 }
 
 // --- claude-md ------------------------------------------------------------------------
 
 function claudeMd(repo, args) {
-  const { root, gitDir } = repo;
-  const stateFile = path.join(gitDir, STATE);
-  if (!fs.existsSync(stateFile)) return fail("Run the migration first (orchestrator-kit-migrate, then --apply): the section's facts are carried over before it can go.");
+  const { root, gitDir, commonDir } = repo;
+  const state = readState(gitDir);
+  if (!state) return fail("Run the migration first (orchestrator-kit-migrate, then --apply): the section's facts are carried over before it can go.");
   const section = workflowSection(root);
   if (!section) {
-    console.log("No old workflow section (## Agent workflow) in CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md. Nothing to remove.");
+    console.log(`No old workflow section (## Agent workflow) in ${CLAUDE_FILES.join(", ")}. Nothing to remove.`);
     return 0;
   }
+  const tracked = git(["ls-files", "--error-unmatch", "--", section.rel], root) !== null;
   const after = withoutSection(section);
   const id = sha(`${section.rel}\0${section.read.text}\0${after}`);
   if (!args.apply) {
     console.log(`The old workflow section in ${section.rel} (lines ${section.start + 1}-${section.end}). Removing it would change ${section.rel} like this:\n`);
     console.log(lineDiff(section.read.text, after));
     console.log(
-      `\n${section.rel} shapes every Claude session in this repo, not only the kit's. Remove the section only on the owner's yes; if they say no, it stays and the kit doesn't rely on it.\nTo make exactly this change: orchestrator-kit-migrate claude-md --apply --expect ${id}`,
+      `\n${section.rel} shapes every Claude session in this repo, not only the kit's. Remove the section only on the owner's yes; if they say no, it stays and the kit doesn't rely on it.${tracked ? "" : `\ngit doesn't track ${section.rel}, so the change isn't committed: a copy of the file as it is now is kept first, and rollback puts it back.`}\nTo make exactly this change: orchestrator-kit-migrate claude-md --apply --expect ${id}`,
     );
     return 0;
   }
   if (args.expect !== id)
     return fail(`Refusing to change ${section.rel}: it changed since the diff was shown, or the id is wrong (id ${id}, expected ${args.expect ?? "none"}). Show the diff again (orchestrator-kit-migrate claude-md) and ask again. Nothing was written.`);
   if (findLink(abs(root, section.rel), root)) return fail(`${section.rel} is a symlink or junction; the kit never writes through one.`);
+  // A copy first when git can't restore it (an untracked CLAUDE.local.md).
+  const saved = backupMaker(root, commonDir).backup(section.rel);
   // The one place the kit writes CLAUDE.md: the owner approved this exact change.
   safeWrite(abs(root, section.rel), after, { stopAt: root });
-  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
   state.claudeMd = section.rel;
-  fs.writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`);
-  console.log(`Removed the old workflow section from ${section.rel}. orchestrator-kit-migrate commit includes it.`);
+  if (saved) state.backups = { ...state.backups, [section.rel]: saved };
+  writeState(gitDir, state);
+  console.log(
+    `Removed the old workflow section from ${section.rel}. ${tracked ? "The migration's commit includes it." : `git doesn't track ${section.rel}, so it isn't committed. A copy of it as it was is in ${saved}; rollback puts it back.`}`,
+  );
   return 0;
 }
 
 // --- commit ---------------------------------------------------------------------------
 
-function commit(repo) {
+// What the migration's commit holds: { add, rm, left, mine } (paths), from
+// what --apply changed, what the later steps (the guide, Playwright, the
+// CLAUDE.md section) changed where they work, never the owner's untracked
+// files from before, nor this machine's own files.
+function commitPlan(root, state) {
+  const c = changesSince(root, state.start, state.before);
+  const ignored = (rel) => spawnSync("git", ["check-ignore", "-q", "--no-index", "--", rel], { cwd: root }).status === 0;
+  const under = (rel, dir) => rel === dir || rel.startsWith(`${dir}/`);
+  const machineOnly = (rel) =>
+    rel === LOCAL_SETTINGS || (state.mode === "just-me" && (rel === CONFIG_REL || under(rel, path.posix.dirname(PROJECT_REL)))) || (CLAUDE_FILES.includes(rel) && rel !== state.claudeMd);
+  // Committed even when git ignores them (the old kit's .gitignore hides .claude/).
+  const forced = (rel) => under(rel, GUIDE_REL) || (state.mode === "whole-repo" && [CONFIG_REL, SETTINGS].includes(rel)) || (state.mode === "whole-repo" && under(rel, path.posix.dirname(PROJECT_REL)));
+  const applied = new Set([...(state.applied?.created ?? []), ...(state.applied?.changed ?? []), ...(state.applied?.deleted ?? [])]);
+  const followUp = (rel) =>
+    under(rel, GUIDE_REL) || under(rel, "acceptance") || ["package.json", "package-lock.json", "scripts/verify.mjs", ".gitignore", SETTINGS].includes(rel) || rel === state.claudeMd;
+  const add = [];
+  const rm = [];
+  const left = [];
+  for (const rel of [...c.created, ...c.changed]) {
+    if (machineOnly(rel)) continue;
+    const ok = !machineOnly(rel) && (applied.has(rel) || followUp(rel)) && (!ignored(rel) || forced(rel));
+    (ok ? add : left).push(rel);
+  }
+  for (const rel of c.deleted) (!machineOnly(rel) && (applied.has(rel) || followUp(rel)) ? rm : left).push(rel);
+  const mine = Object.keys(state.before).filter((rel) => exists(root, rel));
+  return { add: add.sort(), rm: rm.sort(), left: left.sort(), mine };
+}
+
+function commit(repo, args) {
   const { root, gitDir } = repo;
-  const stateFile = path.join(gitDir, STATE);
-  if (!fs.existsSync(stateFile)) return fail("No migration to commit here: run orchestrator-kit-migrate, then --apply, first.");
-  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  const state = readState(gitDir);
+  if (!state) return fail("No migration to commit here: run orchestrator-kit-migrate, then --apply, first.");
   const current = git(["branch", "--show-current"], root);
   if (current !== state.branch) return fail(`The migration is on ${state.branch}, but ${current || "a detached HEAD"} is checked out. Switch to ${state.branch} first.`);
   const head = git(["rev-parse", "HEAD"], root);
@@ -922,45 +1189,43 @@ function commit(repo) {
     if (state.commit === head && git(["rev-parse", "HEAD^"], root) === state.start) amend = true;
     else return fail(`${state.branch} has commits since the migration started that aren't its own commit. Commit the migration by hand, as one commit.`);
   }
+  const p = commitPlan(root, state);
+  const paths = [...p.add, ...p.rm];
+  const id = sha(JSON.stringify({ head, amend, add: p.add.map((rel) => [rel, sha(fs.readFileSync(abs(root, rel)))]), rm: p.rm }));
+  // Anything staged that isn't the migration's: refuse, never sweep it in.
+  const staged = (git(["diff", "--cached", "--name-only", "-z", "HEAD"], root) ?? "").split("\0").filter(Boolean);
+  const foreign = staged.filter((rel) => !paths.includes(rel));
+  const leftWords = () =>
+    [
+      p.left.length && `Changed since the migration started, but not the migration's:\n${p.left.map((rel) => `    ${rel}`).join("\n")}`,
+      p.mine.length && `Untracked files that were there before the migration (yours):\n${p.mine.map((rel) => `    ${rel}`).join("\n")}`,
+    ].filter(Boolean);
 
-  // Each file meant to be committed, by name (so ignored ones are added
-  // with -f and nothing else is swept in).
-  const walk = (rel) => {
-    const out = [];
-    const go = (r) => {
-      let entries = [];
-      try {
-        entries = fs.readdirSync(abs(root, r), { withFileTypes: true });
-      } catch {}
-      for (const e of entries) {
-        const child = `${r}/${e.name}`;
-        if (e.isDirectory()) go(child);
-        else if (e.isFile()) out.push(child);
-      }
-    };
-    go(rel);
-    return out;
-  };
-  const tracked = (rel) => git(["ls-files", "--error-unmatch", "--", rel], root) !== null;
-  // A CLAUDE file git doesn't track (CLAUDE.local.md is personal) stays out.
-  const claude = state.claudeMd && tracked(state.claudeMd) ? [state.claudeMd] : [];
-  // An edited file goes in only if git tracks it: settings.local.json is
-  // this machine's (it can hold tokens), never the repo's.
-  const edited = state.edited.filter((rel) => rel !== LOCAL_SETTINGS && tracked(rel));
-  const forced = [...walk(GUIDE_REL), ...(state.mode === "whole-repo" ? [CONFIG_REL, PROJECT_REL, SETTINGS] : []), ...edited, ...claude].filter((rel) => exists(root, rel));
-  const plain = ["acceptance", "scripts/verify.mjs", "package.json", "package-lock.json", ".gitignore"].filter((rel) => exists(root, rel));
-  const gone = [...state.removed].filter((rel) => !exists(root, rel) && tracked(rel));
-  const run = (args) => spawnSync("git", args, { cwd: root, encoding: "utf8" });
-  for (const [args, list] of [
-    [["add", "-f", "--"], forced],
-    [["add", "-A", "--"], plain],
-    [["rm", "-q", "--cached", "--ignore-unmatch", "--"], gone],
-  ]) {
-    if (!list.length) continue;
-    const r = run([...args, ...list]);
-    if (r.status !== 0) return fail(`git ${args[0]} failed: ${firstLine(r.stderr)}`);
+  if (!args.apply) {
+    console.log(`The migration's commit, ${amend ? "amending" : "on"} ${state.branch}, would hold:\n`);
+    for (const rel of p.add) console.log(`  ${exists(root, rel) && git(["ls-files", "--error-unmatch", "--", rel], root) !== null ? "change" : "add   "}  ${rel}`);
+    for (const rel of p.rm) console.log(`  remove  ${rel}`);
+    if (!paths.length) console.log("  nothing");
+    const lw = leftWords();
+    if (lw.length) console.log(`\nNot in the commit:\n  ${lw.join("\n  ")}`);
+    if (foreign.length) console.log(`\nStaged, and not the migration's (unstage them before committing):\n${foreign.map((rel) => `    ${rel}`).join("\n")}`);
+    console.log(`\nCommit: ${id}\nTo make exactly this commit: orchestrator-kit-migrate commit --apply --expect ${id}`);
+    return 0;
   }
-  if (run(["diff", "--cached", "--quiet"]).status === 0 && !amend) return fail("Nothing staged to commit.");
+  if (args.expect !== id)
+    return fail(`Refusing to commit: the files changed since the list was shown, or the id is wrong (id ${id}, expected ${args.expect ?? "none"}). Show it again (orchestrator-kit-migrate commit) and ask again. Nothing was committed.`);
+  if (foreign.length)
+    return fail(`Refusing to commit: these are staged and aren't the migration's:\n${foreign.map((rel) => `  ${rel}`).join("\n")}\nUnstage them (git restore --staged -- <file>) and run this again. Nothing was committed.`);
+  if (!paths.length && !amend) return fail("Nothing to commit.");
+  const run = (a) => spawnSync("git", a, { cwd: root, encoding: "utf8" });
+  if (p.add.length) {
+    const r = run(["add", "-f", "--", ...p.add]);
+    if (r.status !== 0) return fail(`git add failed: ${firstLine(r.stderr)}`);
+  }
+  if (p.rm.length) {
+    const r = run(["rm", "-q", "--cached", "--ignore-unmatch", "--", ...p.rm]);
+    if (r.status !== 0) return fail(`git rm failed: ${firstLine(r.stderr)}`);
+  }
   const message = [
     "Migrate to the orchestrator-kit plugin",
     "",
@@ -968,18 +1233,76 @@ function commit(repo) {
     "wiring, the worktree script) and sets the repo up for the plugin. Made by",
     "/kit-migrate.",
     "",
-    "Rolling back: revert this commit.",
+    "Rolling back: orchestrator-kit-migrate rollback.",
   ].join("\n");
-  const r = run(["commit", "-q", ...(amend ? ["--amend"] : []), "-m", message]);
+  // Only these paths, whatever else the index holds. A removal the commit
+  // being amended already has isn't a path git knows any more.
+  const spec = [...p.add, ...p.rm.filter((rel) => spawnSync("git", ["cat-file", "-e", `HEAD:${rel}`], { cwd: root }).status === 0)];
+  const r = run(["commit", "-q", ...(amend ? ["--amend"] : []), "-m", message, ...(spec.length ? ["--", ...spec] : [])]);
   if (r.status !== 0) return fail(`git commit failed: ${firstLine(r.stderr) || firstLine(r.stdout)}`);
   state.commit = git(["rev-parse", "HEAD"], root);
-  fs.writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`);
-  const left = git(["status", "--porcelain=v1"], root);
+  writeState(gitDir, state);
   console.log(`${amend ? "Amended" : "Committed"} the migration as ${state.commit.slice(0, 7)} on ${state.branch}.`);
-  if (left) console.log(`\nNot in the commit (check none of it belongs there):\n${indent(left, "  ")}`);
-  console.log(
-    `\nThe PR is the owner's to open: git push -u origin ${state.branch}, then gh pr create. Rolling back later: revert the commit${state.mode === "just-me" ? `, and delete ${CONFIG_REL} and .claude/orchestrator-kit/ (in just-for-me mode they aren't committed)` : ""}.`,
-  );
+  const lw = leftWords();
+  if (lw.length) console.log(`\nNot in the commit (check none of it belongs there):\n  ${lw.join("\n  ")}`);
+  console.log(`\nThe PR is the owner's to open: git push -u origin ${state.branch}, then gh pr create. Rolling back later: orchestrator-kit-migrate rollback.`);
+  return 0;
+}
+
+// --- rollback -------------------------------------------------------------------------
+
+// Undoing a migration whose commit is in HEAD's history: a revert of that
+// commit on a new branch, then this machine's files it left (the config and
+// project file in just-for-me mode, which git never had) removed, and the
+// untracked files it changed put back from their copies.
+function rollback(repo, args) {
+  const { root, gitDir } = repo;
+  const state = readState(gitDir);
+  if (!state?.commit) return fail("No committed migration recorded here (orchestrator-kit-migrate commit). Revert the migration's commit by hand.");
+  if (spawnSync("git", ["merge-base", "--is-ancestor", state.commit, "HEAD"], { cwd: root }).status !== 0)
+    return fail(`The migration's commit ${state.commit.slice(0, 7)} isn't in this branch's history. Switch to the branch it was merged into, then run this again.`);
+  const dirty = git(["status", "--porcelain=v1", "--untracked-files=no"], root);
+  if (dirty) return fail(`Tracked files have uncommitted changes:\n${indent(dirty, "  ")}\nCommit or stash them first. Nothing was changed.`);
+  const branch = `${state.branch}-rollback`;
+  if (git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], root) !== null) return fail(`The branch ${branch} already exists. Delete it first. Nothing was changed.`);
+  const inCommit = new Set((git(["show", "--name-only", "--format=", "-z", state.commit], root) ?? "").split("\0").filter(Boolean));
+  const tracked = (rel) => git(["ls-files", "--error-unmatch", "--", rel], root) !== null;
+  // What the migration made that git doesn't have, and won't remove.
+  const created = (state.applied?.created ?? []).filter((rel) => exists(root, rel) && !inCommit.has(rel) && !tracked(rel));
+  const kitOwn = created.filter((rel) => rel === CONFIG_REL || rel.startsWith(`${path.posix.dirname(PROJECT_REL)}/`));
+  const restore = Object.entries(state.backups ?? {}).filter(([rel, copy]) => !tracked(rel) && fs.existsSync(copy));
+  const id = sha(JSON.stringify({ head: git(["rev-parse", "HEAD"], root), commit: state.commit, kitOwn, restore }));
+  const steps = [
+    `create the branch ${branch} from ${git(["branch", "--show-current"], root) || "HEAD"}, and revert the migration's commit ${state.commit.slice(0, 7)} there (the old kit's files come back${state.mode === "whole-repo" ? ", the kit config goes" : ""})`,
+    ...kitOwn.map((rel) => `delete ${rel} (this machine's; git never had it)`),
+    ...restore.map(([rel, copy]) => `put back ${rel} from its copy, ${copy}`),
+  ];
+  if (!args.apply) {
+    console.log(`Rolling back the migration would:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}`);
+    const others = created.filter((rel) => !kitOwn.includes(rel));
+    if (others.length) console.log(`\nLeft as they are (made during the migration, not committed):\n${others.map((rel) => `  ${rel}`).join("\n")}`);
+    console.log(`\nWithout ${CONFIG_REL}, the plugin's hooks do nothing in this repo, and the old kit's hooks run again.\nRollback: ${id}\nTo do exactly this: orchestrator-kit-migrate rollback --apply --expect ${id}`);
+    return 0;
+  }
+  if (args.expect !== id)
+    return fail(`Refusing to roll back: something changed since the steps were shown, or the id is wrong (id ${id}, expected ${args.expect ?? "none"}). Show them again (orchestrator-kit-migrate rollback) and ask again. Nothing was changed.`);
+  const run = (a) => spawnSync("git", a, { cwd: root, encoding: "utf8" });
+  let r = run(["switch", "-c", branch]);
+  if (r.status !== 0) return fail(`Couldn't create the branch ${branch}: ${firstLine(r.stderr)}. Nothing was changed.`);
+  r = run(["revert", "--no-edit", state.commit]);
+  if (r.status !== 0) {
+    run(["revert", "--abort"]);
+    return fail(`git revert of ${state.commit.slice(0, 7)} failed (${firstLine(r.stderr) || firstLine(r.stdout)}), and was aborted. You're on ${branch}; nothing else was changed. Revert it by hand, resolving the conflicts.`);
+  }
+  for (const rel of kitOwn) fs.rmSync(abs(root, rel), { force: true });
+  try {
+    fs.rmdirSync(abs(root, path.posix.dirname(PROJECT_REL)));
+  } catch {}
+  for (const [rel, copy] of restore) {
+    fs.mkdirSync(path.dirname(abs(root, rel)), { recursive: true });
+    fs.copyFileSync(copy, abs(root, rel));
+  }
+  console.log(`Rolled back, on ${branch}:\n${steps.map((s) => `  ${s}`).join("\n")}\n\nThe PR is the owner's to open: git push -u origin ${branch}, then gh pr create.`);
   return 0;
 }
 
@@ -992,7 +1315,7 @@ function fail(msg) {
 
 function main() {
   const argv = process.argv.slice(2);
-  const sub = ["claude-md", "commit"].includes(argv[0]) ? argv.shift() : null;
+  const sub = ["claude-md", "commit", "rollback"].includes(argv[0]) ? argv.shift() : null;
   const opts = { mode: "just-me", proofPages: "local", branch: DEFAULT_BRANCH, apply: false, expect: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -1010,12 +1333,13 @@ function main() {
   if (!["local", "publish"].includes(opts.proofPages)) return fail(`--proof-pages must be local or publish, not ${opts.proofPages ?? "nothing"}.\n${USAGE}`);
   if (opts.apply && !opts.expect) return fail(`--apply needs --expect <plan id>: the id the check printed, for the changes the owner approved.\n${USAGE}`);
   if (!opts.apply && opts.expect) return fail(`--expect goes with --apply.\n${USAGE}`);
-  if (sub === "commit" && argv.length) return fail(`commit takes no options.\n${USAGE}`);
+  if (sub && argv.some((a) => !["--apply", "--expect", opts.expect].includes(a))) return fail(`${sub} takes only --apply --expect <id>.\n${USAGE}`);
 
   const repo = repoAt(process.cwd());
   if (repo.error) return fail(repo.error);
   if (sub === "claude-md") return claudeMd(repo, opts);
-  if (sub === "commit") return commit(repo);
+  if (sub === "commit") return commit(repo, opts);
+  if (sub === "rollback") return rollback(repo, opts);
 
   const g = gather(repo.root, opts);
   if (!opts.apply) {
