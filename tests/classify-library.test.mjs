@@ -196,7 +196,7 @@ describe("the base app is checked before anything is sorted", () => {
   const runner = (baseApp, log) => ({ cases, url, runs, side }) => {
     log.push([side, url, cases.map((c) => c.test)]);
     const app = url === base.baseUrl ? baseApp : "branch";
-    const passes = (t) => (t === "passes" && app !== "other") || (t === "new behaviour" && app === "branch");
+    const passes = (t) => (t.startsWith("passes") && app !== "other") || (t === "new behaviour" && app === "branch");
     return new Map(cases.map((c) => [c.key, { passed: passes(c.test) ? runs : 0, runs }]));
   };
   const sides = (log) => log.map(([side, , t]) => [side, t]);
@@ -231,6 +231,13 @@ describe("the base app is checked before anything is sorted", () => {
     assert.match(why, /couldn't confirm the app at http:\/\/127\.0\.0\.1:2 is the base: every one of this ticket's own cases .*"new behaviour"/);
     assert.deepEqual(library.brokeIt.map((c) => [c.test, c.base]), [["breaks", null]]);
     assert.equal(library.baseCommit, null);
+  });
+  test("one of the ticket's own cases failing on the base is enough, even when another passes there", async () => {
+    const log = [];
+    const two = report([...rep.suites[0].specs.map((sp) => [sp.file, [], sp.title, sp.tags, sp.tests.map((t) => t.status)]), ["a.spec.ts", [], "passes, the ticket's own", ["SAMPLE-7"], ["expected"]]]);
+    const { compared } = await classifyLibrary({ ...base, report: two, rerunner: runner("base", log), probe: async () => true });
+    assert.deepEqual(sides(log)[1], ["reverse", ["new behaviour", "passes, the ticket's own"]]);
+    assert.equal(compared, true);
   });
   test("no shared case that passed to check with (even a base answering 404 to everything): not compared, broke it", async () => {
     const log = [];
