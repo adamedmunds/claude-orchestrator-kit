@@ -36,19 +36,38 @@
 // When those alone are more than MAX_LINES, the body keeps them and `over`
 // is true.
 import { prReadiness } from "./evidence-format.mjs";
-import { changeWords, confidenceWords, itemStaleness, libraryWords, olderEvidence, oneLine, plural } from "./evidence-text.mjs";
+import { WHITESPACE, changeWords, confidenceWords, itemStaleness, libraryWords, olderEvidence, oneLine, plural } from "./evidence-text.mjs";
 
 export const MAX_LINES = 40;
 export const ATTRIBUTION = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
 
-// Agent text as Markdown text: whitespace runs become one space, every
-// character Markdown or GitHub's HTML would act on is backslash-escaped, and
-// @ gets a zero-width space after it so it can't notify anyone.
+// Agent text as Markdown text: whitespace runs become one space, and every
+// character Markdown or GitHub's HTML would act on is backslash-escaped.
+// GitHub adds its own features on top, which a backslash doesn't stop; each
+// is broken where it starts, checked against GitHub's renderer
+// (gh api markdown, mode gfm):
+// - @ gets a zero-width space after it: no mention, no email link;
+// - "https://" becomes "https\://" and "www." "www\.": no autolink;
+// - every $ is followed by an empty <b></b>: no math, in any arrangement
+//   ($x$, $$x$$, $`x`$), while "$20" still reads "$20" (a backslash, an
+//   entity or a zero-width space doesn't stop it);
+// - #1, owner/repo#1 and GH-1 get an empty <b></b> before the number: no
+//   issue link (a backslash doesn't stop them);
+// - a ":" that opens an emoji shortcode (":white_check_mark:") gets an
+//   empty <b></b> after it: no emoji faking a status.
+// The empty <b></b> shows nothing on GitHub.
+const NOTHING = "<b></b>";
 const mdEscape = (s) =>
   String(s ?? "")
-    .replace(/\s+/g, " ")
+    .replace(WHITESPACE, " ")
     .replace(/[\\`*_[\]()<>#|!~&]/g, "\\$&")
-    .replace(/@/g, "@\u200b");
+    .replace(/@/g, "@\u200b")
+    .replace(/:\/\//g, "\\://")
+    .replace(/\b(www)\./gi, "$1\\.")
+    .replace(/\$/g, () => `$${NOTHING}`)
+    .replace(/#(?=\d)/g, `#${NOTHING}`)
+    .replace(/\b(gh)-(?=\d)/gi, `$1${NOTHING}-`)
+    .replace(/:(?=(?:[a-zA-Z0-9+-]|\\_)+:)/g, `:${NOTHING}`);
 // At the start of a line, -, + and = (lists, heading underlines) and "1."
 // (a numbered list) are escaped too.
 const leading = (t) => t.replace(/^([-+=])/, "\\$1").replace(/^(\d+)([.)])/, "$1\\$2");

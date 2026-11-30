@@ -19,7 +19,8 @@
 // Warns on stderr about a referenced file that is missing (the page says so
 // instead of showing a broken player) or over 15 MB (an Artifact's per-file
 // limit; it is left out of the files to publish). A file reached through a
-// link, or lying outside the evidence folder, is left out and not shown.
+// link, a file with hard links, or one lying outside the evidence folder, is
+// left out and not shown.
 //
 // Exit 0 when the page is written; 1 when the evidence file can't be read or
 // isn't valid (each problem listed), or the page can't be written; 2 for a
@@ -81,9 +82,10 @@ if (errors.length) {
 }
 
 // What exists of what the page points at, and how big it is. A path that
-// goes through a link (a symlink or a Windows junction) anywhere, or that
-// resolves outside the evidence folder, is refused ({ outside: true }):
-// publishing it would publish a file from elsewhere on the machine.
+// goes through a link (a symlink or a Windows junction) anywhere, a file
+// with hard links, or a path that resolves outside the evidence folder, is
+// refused ({ outside: true }): publishing it could publish a file from
+// elsewhere on the machine.
 const realDir = real(dir) ?? dir;
 const within = (p) => {
   const rel = path.relative(fold(realDir), fold(p));
@@ -103,7 +105,11 @@ function media(p) {
       if (link || !within(fs.realpathSync.native(at))) info = { exists: false, size: 0, outside: true };
       else {
         const st = fs.statSync(at);
-        if (st.isFile()) info = { exists: true, size: st.size };
+        // A hard link (more than one name for the file) may be the same
+        // file as one outside the folder, and nothing can tell which name
+        // is the original.
+        if (st.isFile() && st.nlink > 1) info = { exists: false, size: 0, outside: true };
+        else if (st.isFile()) info = { exists: true, size: st.size };
       }
     } catch {}
     seen.set(p, info);

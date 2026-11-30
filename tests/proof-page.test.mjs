@@ -307,6 +307,22 @@ describe("video and chapters", () => {
   });
 });
 
+describe("decisions and review", () => {
+  test("principles are named as their skills title them, not by slug", () => {
+    const html = render(full());
+    assert.match(visible(sectionOf(html, "decisions")), /Principle: Subtract Before You Add/);
+    assert.match(visible(sectionOf(html, "review")), /\(principle: Prove It Works\)/);
+    assert.doesNotMatch(visible(html), /subtract-before-you-add|prove-it-works/);
+  });
+  test("an unknown principle is shown in words; none is left out", () => {
+    const d = full();
+    d.decisions.push({ ...d.decisions[0], principle: "keep-it-small" }, { ...d.decisions[0], decision: "Another", principle: "none" });
+    const s = visible(sectionOf(render(d), "decisions"));
+    assert.match(s, /Principle: Keep it small/);
+    assert.equal(s.match(/Principle:/g).length, 2);
+  });
+});
+
 describe("checklist", () => {
   test("each evidence type is shown: steps, screenshots, API calls, tests and the owner's note", () => {
     const s = sectionOf(render(full()), "checklist");
@@ -446,6 +462,21 @@ describe("orchestrator-kit-proof-page", () => {
       assert.doesNotMatch(html, /<video/);
     }
     assert.ok(Object.values(published).every((p) => !p.startsWith(outside)));
+  });
+  test("a file with a hard link (another name, maybe outside the folder) is refused, not published", () => {
+    const outside = path.join(tmp, "outside-hard");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "id_rsa.png"), "secret");
+    const file = writeEvidence(tmp, full());
+    const dir = path.dirname(file);
+    fs.mkdirSync(path.join(dir, "screenshots"));
+    // A hard link needs no admin rights on Windows.
+    fs.linkSync(path.join(outside, "id_rsa.png"), path.join(dir, "screenshots", "ac1-list.png"));
+    const r = run(file, "--files-json");
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!("screenshots/ac1-list.png" in JSON.parse(r.stdout)));
+    assert.match(r.stderr, /warning: the screenshot screenshots\/ac1-list\.png is a link or lies outside the evidence folder/);
+    assert.doesNotMatch(fs.readFileSync(path.join(dir, "index.html"), "utf8"), /<img src="screenshots/);
   });
   test("a link is refused even when it points inside the evidence folder", () => {
     const file = writeEvidence(tmp, full());

@@ -25,6 +25,7 @@ import {
   itemStaleness,
   libraryWords,
   plural,
+  principleName,
   short,
   statusWords,
   tally,
@@ -365,7 +366,7 @@ ${item.evidence.length ? `<ul class="evidence">${item.evidence.map((e) => entryH
           .map(
             (d) =>
               `<li><p><strong>${esc(d.decision)}</strong></p>${d.why ? `<p>${esc(d.why)}</p>` : ""}${
-                d.principle && d.principle !== "none" ? `<p class="muted">Principle: ${esc(d.principle)}</p>` : ""
+                principleName(d.principle) ? `<p class="muted">Principle: ${esc(principleName(d.principle))}</p>` : ""
               }</li>`,
           )
           .join("")}</ul>`,
@@ -381,7 +382,7 @@ ${item.evidence.length ? `<ul class="evidence">${item.evidence.map((e) => entryH
     const body =
       `<p>${plural(r.rounds, "review round")}. Fixed: ${reds} blocking (🔴), ${yellows} important (🟡). Left open: ${r.notes.length} minor (🟢).</p>` +
       (r.fixed.length
-        ? `<ul>${r.fixed.map((f) => `<li>${f.severity === "red" ? "🔴" : "🟡"} Fixed: ${esc(f.summary)}${f.principle ? ` <span class="muted">(principle: ${esc(f.principle)})</span>` : ""}</li>`).join("")}</ul>`
+        ? `<ul>${r.fixed.map((f) => `<li>${f.severity === "red" ? "🔴" : "🟡"} Fixed: ${esc(f.summary)}${principleName(f.principle) ? ` <span class="muted">(principle: ${esc(principleName(f.principle))})</span>` : ""}</li>`).join("")}</ul>`
         : "") +
       (r.notes.length ? `<ul>${r.notes.map((n) => `<li>🟢 Open: ${esc(n)}</li>`).join("")}</ul>` : "");
     parts.push(folded("review", "Code review", `${plural(r.rounds, "round")}, ${r.fixed.length} fixed, ${r.notes.length} left open`, body));

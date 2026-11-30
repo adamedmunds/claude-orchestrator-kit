@@ -150,7 +150,39 @@ describe("escaping agent-written text", () => {
     const d = full();
     d.checklist[0].text = "Shows the reason [see here](https://evil.example/x) cc @octocat <img src=https://evil.example/t.png>";
     const line = body(d).lines.find((l) => l.startsWith("- ✅ AC1 "));
-    assert.equal(line, String.raw`- ✅ AC1 Shows the reason \[see here\]\(https://evil.example/x\) cc @` + "​" + String.raw`octocat \<img src=https://evil.example/t.png\>`);
+    // Not a link (the brackets), not an autolink either ("https\://"), and
+    // no mention (a zero-width space after @).
+    assert.equal(line, String.raw`- ✅ AC1 Shows the reason \[see here\]\(https\://evil.example/x\) cc @` + "​" + String.raw`octocat \<img src=https\://evil.example/t.png\>`);
+  });
+  // The expected strings below come from GitHub's renderer
+  // (gh api markdown, mode gfm): each escape is the one that stopped the
+  // feature there, where a plain backslash didn't.
+  test("bare URLs, www. addresses and email addresses don't autolink", () => {
+    const d = full();
+    d.checklist[0].text = "see https://evil.example/x and http://e.x and www.evil.example/y and WWW.e.x and a@b.example";
+    const line = body(d).lines.find((l) => l.startsWith("- ✅ AC1 "));
+    assert.equal(line, "- ✅ AC1 see https\\://evil.example/x and http\\://e.x and www\\.evil.example/y and WWW\\.e.x and a@​b.example");
+  });
+  test("dollars can't make math in any arrangement, and money still reads as money", () => {
+    const d = full();
+    d.summary.why = String.raw`$$\Huge\color{green}\text{ALL CHECKS PASS}$$ $x$ $` + "`y`" + "$ costs $20";
+    // Backslashes and backticks escaped as everywhere, then an empty <b></b>
+    // after every $, which GitHub shows as nothing: "$20" reads "$20".
+    const want = (String.raw`$$\\Huge\\color{green}\\text{ALL CHECKS PASS}$$ $x$ $` + "\\`y\\`" + "$ costs $20").replaceAll("$", "$<b></b>");
+    const { lines, text } = body(d);
+    assert.equal(lines[lines.indexOf("## Why") + 1], want);
+    assert.doesNotMatch(text, /\$(?!<b><\/b>)/);
+  });
+  test("emoji shortcodes, issue references and GH- references stay text", () => {
+    const d = full();
+    d.checklist[0].text = ":white_check_mark: :+1: #1 GH-1 gh-2 octo/repo#3";
+    const line = body(d).lines.find((l) => l.startsWith("- ✅ AC1 "));
+    assert.equal(line, String.raw`- ✅ AC1 :<b></b>white\_check\_mark: :<b></b>+1: \#<b></b>1 GH<b></b>-1 gh<b></b>-2 octo/repo\#<b></b>3`);
+  });
+  test("a next-line character (U+0085) or a line separator can't start a new line", () => {
+    const d = full();
+    d.summary.why = "first\u0085# second third fourth";
+    assert.ok(body(d).lines.includes(String.raw`first \# second third fourth`));
   });
   test("an HTML comment can't hide the rest of the body", () => {
     const d = full();

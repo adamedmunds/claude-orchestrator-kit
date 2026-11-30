@@ -6,12 +6,35 @@
 // Every function takes data that validateEvidence (evidence-format.mjs)
 // already accepted.
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { CHANGE_WORDS } from "./evidence-format.mjs";
 
 export const short = (sha) => (typeof sha === "string" ? sha.slice(0, 7) : "");
 
 // Text on one line: newlines and runs of spaces become one space.
-export const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+// \s covers the line and paragraph separators (U+2028, U+2029) but not U+0085
+// (next line), which some renderers break a line on.
+export const WHITESPACE = /[\s\u0085]+/g;
+export const oneLine = (s) => String(s ?? "").replace(WHITESPACE, " ").trim();
+
+// A principle's name as its skill titles it ("Subtract Before You Add"),
+// from the slug the decision log and review record
+// ("subtract-before-you-add"); words from the slug when there is no such
+// skill; null for "none" or nothing.
+const skills = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
+export function principleName(p) {
+  const slug = oneLine(p).toLowerCase().replace(/^principle-/, "").replace(/\s+/g, "-");
+  if (!slug || slug === "none") return null;
+  if (/^[a-z0-9-]+$/.test(slug))
+    try {
+      const title = /^# (.+)$/m.exec(fs.readFileSync(path.join(skills, `principle-${slug}`, "SKILL.md"), "utf8"))?.[1];
+      if (title) return title.trim();
+    } catch {}
+  const words = oneLine(p).replace(/-/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
 
 export const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
