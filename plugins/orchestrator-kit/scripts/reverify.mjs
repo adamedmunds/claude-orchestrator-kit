@@ -798,6 +798,7 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
       // The build checks the app again, and that every result it takes ran
       // after the app started.
       appUrl: opts.appUrl,
+      appWords: REVERIFY_WORDS,
     });
     for (const n of plan.notes) if (!/^the library ran at /.test(n)) say(`Note: ${n}`);
     if (plan.problems.length)

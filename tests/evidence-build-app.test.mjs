@@ -81,25 +81,29 @@ describe("the build and the app the results ran against", () => {
   // The ticket's cases run now: the results folder holds just this run's
   // results (a run empties it first), stamped with HEAD as the helper does.
   // `tag` is the test's tag; startedAt null leaves the start time out.
-  const runCases = ({ tag = `@${TICKET}`, startedAt = new Date().toISOString() } = {}) => {
+  // `attempts` (a start time for each) writes the test's retries too, every
+  // attempt passing.
+  const runCases = ({ tag = `@${TICKET}`, startedAt = new Date().toISOString(), attempts = [startedAt] } = {}) => {
     fs.rmSync(resultsDir, { recursive: true, force: true });
-    const out = path.join(resultsDir, "test-output", "refunds-reason-a-refund-records-its-reason-chromium");
-    fs.mkdirSync(out, { recursive: true });
-    const r = {
-      title: TITLE,
-      titlePath: [SPEC, TITLE],
-      file: SPEC,
-      tags: [tag],
-      status: "passed",
-      retry: 0,
-      ...(startedAt === null ? {} : { startedAt }),
-      videoStartedAt: null,
-      video: null,
-      commit: git(wt, "rev-parse", "HEAD"),
-      dirty: false,
-      steps: [{ label: STEP, startMs: 0, endMs: 40, status: "passed" }],
-    };
-    fs.writeFileSync(path.join(out, "acceptance-results.json"), `${JSON.stringify(r, null, 2)}\n`);
+    attempts.forEach((started, retry) => {
+      const out = path.join(resultsDir, "test-output", `refunds-reason-a-refund-records-its-reason-chromium${retry ? `-retry${retry}` : ""}`);
+      fs.mkdirSync(out, { recursive: true });
+      const r = {
+        title: TITLE,
+        titlePath: [SPEC, TITLE],
+        file: SPEC,
+        tags: [tag],
+        status: "passed",
+        retry,
+        ...(started === null ? {} : { startedAt: started }),
+        videoStartedAt: null,
+        video: null,
+        commit: git(wt, "rev-parse", "HEAD"),
+        dirty: false,
+        steps: [{ label: STEP, startMs: 0, endMs: 40, status: "passed" }],
+      };
+      fs.writeFileSync(path.join(out, "acceptance-results.json"), `${JSON.stringify(r, null, 2)}\n`);
+    });
     fs.writeFileSync(path.join(resultsDir, "report.json"), "{}");
   };
   // `orchestrator-kit-evidence build`, with --app-url `url` (left out when
@@ -156,6 +160,7 @@ describe("the build and the app the results ran against", () => {
 
     // The app restarted after the commit, but the results are still the
     // run against the old one.
+    const beforeRestart = new Date().toISOString();
     await stopChild(old.child);
     await sleep(1100);
     const app = await startApp(wt, started);
@@ -167,6 +172,11 @@ describe("the build and the app the results ran against", () => {
     await sleep(50);
     runCases({ startedAt: null });
     refusedBuild("noStart", app.url);
+
+    // A test retried: its first attempt ran against the old app, its retry
+    // against this one (both passed).
+    runCases({ attempts: [beforeRestart, new Date().toISOString()] });
+    refusedBuild("oldAttempt", app.url);
 
     // The cases run again against the restarted app: it builds.
     runCases();
@@ -217,12 +227,16 @@ describe("the build and the app the results ran against", () => {
   };
 
   test("an app started before the latest commit: refused, naming its process, nothing written", () => {
-    refused(runs.stale, new RegExp(`the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.oldPid}\\) was started before the latest commit; restart it from the worktree, then re-run the ticket's acceptance cases against it and build again`));
+    refused(runs.stale, new RegExp(`the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.oldPid}\\) was started before the latest commit \\(every commit counts, a commit of acceptance/ too\\); restart it from the worktree, then run the ticket's acceptance cases against it again, then build again`));
     assert.equal(runs.staleSame, true);
   });
   test("the app restarted after the commit, but the results are from the run against the old one: refused", () => {
-    refused(runs.oldResults, new RegExp(`the results for "refunds/reason\\.spec\\.ts > ${TITLE}" .* started at .*, before the app at .* \\(node(\\.exe)?, pid ${runs.appPid}\\) started at .*: they ran against an app that has been restarted or replaced since`));
+    refused(runs.oldResults, new RegExp(`the results for "refunds/reason\\.spec\\.ts > ${TITLE}" .* started at .*, before the app at .* \\(node(\\.exe)?, pid ${runs.appPid}\\) started at .*: they ran against an app that has been restarted or replaced since: run the ticket's acceptance cases against it again, then build again`));
     assert.equal(runs.oldResultsSame, true);
+  });
+  test("a test whose first attempt ran against the old app, and its retry against the new one: refused", () => {
+    refused(runs.oldAttempt, /the results for "refunds\/reason\.spec\.ts > a refund records its reason" \(.*chromium\) started at .*, before the app/);
+    assert.equal(runs.oldAttemptSame, true);
   });
   test("results that don't say when they started: refused", () => {
     refused(runs.noStart, /don't say when the test started/);

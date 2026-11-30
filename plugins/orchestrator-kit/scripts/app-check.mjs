@@ -24,10 +24,16 @@ import path from "node:path";
 
 const firstLine = (s) => String(s ?? "").split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
 
-// What the messages say, for each command: who checks, and what to do once
-// the app is fixed.
-export const REVERIFY_WORDS = { checker: "re-verifying", next: "re-verify" };
-export const BUILD_WORDS = { checker: "the build", next: "re-run the ticket's acceptance cases against it and build again" };
+// What the messages say, for each command: who checks, what to do once the
+// app is fixed, and what to add to "started before the latest commit". The
+// build's results must come from the app as it runs now, so after a restart
+// the ticket's cases run again before the build.
+export const REVERIFY_WORDS = { checker: "re-verifying", next: "re-verify", stale: "" };
+export const BUILD_WORDS = {
+  checker: "the build",
+  next: "run the ticket's acceptance cases against it again, then build again",
+  stale: " (every commit counts, a commit of acceptance/ too)",
+};
 
 // When process `pid` started (a Date), or null when it isn't running or that
 // can't be read. ps on macOS and Linux; Win32_Process through PowerShell on
@@ -115,7 +121,7 @@ export const named = (l) => `${l.name}, pid ${l.pid}`;
 // `found` is listenersOn's answer for the port; `words` says who checks and
 // what to do next (REVERIFY_WORDS or BUILD_WORDS).
 export function appProblem({ url, found, moved, words = REVERIFY_WORDS }) {
-  const { checker, next } = words;
+  const { checker, next, stale = "" } = words;
   let u;
   try {
     u = new URL(url);
@@ -132,7 +138,7 @@ export function appProblem({ url, found, moved, words = REVERIFY_WORDS }) {
   const [app] = found.listeners;
   if (moved === null) return `can't tell when HEAD last moved in the worktree (no HEAD reflog), so can't tell whether the app at ${url} (${named(app)}) runs the latest commit`;
   if (app.started === null) return `can't read when the process listening on port ${port} (${named(app)}) started, so can't tell whether it runs the latest commit`;
-  if (Math.floor(app.started.getTime() / 1000) <= moved) return `the app at ${url} (${named(app)}) was started before the latest commit; restart it from the worktree, then ${next}`;
+  if (Math.floor(app.started.getTime() / 1000) <= moved) return `the app at ${url} (${named(app)}) was started before the latest commit${stale}; restart it from the worktree, then ${next}`;
   return null;
 }
 

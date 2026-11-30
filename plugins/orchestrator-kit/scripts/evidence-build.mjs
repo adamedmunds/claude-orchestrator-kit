@@ -401,7 +401,7 @@ function mergeReasons(changedCases, reasons, previous, notes) {
 // What stops the build trusting the app the results ran against (see "The
 // app" at the top), added to `problems`. `ran` is every attempt of the
 // ticket's tests: [{ where, startedAt }].
-function appProblems({ appUrl, worktree, commit, ran, ticket, acceptanceDir, problems }) {
+function appProblems({ appUrl, words, worktree, commit, ran, ticket, acceptanceDir, problems }) {
   if (typeof appUrl !== "string" || !appUrl) {
     problems.push(
       "no app given: pass --app-url with the URL of the ticket's app the acceptance results ran against (the build checks it started after the latest commit), or --app-url none for a ticket with no acceptance results",
@@ -417,7 +417,7 @@ function appProblems({ appUrl, worktree, commit, ran, ticket, acceptanceDir, pro
   }
   // Without a commit there is no HEAD to compare with (already a problem).
   if (!commit) return;
-  const { problem, app } = checkApp(appUrl, worktree, BUILD_WORDS);
+  const { problem, app } = checkApp(appUrl, worktree, words);
   if (problem) {
     problems.push(problem);
     return;
@@ -428,7 +428,7 @@ function appProblems({ appUrl, worktree, commit, ran, ticket, acceptanceDir, pro
     if (Number.isNaN(t)) problems.push(`the results for ${r.where} don't say when the test started (update acceptance/_kit/ac.ts from the kit, then re-run)`);
     else if (t <= latestStart(app.started))
       problems.push(
-        `the results for ${r.where} started at ${r.startedAt}, before the app at ${appUrl} (${named(app)}) started at ${appStarted}: they ran against an app that has been restarted or replaced since; ${BUILD_WORDS.next}`,
+        `the results for ${r.where} started at ${r.startedAt}, before the app at ${appUrl} (${named(app)}) started at ${appStarted}: they ran against an app that has been restarted or replaced since: ${words.next}`,
       );
   }
 }
@@ -444,8 +444,10 @@ function appProblems({ appUrl, worktree, commit, ran, ticket, acceptanceDir, pro
 //   appUrl         the URL of the ticket's app the acceptance results ran
 //                  against, or "none" for a ticket with no acceptance
 //                  results; required (see "The app" above)
+//   appWords       what the app's messages say (app-check.mjs's BUILD_WORDS,
+//                  or REVERIFY_WORDS from the re-verify step)
 //   now            the time to stamp (a Date)
-export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, appUrl, now = new Date() }) {
+export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, appUrl, appWords = BUILD_WORDS, now = new Date() }) {
   const problems = [];
   const notes = [];
   const copies = [];
@@ -482,7 +484,7 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   const steps = acceptanceDir
     ? acceptanceEntries({ dir: acceptanceDir, ticket: draft.ticket, commit, worktree, draftIds, problems, notes, copies, testStatus, ran })
     : new Map();
-  appProblems({ appUrl, worktree, commit, ran, ticket: draft.ticket, acceptanceDir, problems });
+  appProblems({ appUrl, words: appWords, worktree, commit, ran, ticket: draft.ticket, acceptanceDir, problems });
 
   const checklist = items.map((d) => {
     const acc = steps.get(d.id) ?? [];

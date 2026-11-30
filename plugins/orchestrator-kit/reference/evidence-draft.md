@@ -79,7 +79,7 @@ orchestrator-kit-evidence check '<evidence folder>/evidence.json'
 - that process started after HEAD last moved in the worktree (a commit, checkout or merge there);
 - every one of the ticket's results started after that process did, so the app wasn't restarted or replaced between the run and the build.
 
-So restart the app after every commit, then run the ticket's cases, then build. What the build can't check: that the cases ran against this URL (the results don't record it), and that the process runs this worktree's code rather than another checkout's or an old build's. The message names the process and its pid, so a proxy in front of the app (Docker's, say) is recognisable. Requests, screenshots and checks by hand carry no time, so they aren't checked against the app.
+So after every commit (your own commits of `acceptance/` too): restart the app from the worktree, run the ticket's cases against it, then build. Restarting after the cases ran isn't enough: their results came from the app before the restart. What the build can't check: that the cases ran against this URL (the results don't record it), and that the process runs this worktree's code rather than another checkout's or an old build's. The message names the process and its pid, so a proxy in front of the app (Docker's, say) is recognisable. Requests, screenshots and checks by hand carry no time, so they aren't checked against the app.
 
 The build refuses, writing nothing and listing every problem, when:
 
