@@ -353,6 +353,22 @@ describe("the app, and stopping what runs too long", () => {
       server.close();
     }
   });
+  test("two processes on one port (one on 127.0.0.1, one on [::1]) are both found", async (t) => {
+    const server = net.createServer().listen(0, "127.0.0.1");
+    await new Promise((r) => server.once("listening", r));
+    const { port } = server.address();
+    const other = spawn(process.execPath, ["-e", `require("node:net").createServer().listen(${port}, "::1", () => console.log("up")).on("error", (e) => { console.log(e.code); process.exit(0); })`], { windowsHide: true });
+    try {
+      const said = await new Promise((r) => other.stdout.once("data", (c) => r(String(c).trim())));
+      if (said !== "up") return t.skip(`can't listen on [::1]:${port} here (${said})`);
+      const found = listenersOn(port);
+      assert.deepEqual(found.listeners.map((l) => l.pid).sort(), [process.pid, other.pid].sort(), JSON.stringify(found));
+      assert.match(appProblem({ url: `http://127.0.0.1:${port}`, found, moved: 0 }), /^more than one process is listening on port/);
+    } finally {
+      other.kill();
+      server.close();
+    }
+  });
   test("a process tree is walked deepest first, and a reused parent pid doesn't pull another process's children in", () => {
     const procs = [
       { pid: 10, ppid: 1, created: 100 },
