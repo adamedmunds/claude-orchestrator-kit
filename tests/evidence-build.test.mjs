@@ -437,6 +437,16 @@ describe("refusals: exit 1, every problem listed, nothing written", () => {
     const r = refused(t, {}, /outside-secret\.txt must be \.webm/);
     assert.doesNotMatch(r.stdout, /TOP SECRET/);
   });
+  test("a link where the video should be (a junction, which any user can make)", () => {
+    const s = scenario();
+    const video = path.join(s.out, "refunds-refund-reason-a-refund-records-its-reason-chromium", "video.webm");
+    fs.rmSync(video);
+    const elsewhere = path.join(s.dir, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.symlinkSync(elsewhere, video, "junction");
+    refused(s, {}, /the video named by .* is a link; only plain files are copied/);
+    fs.unlinkSync(video);
+  });
   test("a link where a plain file should be (when this machine can make one)", (t) => {
     const s = scenario();
     const target = path.join(s.dir, "elsewhere.json");
@@ -477,15 +487,31 @@ describe("writing", () => {
     const before = Object.fromEntries(files.map((f) => [f, fs.readFileSync(path.join(s.evidence, f))]));
     // A newer run's video, then one of the files to copy goes missing
     // before the copy.
-    const video = fs.readdirSync(s.out, { recursive: true }).find((f) => String(f).endsWith(".webm"));
-    fs.writeFileSync(path.join(s.out, video), "a newer video");
+    fs.writeFileSync(path.join(s.out, "refunds-refund-reason-a-refund-records-its-reason-chromium", "video.webm"), "a newer video");
     const plan = planBuild({ draft: DRAFT, worktree: s.wt, evidenceDir: s.evidence, acceptanceDir: path.join(s.wt, "acceptance", ".results"), existing: evidenceOf(s) });
     assert.deepEqual(plan.problems, []);
+    // The newer video is copied before this file, which is the last.
     const last = plan.copies.at(-1);
+    assert.ok(plan.copies.findIndex((c) => c.to.startsWith("videos/")) < plan.copies.length - 1);
     fs.rmSync(last.from);
     assert.throws(() => writeBuild(plan, s.evidence));
     for (const [f, bytes] of Object.entries(before)) assert.ok(fs.readFileSync(path.join(s.evidence, f)).equals(bytes), `${f} changed`);
     assert.deepEqual(fs.readdirSync(s.evidence).filter((f) => f.startsWith(".build-")), []);
+  });
+});
+
+describe("writing, refused", () => {
+  test("a plan that would copy outside the evidence folder writes nothing at all", () => {
+    const dir = path.join(tmp, "outside-copy");
+    const evidence = path.join(dir, "evidence");
+    fs.mkdirSync(evidence, { recursive: true });
+    const from = path.join(dir, "a.png");
+    fs.writeFileSync(from, "png");
+    for (const to of ["../escaped.png", "/abs.png", "shots\\..\\..\\x.png", "c:/x.png", "videos/./x.webm"]) {
+      assert.throws(() => writeBuild({ data: {}, copies: [{ from, to: "videos/fine.webm" }, { from, to }] }, evidence), /not a path inside the evidence folder/, to);
+      assert.deepEqual(fs.readdirSync(evidence), [], to);
+    }
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["a.png", "evidence"]);
   });
 });
 

@@ -518,7 +518,6 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   // Only once the worktree gave a commit and branch: otherwise every
   // commit-shaped field would be reported again here.
   if (commit && branch.ok) for (const e of validateEvidence(data)) problems.push(`the built file wouldn't be valid: ${e}`);
-  for (const c of copies) if (!safeEvidencePath(c.to)) problems.push(`can't copy to ${JSON.stringify(c.to)}: not a path inside the evidence folder`);
   return { data, copies, problems, notes };
 }
 
@@ -527,6 +526,9 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
 // copy that fails leaves every file the old evidence.json points at as it
 // was; then each is renamed into place, evidence.json last.
 export function writeBuild({ data, copies }, evidenceDir) {
+  // Every file lands inside the evidence folder, or nothing is written.
+  const outside = copies.filter((c) => !safeEvidencePath(c.to));
+  if (outside.length) throw new Error(`can't copy to ${outside.map((c) => JSON.stringify(c.to)).join(", ")}: not a path inside the evidence folder`);
   fs.mkdirSync(evidenceDir, { recursive: true });
   const staging = fs.mkdtempSync(path.join(evidenceDir, ".build-"));
   const staged = [];
