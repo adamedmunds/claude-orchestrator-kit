@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -81,4 +82,41 @@ export function changes(before, after) {
   const removed = Object.keys(before).filter((f) => !(f in after)).sort();
   const changed = Object.keys(after).filter((f) => f in before && !before[f].equals(after[f])).sort();
   return { added, removed, changed };
+}
+
+// Playwright isn't installed in this repo. Tests that need it use
+// @playwright/test when it resolves from the repo, or from the folder named by
+// ORCH_KIT_PLAYWRIGHT_DIR (one with node_modules/@playwright/test and its
+// Chromium installed); otherwise they're skipped, saying why. Returns where
+// @playwright/test is ({ cli, nodeModules }) or why it can't run ({ skip }).
+export function findPlaywright() {
+  const from = [kit, process.env.ORCH_KIT_PLAYWRIGHT_DIR].filter(Boolean);
+  for (const dir of from) {
+    let entry;
+    try {
+      entry = createRequire(path.join(path.resolve(dir), "package.json")).resolve("@playwright/test");
+    } catch {
+      continue;
+    }
+    const pkgDir = path.dirname(entry);
+    // The browser Playwright would launch, asked in a child so this process
+    // doesn't load Playwright.
+    const probe = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `const { createRequire } = require("module");
+         const pw = createRequire(${JSON.stringify(entry)}).resolve("playwright");
+         const { chromium } = createRequire(pw)("playwright-core");
+         process.stdout.write(chromium.executablePath());`,
+      ],
+      { encoding: "utf8" },
+    );
+    const exe = probe.status === 0 ? probe.stdout.trim() : "";
+    if (!exe || !fs.existsSync(exe)) return { skip: `@playwright/test is in ${dir}, but its Chromium isn't installed (npx playwright install chromium)` };
+    return { cli: path.join(pkgDir, "cli.js"), nodeModules: path.dirname(path.dirname(pkgDir)) };
+  }
+  return {
+    skip: "needs @playwright/test, which this repo doesn't install: set ORCH_KIT_PLAYWRIGHT_DIR to a folder that has it (and its Chromium) to run it",
+  };
 }
