@@ -24,6 +24,7 @@ import {
   entryIsOlder,
   itemStaleness,
   libraryWords,
+  linkHost,
   plural,
   principleName,
   short,
@@ -36,6 +37,8 @@ export const PUBLISH_LIMIT = 15 * 1024 * 1024; // an Artifact's per-file limit
 
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+const UNESC = Object.fromEntries(Object.entries(ESC).map(([k, v]) => [v, k]));
+const unesc = (s) => s.replace(/&(?:amp|lt|gt|quot|#39);/g, (e) => UNESC[e]);
 // An evidence path (already checked: relative, forward slashes, no scheme)
 // as a URL, each part encoded.
 export const href = (p) => esc(p.split("/").map(encodeURIComponent).join("/"));
@@ -93,7 +96,9 @@ export function markdown(text) {
           ? `<code>${esc(part.slice(1, -1))}</code>`
           : esc(part)
               .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-              .replace(/\[([^\]]+)\]\((https:\/\/[^\s()]+)\)/g, '<a href="$2">$1</a>'),
+              // The host after the link, so link text that looks like one
+              // address can't hide that it goes to another.
+              .replace(/\[([^\]]+)\]\((https:\/\/[^\s()]+)\)/g, (_, text, url) => `<a href="${url}">${text}</a> <span class="muted">(${esc(linkHost(unesc(url)))})</span>`),
       )
       .join("");
   return text

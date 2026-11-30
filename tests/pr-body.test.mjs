@@ -162,6 +162,9 @@ describe("escaping agent-written text", () => {
     d.checklist[0].text = "see https://evil.example/x and http://e.x and www.evil.example/y and WWW.e.x and a@b.example";
     const line = body(d).lines.find((l) => l.startsWith("- ✅ AC1 "));
     assert.equal(line, "- ✅ AC1 see https\\://evil.example/x and http\\://e.x and www\\.evil.example/y and WWW\\.e.x and a@​b.example");
+    // GitHub still links "www." after "_" or a digit ("x_www.evil.example").
+    d.checklist[0].text = "x_www.evil.example _www.e.x 1www.e.x";
+    assert.equal(body(d).lines.find((l) => l.startsWith("- ✅ AC1 ")), "- ✅ AC1 x\\_www\\.evil.example \\_www\\.e.x 1www\\.e.x");
   });
   test("dollars can't make math in any arrangement, and money still reads as money", () => {
     const d = full();
@@ -218,6 +221,12 @@ describe("escaping agent-written text", () => {
     assert.ok(!text.includes("@who"), "a live mention");
     assert.ok(!text.split("\n").some((l) => /^#+ h/.test(l)), "a heading");
   });
+  test("a release-notes link whose text looks like another address shows where it really goes", () => {
+    const d = full();
+    d.releaseNotes = "Open [https://claude.ai/artifact/real](https://evil.example/phish) now";
+    const { lines } = body(d);
+    assert.equal(lines[lines.indexOf("## Release notes") + 1], "Open [https\\://claude.ai/artifact/real](<https://evil.example/phish>) (evil.example) now");
+  });
   test("release notes keep paragraphs, lists, code, bold and https links, and nothing else", () => {
     const d = full();
     d.releaseNotes = "Refunds record a reason.\n\n- **New:** the reason column\n- See [the guide](https://example.com/guide)\n\n# Heading\n\n`code` and [bad](javascript:alert(1)) <b>x</b>";
@@ -227,7 +236,7 @@ describe("escaping agent-written text", () => {
       "Refunds record a reason.",
       "",
       "- **New:** the reason column",
-      "- See [the guide](<https://example.com/guide>)",
+      "- See [the guide](<https://example.com/guide>) (example.com)",
       "",
       "Heading",
       "",

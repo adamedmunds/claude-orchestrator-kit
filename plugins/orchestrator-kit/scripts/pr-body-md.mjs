@@ -36,7 +36,7 @@
 // When those alone are more than MAX_LINES, the body keeps them and `over`
 // is true.
 import { prReadiness } from "./evidence-format.mjs";
-import { WHITESPACE, changeWords, confidenceWords, itemStaleness, libraryWords, olderEvidence, oneLine, plural } from "./evidence-text.mjs";
+import { WHITESPACE, changeWords, confidenceWords, itemStaleness, libraryWords, linkHost, olderEvidence, oneLine, plural } from "./evidence-text.mjs";
 
 export const MAX_LINES = 40;
 export const ATTRIBUTION = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
@@ -63,7 +63,7 @@ const mdEscape = (s) =>
     .replace(/[\\`*_[\]()<>#|!~&]/g, "\\$&")
     .replace(/@/g, "@\u200b")
     .replace(/:\/\//g, "\\://")
-    .replace(/\b(www)\./gi, "$1\\.")
+    .replace(/(www)\./gi, "$1\\.")
     .replace(/\$/g, () => `$${NOTHING}`)
     .replace(/#(?=\d)/g, `#${NOTHING}`)
     .replace(/\b(gh)-(?=\d)/gi, `$1${NOTHING}-`)
@@ -96,7 +96,9 @@ function mdInline(s) {
     out += mdEscape(s.slice(last, m.index));
     if (m[1] !== undefined) out += inlineCode(m[1]);
     else if (m[2] !== undefined) out += `**${mdEscape(m[2])}**`;
-    else out += `[${mdEscape(m[3])}](${linkTarget(m[4])})`;
+    // The host after the link, in plain text, so link text that looks like
+    // one address can't hide that it goes to another.
+    else out += `[${mdEscape(m[3])}](${linkTarget(m[4])}) (${mdEscape(linkHost(m[4]))})`;
     last = m.index + m[0].length;
   }
   return out + mdEscape(s.slice(last));

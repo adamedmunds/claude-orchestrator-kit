@@ -392,8 +392,17 @@ describe("escaping agent-written text", () => {
     const d = full();
     d.releaseNotes = "Refunds record a reason.\n\n- **New:** the reason column\n- See [the guide](https://example.com/guide)\n\n[bad](javascript:alert(1))";
     const s = sectionOf(render(d), "release-notes");
-    assert.match(s, /<ul><li><strong>New:<\/strong> the reason column<\/li><li>See <a href="https:\/\/example.com\/guide">the guide<\/a><\/li><\/ul>/);
+    assert.match(
+      s,
+      /<ul><li><strong>New:<\/strong> the reason column<\/li><li>See <a href="https:\/\/example.com\/guide">the guide<\/a> <span class="muted">\(example\.com\)<\/span><\/li><\/ul>/,
+    );
     assert.doesNotMatch(s, /href="javascript/);
+  });
+  test("a release-notes link whose text looks like another address shows where it really goes", () => {
+    const d = full();
+    d.releaseNotes = "Open [https://claude.ai/artifact/real](https://evil.example/phish?a=1&b=2) now";
+    const s = sectionOf(render(d), "release-notes");
+    assert.match(s, /<a href="https:\/\/evil\.example\/phish\?a=1&amp;b=2">https:\/\/claude\.ai\/artifact\/real<\/a> <span class="muted">\(evil\.example\)<\/span> now/);
   });
 });
 

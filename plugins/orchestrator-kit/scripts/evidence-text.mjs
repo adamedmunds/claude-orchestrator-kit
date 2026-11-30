@@ -19,6 +19,16 @@ export const short = (sha) => (typeof sha === "string" ? sha.slice(0, 7) : "");
 export const WHITESPACE = /[\s\u0085]+/g;
 export const oneLine = (s) => String(s ?? "").replace(WHITESPACE, " ").trim();
 
+// The host a link goes to ("evil.example"), shown next to release-notes
+// links.
+export function linkHost(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return /^[a-z]+:\/\/([^/?#]*)/i.exec(String(url))?.[1] ?? String(url);
+  }
+}
+
 // A principle's name as its skill titles it ("Subtract Before You Add"),
 // from the slug the decision log and review record
 // ("subtract-before-you-add"); words from the slug when there is no such
