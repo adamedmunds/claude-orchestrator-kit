@@ -9,7 +9,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { loadConfig } from "../plugins/orchestrator-kit/hooks/config.mjs";
-import { fillHeading, undoSteps } from "../plugins/orchestrator-kit/scripts/kit-migrate.mjs";
+import { diffHunks, fillHeading, pluginHasChange, undoSteps } from "../plugins/orchestrator-kit/scripts/kit-migrate.mjs";
+import { lineDiff } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
 import { legacyKit, legacyPaths, textHash, versionsOf } from "../plugins/orchestrator-kit/scripts/legacy-kit.mjs";
 import { changes, commitAll, fixtureRepo, git, kit, plugin, runScript, snapshot, tempDir } from "./setup-helpers.mjs";
 
@@ -333,6 +334,14 @@ describe("migrate: the check", () => {
     assert.match(r.stdout, /installed from kit version 2026-11-23 \(82ac20e\)/);
     assert.match(r.stdout, /unchanged: .*\.claude\/hooks\/command-guard\.mjs/);
   });
+  test("a tie between versions goes to the earliest", () => {
+    // With the stop gate edited, the last two versions (they differ only in
+    // the stop gate) match every other file alike.
+    const dir = oldRepo();
+    fs.appendFileSync(file(dir, ".claude/hooks/implementer-stop.mjs"), "// mine\n");
+    commitAll(dir, "edit");
+    assert.match(migrate(dir).stdout, /installed from kit version 2026-11-24 \(99b6335\)/);
+  });
   test("names the CLAUDE.md facts it carries, those never filled in, and those it can't place", () => {
     const r = migrate(oldRepo());
     ok(r);
@@ -417,8 +426,9 @@ describe("migrate: --apply", () => {
     const local = json(dir, ".claude/settings.local.json");
     assert.deepEqual(local, { theme: "dark", enabledPlugins: { "superpowers@claude-plugins-official": false } });
     assert.match(read(dir, ".git/info/exclude"), /^\/\.claude\/orchestrator-kit\.json$/m);
-    // The commit leaves this machine's files out.
-    commitIt(dir);
+    // The commit leaves this machine's files out, without listing them as left out.
+    const { show } = commitIt(dir);
+    assert.doesNotMatch(show.stdout, /orchestrator-kit\.json|orchestrator-kit\/project\.md/);
     const committed = git(dir, "show", "--name-only", "--format=", "HEAD");
     assert.doesNotMatch(committed, /settings\.local\.json|orchestrator-kit\.json|orchestrator-kit\/project\.md/);
     assert.match(committed, /\.claude\/settings\.json/);
@@ -613,6 +623,7 @@ describe("migrate: commit, the doctor and rolling back", () => {
     fillRest(dir);
     fakePlaywright(dir);
     write(dir, "notes.txt", "mine, not the migration's\n");
+    write(dir, "acceptance/.results/acceptance-results.json", "{}\n"); // the library's output, which git ignores
     const { show, r: c } = commitIt(dir);
     assert.match(show.stdout, /^ {2}add {5}\.claude\/skills\/verify-app\/features\/greeting\.md$/m); // made after --apply, by the guide step
     assert.match(show.stdout, /Untracked files that were there before the migration \(yours\):\n {4}acceptance\/my-spike\.spec\.ts/);
@@ -625,7 +636,7 @@ describe("migrate: commit, the doctor and rolling back", () => {
     assert.ok(files.some((l) => /^R\d*\t\.claude\/hooks\/guard-config\.json\t\.claude\/orchestrator-kit\.json$/.test(l) || l === "A\t.claude/orchestrator-kit.json"), files.join("\n"));
     for (const f of REMOVED.filter((x) => x !== ".claude/hooks/guard-config.json")) assert.ok(files.includes(`D\t${f}`), f);
     for (const f of ["acceptance/_kit/ac.ts", ".claude/skills/verify-app/features/greeting.md", "package.json"]) assert.ok(files.some((l) => l.endsWith(`\t${f}`)), f);
-    assert.ok(!files.some((l) => /notes\.txt|node_modules|CLAUDE\.md|my-spike/.test(l)), files.join("\n"));
+    assert.ok(!files.some((l) => /notes\.txt|node_modules|CLAUDE\.md|my-spike|\.results/.test(l)), files.join("\n"));
     assert.equal(pushToMain(dir), "deny"); // the plugin is on
 
     // Before the merge only the "on base branch" checks fail.
@@ -657,6 +668,8 @@ describe("migrate: commit, the doctor and rolling back", () => {
     ok(migrate(dir, ["claude-md", "--apply", "--expect", /--apply --expect ([0-9a-f]{16})/.exec(cm.stdout)[1]]));
     commitIt(dir);
     git(dir, "switch", "-q", "main");
+    // Not merged yet: the commit isn't in main's history.
+    assert.match(migrate(dir, ["rollback"]).stderr, /The migration's commit [0-9a-f]{7} isn't in this branch's history/);
     git(dir, "merge", "-q", "--no-ff", "-m", "merge the migration", "kit-migrate");
     assert.equal(pushToMain(dir), "deny");
     // A plain revert would leave the config: the plugin stays on.
@@ -725,6 +738,31 @@ describe("migrate: commit, the doctor and rolling back", () => {
     assert.equal(git(dir, "rev-list", "--count", "main..kit-migrate"), "1");
     assert.match(git(dir, "show", "HEAD:.claude/skills/verify-app/SKILL.md"), /\nlater$/);
     assert.match(git(dir, "show", "--name-only", "--format=", "HEAD"), /\.claude\/hooks\/command-guard\.mjs/); // the first commit's files are still in it
+  });
+});
+
+describe("pluginHasChange", () => {
+  const kitText = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
+  const diffOf = (mine) => lineDiff(kitText, mine, 2);
+  test("yes when the plugin has the changed lines together, in order, with their context", () => {
+    const mine = "a\nb\nc\nX\nd\ne\nf\ng\nh\ni\nj\n";
+    assert.equal(pluginHasChange("z\nb\nc\nX\nd\ne\nz\n", diffOf(mine)), true);
+  });
+  test("no when the lines are there but apart, or out of order", () => {
+    const mine = "a\nb\nc\nX\nd\ne\nf\ng\nh\ni\nj\n";
+    assert.equal(pluginHasChange("b\nc\nd\ne\nX\n", diffOf(mine)), false);
+    assert.equal(pluginHasChange("X\nb\nc\nd\ne\n", diffOf(mine)), false);
+  });
+  test("no when the plugin still has the lines as the kit shipped them too", () => {
+    const mine = "a\nb\nc\nX\nd\ne\nf\ng\nh\ni\nj\n";
+    assert.equal(pluginHasChange("b\nc\nX\nd\ne\n\nb\nc\nd\ne\n", diffOf(mine)), false);
+  });
+  test("no when it has one hunk of two", () => {
+    const mine = "a\nb\nc\nX\nd\ne\nf\ng\nh\nY\ni\nj\n";
+    const d = diffOf(mine);
+    assert.equal(diffHunks(d).length, 2);
+    assert.equal(pluginHasChange("b\nc\nX\nd\ne\n", d), false);
+    assert.equal(pluginHasChange("b\nc\nX\nd\ne\nf\ng\nh\nY\ni\nj\n", d), true);
   });
 });
 

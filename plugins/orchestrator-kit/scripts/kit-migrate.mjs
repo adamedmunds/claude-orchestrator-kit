@@ -259,11 +259,16 @@ export function codeRecommendation(f) {
   const counterpart = pluginCounterpart(f.rel);
   const pluginFile = counterpart && path.join(plugin, ...counterpart.split("/"));
   if (!pluginFile || !fs.existsSync(pluginFile)) return { rec: "decide", why: "The plugin has no file of that name" };
-  const pluginLines = normalize(fs.readFileSync(pluginFile, "utf8")).split("\n");
-  const hunks = diffHunks(f.diff);
-  if (hunks.length && hunks.every((h) => hasRun(pluginLines, h.after) && !hasRun(pluginLines, h.before)))
+  if (pluginHasChange(fs.readFileSync(pluginFile, "utf8"), f.diff))
     return { rec: "drop", why: `The plugin's ${counterpart} already has this change, with the same lines around it` };
   return { rec: "decide", why: `The plugin's ${counterpart} doesn't have this change as it is here` };
+}
+// Whether `pluginText` has every hunk of `diff` (a lineDiff) as changed, its
+// lines together and in order, and none of them as it was before.
+export function pluginHasChange(pluginText, diff) {
+  const pluginLines = normalize(pluginText).split("\n");
+  const hunks = diffHunks(diff);
+  return hunks.length > 0 && hunks.every((h) => hasRun(pluginLines, h.after) && !hasRun(pluginLines, h.before));
 }
 
 // --- the old CLAUDE.md section -----------------------------------------------------
