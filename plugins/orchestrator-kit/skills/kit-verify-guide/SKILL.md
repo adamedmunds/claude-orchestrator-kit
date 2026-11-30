@@ -32,7 +32,7 @@ It is the only place the repo's verification facts are kept: how to start the lo
    - **Drive:** routes and pages (the router's files, the nav), API routes, forms and their labels, sign-in, existing browser tests (Playwright, Cypress) and their locators, and where `data-testid`s are used (`grep -rn data-testid` over the source).
    - **Observe:** what evidence is possible: screenshots, response bodies, logs, database rows.
    - **Isolate:** whether two dev servers can run side by side on different ports, and what only works on one fixed port (sign-in redirects, payment return links).
-   - **Tests:** the runner, how to run one file, and how to get a JSON report from it (vitest: `--reporter=json --outputFile=<file>`; jest: `--json --outputFile=<file>`). If the runner has none (Node's own `node --test` doesn't), say so and give its nearest machine-readable report (`--test-reporter=junit --test-reporter-destination=<file>`).
+   - **Tests:** the runner, how to run one file, and how the kit's tests-fail-before check runs one file with a JSON report: a command with `{file}` and `{report}` in it, unquoted (vitest: `npx vitest run {file} --reporter=json --outputFile={report}`; jest: `npx jest {file} --json --outputFile={report}`). Node's own runner (`node --test`) has no JSON reporter of its own: write `--runner node-test`, and the check uses the kit's.
 
    Read `CLAUDE.md` (and any in subfolders) for facts, never to edit. Then ask the user once, as one batched question with your best guess for each, for what the repo didn't show (usually the test account env var names and what needs the default port). Anything they leave open stays `<fill in>` and the doctor warns about it.
 

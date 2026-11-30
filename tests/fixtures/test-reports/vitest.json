@@ -75,6 +75,17 @@
           "title": "refunds to a gift card",
           "failureMessages": [],
           "meta": {}
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "fullName": "refunds refuses more than the total (toThrow)",
+          "status": "failed",
+          "title": "refuses more than the total (toThrow)",
+          "duration": 1,
+          "failureMessages": [
+            "AssertionError: expected [Function] to throw error matching /Insufficient/ but got 'cart.refund is not a function'\n    at /home/dev/shop/src/refunds.test.ts:42:33"
+          ],
+          "meta": {}
         }
       ]
     },

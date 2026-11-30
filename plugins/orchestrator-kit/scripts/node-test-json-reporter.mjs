@@ -40,11 +40,18 @@ function failureText(error) {
   return stack ? `${head}\n${stack}` : head || "failed";
 }
 
+// What the parser needs to tell an assertion from anything else: the
+// error's name and code; where it failed (failureType: "hookFailed" when a
+// beforeEach or the like failed, not the test's body); and, for an assertion
+// about an error (assert.throws, assert.rejects), the name of the error it
+// got (actualName: a TypeError there means the code isn't there).
 function failureDetail(error) {
   const e = thrown(error);
-  if (!e) return {};
   const detail = {};
+  if (typeof error?.failureType === "string") detail.failureType = error.failureType;
+  if (!e) return detail;
   for (const k of ["name", "code", "message"]) if (typeof e[k] === "string") detail[k] = e[k];
+  if (e.actual && typeof e.actual === "object" && typeof e.actual.name === "string") detail.actualName = e.actual.name;
   return detail;
 }
 

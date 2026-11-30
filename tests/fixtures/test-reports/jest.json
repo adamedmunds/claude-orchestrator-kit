@@ -117,6 +117,66 @@
           "location": null,
           "numPassingAsserts": 0,
           "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (toThrow, a pattern)",
+          "fullName": "refunds refuses more than the total (toThrow, a pattern)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "matcherResult": { "message": "expect(received).toThrow(expected)", "pass": false } }],
+          "failureMessages": [
+            "Error: expect(received).toThrow(expected)\n\nExpected pattern: /Insufficient/\nReceived message:   \"cart.refund is not a function\"\n\n      42 |   expect(() => cart.refund(10)).toThrow(/Insufficient/);\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:42:33)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (toThrow, a class)",
+          "fullName": "refunds refuses more than the total (toThrow, a class)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "matcherResult": { "message": "expect(received).toThrow(expected)", "pass": false } }],
+          "failureMessages": [
+            "Error: expect(received).toThrow(expected)\n\nExpected constructor: InsufficientFunds\nReceived constructor: TypeError\n\nReceived message: \"cart.refund is not a function\"\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:47:33)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (assert.throws)",
+          "fullName": "refunds refuses more than the total (assert.throws)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "generatedMessage": false, "code": "ERR_ASSERTION", "operator": "throws" }],
+          "failureMessages": [
+            "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /Insufficient/. Input:\n\n'TypeError: cart.refund is not a function'\n\n    at Object.throws (/home/dev/shop/src/refunds.test.js:52:12)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (no check on the base)",
+          "fullName": "refunds refuses more than the total (no check on the base)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "matcherResult": { "message": "expect(received).toThrow()", "pass": false } }],
+          "failureMessages": [
+            "Error: expect(received).toThrow()\n\nReceived function did not throw\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:57:33)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
         }
       ]
     },

@@ -56,6 +56,10 @@ describe("reading reports", () => {
         [["refunds", "rounds to the penny"], "failed"],
         [["refunds", "emails a receipt"], "pending"],
         [["refunds", "refunds to a gift card"], "todo"],
+        [["refunds", "refuses more than the total (toThrow, a pattern)"], "failed"],
+        [["refunds", "refuses more than the total (toThrow, a class)"], "failed"],
+        [["refunds", "refuses more than the total (assert.throws)"], "failed"],
+        [["refunds", "refuses more than the total (no check on the base)"], "failed"],
       ],
     );
   });
@@ -65,9 +69,10 @@ describe("reading reports", () => {
     assert.equal(resultsForFile(report, "other/refunds.test.ts"), null);
     assert.equal(resultsForFile(report, "s.test.ts"), null);
   });
-  test("a report of one file's run is that file's, whatever path it gives", () => {
-    const report = [{ name: "C:\\Users\\RUNNER~1\\AppData\\x\\a.test.mjs", status: "passed", message: "", tests: [] }];
-    assert.equal(resultsForFile(report, "test/a.test.mjs"), report[0]);
+  test("a report's only entry is never taken for another file", () => {
+    const report = [{ name: "C:\\Users\\RUNNER~1\\AppData\\x\\test\\other.test.mjs", status: "passed", message: "", tests: [] }];
+    assert.equal(resultsForFile(report, "test/a.test.mjs"), null);
+    assert.equal(resultsForFile(report, "test/other.test.mjs").name, report[0].name);
   });
   test("what isn't a jest-shaped report is a ReportError", () => {
     assert.throws(() => readReport("not json"), ReportError);
@@ -96,6 +101,14 @@ describe("buckets from a jest report", () => {
     assert.equal(bucketOf(report, file, "emails a receipt").bucket, "could-not-run-on-base");
     assert.equal(bucketOf(report, file, "refunds to a gift card").bucket, "could-not-run-on-base");
   });
+  test("toThrow whose function hit a TypeError (the method isn't there) -> could-not-run-on-base", () => {
+    assert.equal(bucketOf(report, file, "refuses more than the total (toThrow, a pattern)").bucket, "could-not-run-on-base");
+    assert.equal(bucketOf(report, file, "refuses more than the total (toThrow, a class)").bucket, "could-not-run-on-base");
+  });
+  test("node's assert.throws whose input was a TypeError -> could-not-run-on-base", () =>
+    assert.equal(bucketOf(report, file, "refuses more than the total (assert.throws)").bucket, "could-not-run-on-base"));
+  test("toThrow whose function didn't throw (the base has no such check) -> failed-on-base", () =>
+    assert.equal(bucketOf(report, file, "refuses more than the total (no check on the base)").bucket, "failed-on-base"));
   test("a file that failed to run -> could-not-run-on-base for its tests, with the reason", () =>
     assert.deepEqual(bucketOf(report, "src/receipts.test.js", "prints a receipt"), {
       bucket: "could-not-run-on-base",
@@ -116,6 +129,8 @@ describe("buckets from a vitest report", () => {
   test("a first line \"expected … to …\" -> failed-on-base", () => assert.equal(bucketOf(report, file, "keeps the order").bucket, "failed-on-base"));
   test("a TypeError -> could-not-run-on-base", () =>
     assert.deepEqual(bucketOf(report, file, "can be cancelled"), { bucket: "could-not-run-on-base", excerpt: "TypeError: store.cancel is not a function" }));
+  test("toThrow that got a TypeError instead (\"but got '… is not a function'\") -> could-not-run-on-base", () =>
+    assert.equal(bucketOf(report, file, "refuses more than the total (toThrow)").bucket, "could-not-run-on-base"));
   test("skipped or todo -> could-not-run-on-base", () => {
     assert.equal(bucketOf(report, file, "emails a receipt").bucket, "could-not-run-on-base");
     assert.equal(bucketOf(report, file, "refunds to a gift card").bucket, "could-not-run-on-base");
@@ -172,6 +187,24 @@ test.skip("is skipped", () => {});
 test.todo("is to do");
 `,
   );
+  // How tests fail on a base that lacks the code they test, in ways that
+  // look like assertions but aren't.
+  fs.writeFileSync(
+    path.join(dir, "test", "c.test.mjs"),
+    `import assert from "node:assert/strict";
+import { beforeEach, describe, it, test } from "node:test";
+class Cart {}
+test("throws: the method isn't there", () => assert.throws(() => new Cart().refund(10), /Insufficient/));
+test("rejects: the method isn't there", async () => assert.rejects(async () => new Cart().refund(10), /Insufficient/));
+test("throws: a class, the method isn't there", () => assert.throws(() => new Cart().refund(10), RangeError));
+test("throws: nothing thrown", () => assert.throws(() => 1, /Insufficient/));
+test("a plain Error whose message reads like chai's", () => { throw new Error("expected refund to exist"); });
+describe("a hook", () => {
+  beforeEach(() => assert.ok(typeof new Cart().refund === "function", "setup: a cart can refund"));
+  it("never reaches its body", () => {});
+});
+`,
+  );
   fs.writeFileSync(path.join(dir, "test", "b.test.mjs"), `import { test } from "node:test";\nimport { missing } from "node:path";\ntest("never runs", () => {});\n`);
   const { NODE_TEST_CONTEXT, ...env } = process.env;
   const run = (file) => {
@@ -199,6 +232,16 @@ test.todo("is to do");
     assert.equal(bucket("fails an assertion"), "failed-on-base");
     assert.equal(bucket("throws a TypeError"), "could-not-run-on-base");
     assert.equal(bucket("passes"), "passed-on-base");
+  });
+  test("assertions whose input was a TypeError, and a failed hook, couldn't run; a missing throw failed", () => {
+    const entry = resultsForFile(run("test/c.test.mjs"), "test/c.test.mjs");
+    const bucket = (title) => baseBucket(entry.tests.find((t) => t.titlePath.at(-1) === title), entry).bucket;
+    assert.equal(bucket("throws: the method isn't there"), "could-not-run-on-base");
+    assert.equal(bucket("rejects: the method isn't there"), "could-not-run-on-base");
+    assert.equal(bucket("throws: a class, the method isn't there"), "could-not-run-on-base");
+    assert.equal(bucket("throws: nothing thrown"), "failed-on-base");
+    assert.equal(bucket("a plain Error whose message reads like chai's"), "could-not-run-on-base");
+    assert.equal(bucket("never reaches its body"), "could-not-run-on-base");
   });
   test("a file that throws on import is a failed file with no tests and its error as the message", () => {
     const entry = resultsForFile(run("test/b.test.mjs"), "test/b.test.mjs");

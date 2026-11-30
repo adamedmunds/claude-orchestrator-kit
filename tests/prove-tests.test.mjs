@@ -4,7 +4,9 @@
 // ticket adds lands in its bucket, the temporary worktrees are gone
 // afterwards (after a failure too), and the real node_modules survives.
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -26,10 +28,15 @@ const edit = (dir, file, from, to) => {
 
 // A copy of the sample app on main, with a node_modules (gitignored, as in
 // the fixture) holding a package the branch's tests import and a marker file;
-// then a branch `ticket` with what `change` does committed.
-function scenario(name, change) {
+// then a branch `ticket` with what `change` does committed (and what
+// `onMain` does committed to main first).
+function scenario(name, change, onMain = null) {
   const dir = path.join(root, name);
   fixtureRepo(dir);
+  if (onMain) {
+    onMain(dir);
+    commitAll(dir, "more on main");
+  }
   write(dir, "node_modules/fake-dep/package.json", JSON.stringify({ name: "fake-dep", type: "module", exports: "./index.mjs" }));
   write(dir, "node_modules/fake-dep/index.mjs", "export const answer = 42;\n");
   write(dir, "node_modules/marker.txt", "the real node_modules\n");
@@ -83,11 +90,12 @@ test("prints a receipt", () => { assert.equal(answer, 42); assert.equal(receipt(
   edit(dir, "test/refunds.test.mjs", 'assert.equal(parseAmount("1000.01").error, "Refunds over 1000.00 need a manager");', 'assert.equal(parseAmount("2000.01").error, "Refunds over 2000.00 need a manager");');
   // A refactor-style test: passes before and after.
   // A new method on an existing object: the test hits a TypeError on the base.
-  edit(dir, "src/refunds.mjs", "    list: () => refunds.slice(),", "    list: () => refunds.slice(),\n    remove(id) { refunds.splice(refunds.findIndex((r) => r.id === id), 1); },");
+  edit(dir, "src/refunds.mjs", "    list: () => refunds.slice(),", "    list: () => refunds.slice(),\n    remove(id) { const i = refunds.findIndex((r) => r.id === id); if (i === -1) throw new Error(`no refund ${id}`); refunds.splice(i, 1); },");
   fs.appendFileSync(
     path.join(dir, "test/refunds.test.mjs"),
     `test("formats whole pounds", () => assert.equal(formatPence(1200), "12.00"));
 test("the store can remove a refund", () => { const s = createStore(); s.add(100); s.remove(1); assert.equal(s.list().length, 0); });
+test("removing an unknown refund throws", () => assert.throws(() => createStore().remove(99), /no refund 99/));
 `,
   );
   // A new export of an existing module: on the base the file can't even
@@ -145,6 +153,11 @@ describe("prove-tests: the buckets", () => {
     assert.equal(t.bucket, "could-not-run-on-base");
     assert.equal(t.excerpt, "TypeError: s.remove is not a function");
   });
+  test("an assert.throws whose function hit a TypeError on the base (no such method) couldn't run there", () => {
+    const t = byName(r.section)["test/refunds.test.mjs: removing an unknown refund throws"];
+    assert.equal(t.bucket, "could-not-run-on-base");
+    assert.match(t.excerpt, /TypeError: .*remove is not a function/);
+  });
   test("a file that can't load on the base: every test in it couldn't run, named with its describe", () => {
     for (const name of ["refundable > a positive amount is", "refundable > nothing isn't"]) {
       const t = byName(r.section)[`test/refundable.test.mjs: ${name}`];
@@ -154,7 +167,7 @@ describe("prove-tests: the buckets", () => {
   });
   test("only the branch's test files, never acceptance/ or other files", () => {
     assert.deepEqual([...new Set(r.section.tests.map((t) => t.file))].sort(), ["test/receipts.test.mjs", "test/refundable.test.mjs", "test/refunds.test.mjs"]);
-    assert.equal(r.section.tests.length, 9);
+    assert.equal(r.section.tests.length, 10);
   });
   test("the base run used only the branch's test files: the base's code stayed the base's", () => {
     // If src/refunds.mjs had come across, the behaviour test would pass.
@@ -255,7 +268,7 @@ describe("prove-tests: options", () => {
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, "");
     const section = JSON.parse(fs.readFileSync(out, "utf8"));
-    assert.equal(section.tests.length, 9);
+    assert.equal(section.tests.length, 10);
     assert.deepEqual(fs.readdirSync(path.dirname(out)), ["tfb.json"]);
   });
   test("a base git doesn't know: exits 1", () => {
@@ -276,6 +289,8 @@ describe("prove-tests: options", () => {
     ["an unknown runner", ["--worktree", ".", "--base", "main", "--runner", "jest"], /--runner must be node-test/],
     ["a command without {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file}"], /must contain \{file\} .* and \{report\}/],
     ["an unknown option", ["--worktree", ".", "--base", "main", "--runner", "node-test", "--fast"], /Unknown option --fast/],
+    ["quotes around {file}", ["--worktree", ".", "--base", "main", "--command", 'npx vitest run "{file}" --outputFile={report}'], /don't put quotes around \{file\} or \{report\}/],
+    ["quotes around {report}", ["--worktree", ".", "--base", "main", "--command", "npx vitest run {file} --outputFile='{report}'"], /don't put quotes/],
   ])
     test(`usage error (${why}): exits 2`, () => {
       const r = prove(dir, args);
@@ -283,4 +298,135 @@ describe("prove-tests: options", () => {
       assert.match(r.stderr, message);
       assert.match(r.stderr, /Usage: orchestrator-kit-prove-tests/);
     });
+});
+
+describe("prove-tests: fixtures and helpers in the test folders go to the base too", () => {
+  test("a test of changed fixture data, with no code change, passes on the base: it proves nothing", () => {
+    const dir = scenario(
+      "support",
+      (d) => {
+        write(d, "test/fixtures/orders.json", '{ "count": 3 }\n');
+        write(d, "test/orders.test.mjs", 'import assert from "node:assert/strict";\nimport fs from "node:fs";\nimport { test } from "node:test";\ntest("there are three orders", () => assert.equal(JSON.parse(fs.readFileSync(new URL("./fixtures/orders.json", import.meta.url))).count, 3));\n');
+      },
+      (d) => write(d, "test/fixtures/orders.json", '{ "count": 2 }\n'),
+    );
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--runner", "node-test"]);
+    assert.equal(r.status, 0, r.stderr);
+    // Run against the base's orders.json the test would fail there and look
+    // like proof of a code change; the branch's copy goes over, so it passes.
+    assert.deepEqual(
+      r.section.tests.map((t) => [t.file, t.bucket]),
+      [["test/orders.test.mjs", "passed-on-base"]],
+    );
+    assertCleanedUp(dir, r.tmp);
+  });
+  test("a new helper in a test folder is copied, so a test using it still runs on the base", () => {
+    const dir = scenario("helper", (d) => {
+      write(d, "test/helpers/amounts.json", '["12", "0.07"]\n');
+      write(d, "test/amounts.test.mjs", 'import assert from "node:assert/strict";\nimport fs from "node:fs";\nimport { test } from "node:test";\nimport { parseAmount } from "../src/refunds.mjs";\ntest("each sample amount reads", () => { for (const a of JSON.parse(fs.readFileSync(new URL("./helpers/amounts.json", import.meta.url)))) assert.ok(parseAmount(a).pence); });\n');
+    });
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--runner", "node-test"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.section.tests.map((t) => t.bucket), ["passed-on-base"]);
+  });
+});
+
+describe("prove-tests: changed tests that don't run", () => {
+  test("a changed test file whose tests are all skipped or to do: exits 1, nothing is proven", () => {
+    const dir = scenario("allskipped", (d) => write(d, "test/later.test.mjs", 'import { test } from "node:test";\ntest.skip("refund leaves the rest", () => {});\ntest.todo("refund over the total throws");\n'));
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--runner", "node-test"]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /none of the 2 tests in the changed test files ran on the branch/);
+    assert.equal(r.stdout, "");
+    assertCleanedUp(dir, r.tmp);
+  });
+  test("some skipped and some run: runs, and says which were left out", () => {
+    const dir = scenario("someskipped", (d) => write(d, "test/later.test.mjs", 'import { test } from "node:test";\ntest.skip("later", () => {});\ntest("now", () => {});\n'));
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--runner", "node-test"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.section.tests.map((t) => t.name), ["now"]);
+    assert.match(r.stderr, /"later" is pending on the branch, so it proves nothing and is left out/);
+  });
+});
+
+describe("prove-tests: what reaches the shell", () => {
+  const reporter = pathToFileURL(path.join(plugin, "scripts", "node-test-json-reporter.mjs")).href;
+  test("a file name with %VAR%, $VAR and & runs as that file, and nothing in it runs as a command", () => {
+    const name = "test/%USERNAME%&echo PWNED$HOME.test.mjs";
+    const dir = scenario("names", (d) => write(d, name, 'import { test } from "node:test";\ntest("runs", () => {});\n'));
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", `node --test --test-reporter=${reporter} --test-reporter-destination={report} {file}`]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.section.tests, [{ file: name, name: "runs", bucket: "passed-on-base", excerpt: "" }]);
+    assert.doesNotMatch(`${r.stdout}${r.stderr}`, /^PWNED/m);
+  });
+  test("a report about another file isn't taken for this one: exits 1", () => {
+    const dir = scenario("otherfile", (d) => write(d, "test/a.test.mjs", 'import { test } from "node:test";\ntest("a", () => {});\n'));
+    const fake = path.join(root, "fake-runner.mjs");
+    fs.writeFileSync(fake, 'import fs from "node:fs";\nfs.writeFileSync(process.argv[2], JSON.stringify({ testResults: [{ name: "test/other.test.mjs", status: "passed", assertionResults: [{ title: "t", status: "passed", ancestorTitles: [] }] }] }));\n');
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--command", `node ${JSON.stringify(fake)} {report} {file}`]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /is about other files \(test\/other\.test\.mjs\), not test\/a\.test\.mjs/);
+    assertCleanedUp(dir, r.tmp);
+  });
+});
+
+describe("prove-tests: node_modules", () => {
+  test("a branch that has node_modules in git: exits 1 with the reason, and cleans up", () => {
+    const dir = scenario("tracked", (d) => {
+      write(d, "test/a.test.mjs", 'import { test } from "node:test";\ntest("a", () => {});\n');
+      git(d, "add", "-f", "node_modules/marker.txt");
+    });
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--runner", "node-test"]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /has a node_modules folder in git/);
+    assertCleanedUp(dir, r.tmp);
+  });
+
+  test("the clean-up of earlier runs leaves other worktrees alone, even ones in a folder named like its own", () => {
+    const dir = scenario("others", (d) => write(d, "test/a.test.mjs", 'import { test } from "node:test";\ntest("a", () => {});\n'));
+    const mine = path.join(root, "orch-kit-prove-someone", "head");
+    git(dir, "worktree", "add", "--detach", "-q", mine, "main");
+    try {
+      const r = prove(dir, ["--worktree", dir, "--base", "main", "--runner", "node-test"]);
+      assert.equal(r.status, 0, r.stderr);
+      assert.ok(fs.existsSync(path.join(mine, "package.json")));
+      assert.match(git(dir, "worktree", "list"), /orch-kit-prove-someone/);
+    } finally {
+      git(dir, "worktree", "remove", "--force", mine);
+    }
+  });
+
+  test("a run killed outright leaves its worktree locked, and the next run clears it, link first", async () => {
+    const dir = scenario("killed", (d) => write(d, "test/a.test.mjs", 'import { test } from "node:test";\ntest("a", () => {});\n'));
+    const tmp = path.join(root, "killed-tmp");
+    fs.mkdirSync(tmp);
+    const { NODE_TEST_CONTEXT, ...rest } = process.env;
+    const env = { ...rest, GIT_CEILING_DIRECTORIES: fs.realpathSync.native(os.tmpdir()), TEMP: tmp, TMP: tmp, TMPDIR: tmp };
+    // A runner that takes a while and writes nothing: the run is killed
+    // while it waits.
+    const script = path.join(plugin, "scripts", "prove-tests.mjs");
+    const child = spawn(process.execPath, [script, "--worktree", dir, "--base", "main", "--command", 'node -e "setTimeout(() => {}, 3000)" {file} {report}'], { cwd: dir, env, stdio: "ignore" });
+    const temporary = () => git(dir, "worktree", "list", "--porcelain").split(/\r?\n/).filter((l) => l.startsWith("worktree ") && /orch-kit-prove-\w+[\\/]head$/.test(l));
+    const deadline = Date.now() + 60000;
+    while (!temporary().length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(temporary().length, 1, "the run never made its worktree");
+    await new Promise((r) => setTimeout(r, 500)); // the link is made just after
+    child.kill("SIGKILL");
+    await new Promise((r) => child.on("exit", r));
+    await new Promise((r) => setTimeout(r, 4000)); // the runner it started finishes on its own
+
+    const wt = path.resolve(temporary()[0].slice("worktree ".length));
+    assert.ok(fs.lstatSync(path.join(wt, "node_modules")).isSymbolicLink(), "the killed run's link is still there");
+    assert.match(git(dir, "worktree", "list", "--porcelain"), /^locked orchestrator-kit prove-tests: remove the node_modules link first/m);
+    // Locked: a plain forced remove (anyone's) is refused, so it can't
+    // follow the link into the real node_modules.
+    const r = spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: dir, encoding: "utf8" });
+    assert.notEqual(r.status, 0);
+    assert.equal(fs.readFileSync(path.join(dir, "node_modules", "marker.txt"), "utf8"), "the real node_modules\n");
+
+    const next = runScript("prove-tests.mjs", ["--worktree", dir, "--base", "main", "--runner", "node-test"], dir, { TEMP: tmp, TMP: tmp, TMPDIR: tmp });
+    assert.equal(next.status, 0, next.stderr);
+    assert.match(next.stderr, /Removed a temporary worktree an earlier, interrupted run left/);
+    assertCleanedUp(dir, tmp);
+  });
 });
