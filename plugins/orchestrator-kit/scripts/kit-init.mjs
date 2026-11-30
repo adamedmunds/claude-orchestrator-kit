@@ -2,16 +2,23 @@
 // Repo setup for the orchestrator kit, run inside the repo (its main
 // checkout):
 //
-//   orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]
+//   orchestrator-kit-init [--mode just-me|whole-repo] [--proof-pages local|publish] [--dry-run] [--force]
 //   orchestrator-kit-init --guide-only [--dry-run]
 //
 // --guide-only copies the verification guide template's missing files into
 // .claude/skills/verify-app/ and writes nothing else (the /kit-verify-guide
 // skill uses it when the guide is missing).
 //
+// --proof-pages says where a ticket's proof page goes, written as the
+// config's proofPages: local (the default; a personal repo: it stays in the
+// notes folder) or publish (a work repo: also published as a private
+// claude.ai page to share with teammates). An existing config is kept as it
+// is; when it says otherwise, the report says how to change it.
+//
 // Both modes write:
 //   .claude/orchestrator-kit.json        the kit config (its presence switches the hooks on),
 //                                        with protectedBranches set from the default branch
+//                                        and proofPages from --proof-pages
 //   .claude/orchestrator-kit/project.md  the kit's project file, to fill in
 //   .claude/skills/verify-app/           the verification guide template (committed in
 //                                        both modes; /kit-verify-guide fills it in)
@@ -388,9 +395,10 @@ export function oldKitFiles(root) {
 // --- main ------------------------------------------------------------------------
 
 function main() {
-  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--dry-run] [--force]\n       orchestrator-kit-init --guide-only [--dry-run]";
+  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--proof-pages local|publish] [--dry-run] [--force]\n       orchestrator-kit-init --guide-only [--dry-run]";
   const argv = process.argv.slice(2);
   let mode = "just-me";
+  let proofPages = null;
   let dryRun = false;
   let force = false;
   let guideOnly = false;
@@ -401,15 +409,19 @@ function main() {
     else if (a === "--force") force = true;
     else if (a === "--mode") mode = argv[++i];
     else if (a.startsWith("--mode=")) mode = a.slice(7);
+    else if (a === "--proof-pages") proofPages = argv[++i] ?? "";
+    else if (a.startsWith("--proof-pages=")) proofPages = a.slice(14);
     else if (a === "--help" || a === "-h") {
       console.log(
-        `${USAGE}\n  --force       replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced\n  --guide-only  copies only the verification guide template's missing files into ${GUIDE_REL}/; writes nothing else`,
+        `${USAGE}\n  --proof-pages  local (default): proof pages stay in the notes folder; publish: also published as private claude.ai pages (work repos)\n  --force       replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced\n  --guide-only  copies only the verification guide template's missing files into ${GUIDE_REL}/; writes nothing else`,
       );
       return 0;
     } else return fail(`Unknown option: ${a}\n${USAGE}`);
   }
-  if (guideOnly && (force || argv.some((a) => a.startsWith("--mode")))) return fail(`--guide-only takes only --dry-run.\n${USAGE}`);
+  if (guideOnly && (force || argv.some((a) => a.startsWith("--mode") || a.startsWith("--proof-pages")))) return fail(`--guide-only takes only --dry-run.\n${USAGE}`);
   if (!["just-me", "whole-repo"].includes(mode)) return fail(`--mode must be just-me or whole-repo, not ${mode ?? "nothing"}.\n${USAGE}`);
+  if (proofPages !== null && !["local", "publish"].includes(proofPages))
+    return fail(`--proof-pages must be local or publish, not ${proofPages || "nothing"}.\n${USAGE}`);
 
   // --- the repo ---------------------------------------------------------------
   const top = git(["rev-parse", "--show-toplevel"], process.cwd());
@@ -450,7 +462,8 @@ function main() {
   const problems = [];
   let config = null;
   let replaceConfig = false;
-  if (fs.existsSync(abs(CONFIG_REL))) {
+  const existedBefore = fs.existsSync(abs(CONFIG_REL));
+  if (existedBefore) {
     try {
       config = loadConfig(root);
     } catch (e) {
@@ -467,7 +480,8 @@ function main() {
   if (protectedBranches[0] !== "main" && branchExists(root, "main")) protectedBranches.push("main");
   const configText = fs
     .readFileSync(path.join(templates, "orchestrator-kit.json"), "utf8")
-    .replace(/"protectedBranches": \[[^\]]*\]/, `"protectedBranches": [${protectedBranches.map((b) => JSON.stringify(b)).join(", ")}]`);
+    .replace(/"protectedBranches": \[[^\]]*\]/, `"protectedBranches": [${protectedBranches.map((b) => JSON.stringify(b)).join(", ")}]`)
+    .replace(/"proofPages": "[a-z]*"/, `"proofPages": "${proofPages ?? "local"}"`);
   config ??= JSON.parse(configText);
   const pkgFile = abs("package.json");
   const pkg = readJsonFile(pkgFile);
@@ -544,7 +558,7 @@ function main() {
   } else if (fs.existsSync(abs(CONFIG_REL))) did("skipped", CONFIG_REL, "exists and works; kept");
   else {
     put(CONFIG_REL, configText);
-    did("wrote", CONFIG_REL, `protectedBranches: ${protectedBranches.join(", ")}${branches.source ? ` (default branch from ${branches.source})` : ""}`);
+    did("wrote", CONFIG_REL, `protectedBranches: ${protectedBranches.join(", ")}${branches.source ? ` (default branch from ${branches.source})` : ""}; proofPages: ${proofPages ?? "local"}`);
     if (branches.warning) warnings.push(branches.branch ? branches.warning : `${branches.warning} For now it's ["main"].`);
   }
 
@@ -688,6 +702,9 @@ function main() {
       `Acceptance library: install its tools with ${steps.map((s) => `\`${s}\``).join(" then ")}, and commit ${ACCEPTANCE_REL}/ (and the package.json change) to ${base} with the rest. It runs against the app named by ACCEPTANCE_BASE_URL: \`npm run acceptance\`. Keep ${ACCEPTANCE_REL}/ out of the unit test runner's and the linter's globs (vitest or jest \`exclude\`, ESLint ignores): its specs only run under Playwright.`,
     );
   }
+  // A kept config that says otherwise than --proof-pages isn't changed.
+  if (proofPages && existedBefore && !replaceConfig && (config.proofPages ?? "local") !== proofPages)
+    left.push(`Proof pages: ${CONFIG_REL} was kept, and it says "proofPages": "${config.proofPages ?? "local"}". To use ${proofPages}, set "proofPages": "${proofPages}" in it.`);
   if (!pkg.exists)
     left.push(`No package.json: set verifyCommand in ${CONFIG_REL} to the repo's check command (e.g. "node scripts/verify.mjs"), and worktreeSetup to its install step.`);
   console.log(`\nLeft for you:\n${left.map((l, i) => `  ${i + 1}. ${l}`).join("\n")}`);
