@@ -10,6 +10,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BOM, ENV_DENY_RULES, FABLE_MODEL, lineDiff } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
+import { latestText } from "../plugins/orchestrator-kit/scripts/legacy-kit.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const script = path.join(kit, "plugins", "orchestrator-kit", "scripts", "machine-setup.mjs");
@@ -38,8 +39,8 @@ function run(dir, ...args) {
 const ok = (r) => assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
 
 describe("machine setup", () => {
-  test("the deny rules are the legacy template's .env rules re-rooted with **/, plus the other real ones, never .env.example", () => {
-    const legacy = JSON.parse(fs.readFileSync(path.join(kit, "template", ".claude", "settings.json"), "utf8"));
+  test("the deny rules are the old per-repo kit's .env rules re-rooted with **/, plus the other real ones, never .env.example", () => {
+    const legacy = JSON.parse(latestText(".claude/settings.json"));
     const rerooted = legacy.permissions.deny.filter((r) => /^Read\(\/\.env/.test(r)).map((r) => r.replace("Read(/", "Read(**/"));
     assert.deepEqual(ENV_DENY_RULES.slice(0, rerooted.length), rerooted);
     for (const r of ["Read(**/.env.development)", "Read(**/.env.test)", "Read(**/.env.staging)", "Read(**/.env.*.local)"]) assert.ok(ENV_DENY_RULES.includes(r), r);
