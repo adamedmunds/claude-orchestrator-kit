@@ -9,13 +9,14 @@ import { after, describe, test } from "node:test";
 import { DEFAULTS, loadConfig } from "../plugins/orchestrator-kit/hooks/config.mjs";
 import {
   addScripts,
+  skipReason,
   ForbiddenWrite,
   renderVerify,
   verifySteps,
   watchMode,
   writeFile,
 } from "../plugins/orchestrator-kit/scripts/kit-init.mjs";
-import { BOM, LinkError, readJsonFile } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
+import { BOM, io, LinkError, readJsonFile, WriteError } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
 import { changes, commitAll, fixtureRepo, git, plugin, runScript, snapshot, tempDir } from "./setup-helpers.mjs";
 
 const tmp = tempDir("orch-kit-init-");
@@ -37,6 +38,9 @@ const SUPERPOWERS = "superpowers@claude-plugins-official";
 const ACC = ["acceptance/.gitignore", "acceptance/_kit/ac.ts", "acceptance/playwright.config.ts"];
 const ACC_SCRIPT = '"acceptance": "playwright test --config acceptance/playwright.config.ts"';
 const tpl = (f) => fs.readFileSync(path.join(plugin, "templates", f), "utf8");
+// The verification guide template's files, as kit-init writes them.
+const GUIDE = ".claude/skills/verify-app";
+const GUIDE_FILES = [`${GUIDE}/SKILL.md`, `${GUIDE}/features/README.md`, `${GUIDE}/features/_template.md`];
 const setPkg = (dir, text) => fs.writeFileSync(path.join(dir, "package.json"), text);
 // The lines of `after` that aren't in `before`, when `after` is `before` with
 // lines only inserted (asserts that).
@@ -74,7 +78,7 @@ describe("kit-init: just-me", () => {
   });
   test("writes exactly the config, project file, local settings and verify script, and adds npm scripts", () => {
     assert.deepEqual(changes(before, snapshot(dir)), {
-      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.local.json", ...ACC, "scripts/verify.mjs"].sort(),
+      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.local.json", ...GUIDE_FILES, ...ACC, "scripts/verify.mjs"].sort(),
       removed: [],
       changed: ["package.json"],
     });
@@ -98,11 +102,11 @@ describe("kit-init: just-me", () => {
   test("the local-only files go in .git/info/exclude; .gitignore is byte-identical", () => {
     assert.ok(exclude(dir).startsWith(excludeBefore));
     const added = exclude(dir).slice(excludeBefore.length).split("\n").filter((l) => l && !l.startsWith("#"));
-    assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/"]);
+    assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/", "/.playwright-mcp/"]);
     assert.ok(before[".gitignore"].equals(fs.readFileSync(path.join(dir, ".gitignore"))));
   });
-  test("git sees only what's meant to be committed", () =>
-    assert.deepEqual(status(dir), [" M package.json", ...ACC.map((f) => `?? ${f}`), "?? scripts/verify.mjs"]));
+  test("git sees only what's meant to be committed: verify, package.json, the verification guide and the acceptance library", () =>
+    assert.deepEqual(status(dir), [" M package.json", ...[...GUIDE_FILES, ...ACC].map((f) => `?? ${f}`), "?? scripts/verify.mjs"].sort()));
   test("conflicting plugins are off in settings.local.json", () =>
     assert.deepEqual(json(dir, ".claude/settings.local.json"), { enabledPlugins: { [SUPERPOWERS]: false } }));
   test("tracked, unchanged files git can restore get no .bak", () =>
@@ -115,7 +119,7 @@ describe("kit-init: just-me", () => {
     const again = init(dir);
     ok(again);
     const lines = again.stdout.split("\n").filter((l) => /^ {2}[a-z]/.test(l));
-    assert.equal(lines.length, 7, again.stdout);
+    assert.equal(lines.length, 8, again.stdout);
     for (const l of lines) assert.match(l, /^ {2}skipped /);
     assert.deepEqual(changes(once, snapshot(dir)), { added: [], removed: [], changed: [] });
     assert.equal(exclude(dir), excludeOnce);
@@ -136,13 +140,13 @@ describe("kit-init: whole-repo", () => {
   });
   test("writes exactly the config, project file, shared settings and verify script, and updates package.json and .gitignore", () =>
     assert.deepEqual(changes(before, snapshot(dir)), {
-      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", ...ACC, "scripts/verify.mjs"].sort(),
+      added: [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", ...GUIDE_FILES, ...ACC, "scripts/verify.mjs"].sort(),
       removed: [],
       changed: [".gitignore", "package.json"],
     }));
   test(".gitignore gets the notes and worktrees folders", () => {
     const gi = read(dir, ".gitignore");
-    assert.deepEqual(inserted(before[".gitignore"].toString(), gi).filter((l) => l && !l.startsWith("#")), ["/docs/agents/", "/.claude/worktrees/"]);
+    assert.deepEqual(inserted(before[".gitignore"].toString(), gi).filter((l) => l && !l.startsWith("#")), ["/docs/agents/", "/.claude/worktrees/", "/.playwright-mcp/"]);
   });
   test(".git/info/exclude is never touched, also on a re-run", () => {
     assert.equal(exclude(dir), excludeBefore);
@@ -152,7 +156,7 @@ describe("kit-init: whole-repo", () => {
   });
   test("git sees the config and project file as files to commit", () => {
     const s = status(dir);
-    for (const f of [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json"]) assert.ok(s.includes(`?? ${f}`), s.join("\n"));
+    for (const f of [".claude/orchestrator-kit.json", ".claude/orchestrator-kit/project.md", ".claude/settings.json", ...GUIDE_FILES]) assert.ok(s.includes(`?? ${f}`), s.join("\n"));
   });
   test("conflicting plugins are off in settings.json, and there's no settings.local.json", () => {
     assert.deepEqual(json(dir, ".claude/settings.json"), { enabledPlugins: { [SUPERPOWERS]: false } });
@@ -174,19 +178,205 @@ describe("kit-init: whole-repo", () => {
   });
 });
 
-describe("kit-init: protectedBranches from the default branch", () => {
-  test("the main checkout's branch, when there's no origin/HEAD", () => {
-    const dir = repo({ branch: "develop" });
-    ok(init(dir));
-    assert.deepEqual(loadConfig(dir).protectedBranches, ["develop"]);
-  });
-  test("main is kept too when it exists", () => {
+describe("kit-init: the verification guide", () => {
+  test("copies the template's files into .claude/skills/verify-app/, byte for byte, and says so", () => {
     const dir = repo();
-    git(dir, "checkout", "-q", "-b", "develop");
-    ok(init(dir));
-    assert.deepEqual(loadConfig(dir).protectedBranches, ["develop", "main"]);
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /^ {2}wrote +\.claude\/skills\/verify-app\/ \(the verification guide template; \/kit-verify-guide fills it in\)$/m);
+    for (const f of GUIDE_FILES) assert.equal(read(dir, f), tpl(f.replace(".claude/skills/", "")), f);
+    assert.match(r.stdout, /Write and prove the verification guide, \.claude\/skills\/verify-app\/ \(the \/kit-verify-guide skill\), then commit it to main and push it, in both modes/);
   });
-  test("origin/HEAD wins over the current branch", () => {
+
+  for (const mode of ["just-me", "whole-repo"])
+    test(`${mode}: the guide isn't ignored, so it can be committed`, () => {
+      const dir = repo();
+      ok(init(dir, "--mode", mode));
+      for (const f of GUIDE_FILES) assert.notEqual(spawnSync("git", ["check-ignore", "-q", f], { cwd: dir }).status, 0, f);
+    });
+
+  test("keeps an existing guide: its files stay byte-identical, and only missing template files are added", () => {
+    const dir = repo();
+    const mine = "---\nname: verify-app\ndescription: mine\n---\n\n# Mine\n";
+    fs.mkdirSync(path.join(dir, GUIDE, "features"), { recursive: true });
+    fs.writeFileSync(path.join(dir, GUIDE, "SKILL.md"), mine);
+    fs.writeFileSync(path.join(dir, GUIDE, "features", "README.md"), "my index\n");
+    const r = init(dir);
+    ok(r);
+    assert.equal(read(dir, `${GUIDE}/SKILL.md`), mine);
+    assert.equal(read(dir, `${GUIDE}/features/README.md`), "my index\n");
+    assert.equal(read(dir, `${GUIDE}/features/_template.md`), tpl("verify-app/features/_template.md"));
+    assert.match(r.stdout, /^ {2}updated +\.claude\/skills\/verify-app\/ \(added the missing features\/_template\.md; existing files kept\)$/m);
+    assert.deepEqual(fs.readdirSync(path.join(dir, GUIDE)).filter((f) => f.includes(".bak")), []);
+  });
+
+  test("a complete existing guide is skipped, also with --force", () => {
+    const dir = repo();
+    ok(init(dir));
+    fs.writeFileSync(path.join(dir, GUIDE, "SKILL.md"), "filled in\n");
+    const r = init(dir, "--force");
+    ok(r);
+    assert.match(r.stdout, /^ {2}skipped +\.claude\/skills\/verify-app\/ \(exists; kept\)$/m);
+    assert.equal(read(dir, `${GUIDE}/SKILL.md`), "filled in\n");
+  });
+
+  test("a partial guide's re-added index gets no example link", () => {
+    const dir = repo();
+    ok(init(dir));
+    fs.rmSync(path.join(dir, GUIDE, "features", "README.md"));
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /added the missing features\/README\.md/);
+    const index = read(dir, `${GUIDE}/features/README.md`);
+    assert.doesNotMatch(index, /Example feature|example-feature\.md/);
+    assert.equal(index, tpl("verify-app/features/README.md").replace(/^- \[Example feature\].*\n/m, ""));
+  });
+
+  test("--guide-only copies only the guide template, in a whole-repo repo too: nothing else is written", () => {
+    const dir = repo();
+    ok(init(dir, "--mode", "whole-repo"));
+    fs.rmSync(path.join(dir, GUIDE), { recursive: true });
+    commitAll(dir, "kit setup without the guide");
+    const before = snapshot(dir);
+    const excludeBefore = exclude(dir);
+    const r = init(dir, "--guide-only");
+    ok(r);
+    assert.match(r.stdout, /verification guide template only/);
+    assert.match(r.stdout, /^ {2}wrote {2}\.claude\/skills\/verify-app\/ /m);
+    assert.deepEqual(changes(before, snapshot(dir)), { added: GUIDE_FILES, removed: [], changed: [] });
+    assert.equal(exclude(dir), excludeBefore);
+    assert.equal(fs.existsSync(path.join(dir, ".claude", "settings.local.json")), false);
+    assert.deepEqual(status(dir), GUIDE_FILES.map((f) => `?? ${f}`));
+  });
+
+  for (const mode of ["just-me", "whole-repo"])
+    test(`${mode}: the Playwright browser tools' .playwright-mcp/ folder is ignored`, () => {
+      const dir = repo();
+      ok(init(dir, "--mode", mode));
+      fs.mkdirSync(path.join(dir, ".playwright-mcp"));
+      fs.writeFileSync(path.join(dir, ".playwright-mcp", "page.yml"), "x\n");
+      assert.equal(spawnSync("git", ["check-ignore", "-q", ".playwright-mcp/page.yml"], { cwd: dir }).status, 0);
+      assert.ok(!status(dir).some((l) => l.includes(".playwright-mcp")), status(dir).join("\n"));
+    });
+
+  test("--guide-only hints at ignoring .playwright-mcp/ only when git doesn't already", () => {
+    const dir = repo();
+    const r = init(dir, "--guide-only");
+    ok(r);
+    assert.match(r.stdout, /Hint: git doesn't ignore \/\.playwright-mcp\//);
+    assert.equal(spawnSync("git", ["check-ignore", "-q", ".playwright-mcp/x"], { cwd: dir }).status, 1, "--guide-only writes no ignore line");
+    const set = repo();
+    ok(init(set));
+    fs.rmSync(path.join(set, GUIDE), { recursive: true });
+    assert.doesNotMatch(init(set, "--guide-only").stdout, /Hint/);
+  });
+
+  test("--guide-only in a repo without the kit writes only the guide; with --mode or --force it refuses", () => {
+    const dir = repo();
+    const before = snapshot(dir);
+    ok(init(dir, "--guide-only"));
+    assert.deepEqual(changes(before, snapshot(dir)), { added: GUIDE_FILES, removed: [], changed: [] });
+    const again = init(dir, "--guide-only");
+    ok(again);
+    assert.match(again.stdout, /skipped {2}\.claude\/skills\/verify-app\/ \(exists; kept\)/);
+    for (const extra of [["--mode", "whole-repo"], ["--force"]]) {
+      const r = init(dir, "--guide-only", ...extra);
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, /--guide-only takes only --dry-run/);
+    }
+    const dry = repo();
+    const dryBefore = snapshot(dry);
+    ok(init(dry, "--guide-only", "--dry-run"));
+    assert.deepEqual(changes(dryBefore, snapshot(dry)), { added: [], removed: [], changed: [] });
+  });
+
+  for (const args of [["--guide-only"], []])
+    test(`${args.join(" ") || "full init"}: a file where the guide needs a folder (features) refuses before writing anything`, () => {
+      const dir = repo();
+      fs.mkdirSync(path.join(dir, GUIDE), { recursive: true });
+      fs.writeFileSync(path.join(dir, GUIDE, "features"), "not a folder\n");
+      const before = snapshot(dir);
+      const r = init(dir, ...args);
+      assert.equal(r.status, 1, r.stdout);
+      assert.match(r.stderr, /Nothing was written[\s\S]*\.claude\/skills\/verify-app\/features is a file, but the guide needs a folder there/);
+      assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+    });
+
+  for (const args of [["--guide-only"], []])
+    test(`${args.join(" ") || "full init"}: a folder where the guide needs a file (SKILL.md) refuses before writing anything`, () => {
+      const dir = repo();
+      fs.mkdirSync(path.join(dir, GUIDE, "SKILL.md"), { recursive: true });
+      fs.writeFileSync(path.join(dir, GUIDE, "SKILL.md", "keep.txt"), "x\n");
+      const before = snapshot(dir);
+      const r = init(dir, ...args);
+      assert.equal(r.status, 1, r.stdout);
+      assert.match(r.stderr, /Nothing was written[\s\S]*\.claude\/skills\/verify-app\/SKILL\.md is a folder, but the guide needs a file there/);
+      assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+    });
+
+  test("--dry-run says it would write the guide, and writes nothing", () => {
+    const dir = repo();
+    const r = init(dir, "--dry-run");
+    ok(r);
+    assert.match(r.stdout, /^ {2}would write +\.claude\/skills\/verify-app\//m);
+    assert.equal(fs.existsSync(path.join(dir, GUIDE)), false);
+  });
+
+  test("when git ignores the guide, it warns with the git add -f line, in both modes", () => {
+    for (const mode of ["just-me", "whole-repo"]) {
+      const d = repo();
+      fs.appendFileSync(path.join(d, ".gitignore"), ".claude/skills/\n");
+      commitAll(d);
+      const r = init(d, "--mode", mode);
+      ok(r);
+      assert.match(r.stdout, /^WARNING: git ignores \.claude\/skills\/verify-app\/, which is meant to be committed in both modes .*git add -f \.claude\/skills\/verify-app$/m, mode);
+    }
+  });
+
+  test("a junction or symlink on the way to the guide stops it before anything is written", (t) => {
+    const dir = repo();
+    const target = path.join(tmp, `elsewhere-${n++}`);
+    fs.mkdirSync(target);
+    fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+    const before = snapshot(dir);
+    try {
+      fs.symlinkSync(target, path.join(dir, ".claude", "skills"), "junction");
+    } catch (e) {
+      return t.skip(`can't make a link here: ${e.code}`);
+    }
+    const r = init(dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Nothing was written[\s\S]*\.claude[\\/]skills is a symlink or junction/);
+    assert.deepEqual(fs.readdirSync(target), []);
+    fs.rmdirSync(path.join(dir, ".claude", "skills")); // removes the junction, not its target
+    assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+  });
+});
+
+describe("kit-init: protectedBranches from the default branch", () => {
+  test("on a feature branch with main there, main is the default, not the branch you're on", () => {
+    const dir = repo();
+    git(dir, "checkout", "-q", "-b", "feat/abc-1");
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /protectedBranches: main \(default branch from an existing main branch\)/);
+    assert.deepEqual(loadConfig(dir).protectedBranches, ["main"]);
+    assert.doesNotMatch(r.stdout, /WARNING: (Couldn't find|The default branch)/);
+  });
+  test("master when there's no main", () => {
+    const dir = repo({ branch: "master" });
+    git(dir, "checkout", "-q", "-b", "feat/abc-1");
+    ok(init(dir));
+    assert.deepEqual(loadConfig(dir).protectedBranches, ["master"]);
+  });
+  test("with no origin/HEAD, main or master, the current branch is a guess, with a warning that names it", () => {
+    const dir = repo({ branch: "feat/abc-1" });
+    const r = init(dir);
+    ok(r);
+    assert.deepEqual(loadConfig(dir).protectedBranches, ["feat/abc-1"]);
+    assert.match(r.stdout, /^WARNING: Couldn't find the default branch .*guessed the current branch, feat\/abc-1\. .*set protectedBranches in \.claude\/orchestrator-kit\.json by hand\.$/m);
+  });
+  test("origin/HEAD wins, with main kept too when it exists", () => {
     const dir = repo();
     git(dir, "update-ref", "refs/remotes/origin/trunk", "HEAD");
     git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk");
@@ -194,6 +384,27 @@ describe("kit-init: protectedBranches from the default branch", () => {
     ok(r);
     assert.match(r.stdout, /protectedBranches: trunk, main \(default branch from origin\/HEAD\)/);
     assert.deepEqual(loadConfig(dir).protectedBranches, ["trunk", "main"]);
+    assert.doesNotMatch(r.stdout, /WARNING: The default branch/);
+  });
+  test("without origin/HEAD, origin's HEAD is asked over git ls-remote", () => {
+    const remote = path.join(tmp, `remote-${n++}.git`);
+    fs.mkdirSync(remote);
+    git(remote, "init", "-q", "--bare", "-b", "develop");
+    const dir = repo();
+    git(dir, "push", "-q", remote, "main:develop");
+    git(dir, "remote", "add", "origin", remote);
+    git(dir, "checkout", "-q", "-b", "feat/abc-1");
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /protectedBranches: develop, main \(default branch from origin's HEAD \(git ls-remote\)\)/);
+  });
+  test("an unusual default branch name gets a warning", () => {
+    const dir = repo();
+    git(dir, "update-ref", "refs/remotes/origin/production", "HEAD");
+    git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/production");
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /^WARNING: The default branch is production \(from origin\/HEAD\), which isn't one of main, master, develop, trunk\. Check protectedBranches/m);
   });
   test("an existing config's protectedBranches aren't changed", () => {
     const dir = repo({ branch: "develop" });
@@ -240,24 +451,45 @@ describe("kit-init: --force and backups", () => {
     assert.match(r.stderr, /`notesDir` must be[\s\S]*Fix it by hand, then run this again\. As a last resort, --force replaces it/);
     const forced = init(dir, "--force");
     ok(forced);
-    assert.match(forced.stdout, /^ {2}replaced +\.claude\/orchestrator-kit\.json \(it couldn't be used.*old file kept as \.claude\/orchestrator-kit\.json\.bak-\d{8}-\d{6}\)$/m);
+    const m = /^ {2}replaced +\.claude\/orchestrator-kit\.json \(it couldn't be used.*old file kept as (\.git\/orchestrator-kit-backups\/\d{8}-\d{6}\/\.claude\/orchestrator-kit\.json)\)$/m.exec(forced.stdout);
+    assert.ok(m, forced.stdout);
     assert.doesNotThrow(() => loadConfig(dir));
-    const bak = fs.readdirSync(path.join(dir, ".claude")).find((f) => f.startsWith("orchestrator-kit.json.bak-"));
-    assert.equal(read(dir, `.claude/${bak}`), bad);
+    assert.equal(read(dir, m[1]), bad);
   });
 
-  test("an existing settings.local.json is merged, keeping its keys, and backed up", () => {
+  test("an existing settings.local.json is merged, keeping its keys, and backed up inside .git, out of git's sight", () => {
     const dir = repo();
     fs.mkdirSync(path.join(dir, ".claude"));
-    const mine = { permissions: { allow: ["Bash(ls)"] }, enabledPlugins: { "other@market": true, [SUPERPOWERS]: true } };
-    fs.writeFileSync(path.join(dir, ".claude", "settings.local.json"), JSON.stringify(mine, null, 2));
+    const mine = { env: { API_TOKEN: "secret" }, permissions: { allow: ["Bash(ls)"] }, enabledPlugins: { "other@market": true, [SUPERPOWERS]: true } };
+    const text = JSON.stringify(mine, null, 2);
+    fs.writeFileSync(path.join(dir, ".claude", "settings.local.json"), text);
     const r = init(dir);
     ok(r);
-    assert.match(r.stdout, /switched off superpowers@claude-plugins-official \(superpowers@claude-plugins-official was true\); old file kept as \.claude\/settings\.local\.json\.bak-/);
+    const m = /switched off superpowers@claude-plugins-official \(superpowers@claude-plugins-official was true\); old file kept as (\.git\/orchestrator-kit-backups\/\d{8}-\d{6}\/\.claude\/settings\.local\.json)\)/.exec(r.stdout);
+    assert.ok(m, r.stdout);
+    assert.equal(read(dir, m[1]), text);
     assert.deepEqual(json(dir, ".claude/settings.local.json"), {
+      env: { API_TOKEN: "secret" },
       permissions: { allow: ["Bash(ls)"] },
       enabledPlugins: { "other@market": true, [SUPERPOWERS]: false },
     });
+    assert.deepEqual(status(dir), [" M package.json", ...[...GUIDE_FILES, ...ACC].map((f) => `?? ${f}`), "?? scripts/verify.mjs"].sort());
+    assert.deepEqual(fs.readdirSync(path.join(dir, ".claude")).filter((f) => f.includes(".bak")), []);
+  });
+
+  test("a package.json with uncommitted changes is backed up inside .git; git status shows no backup", () => {
+    const dir = repo();
+    const before = `${read(dir, "package.json").trimEnd().slice(0, -1)},\n  "description": "edited"\n}\n`;
+    fs.writeFileSync(path.join(dir, "package.json"), before);
+    const r = init(dir);
+    ok(r);
+    const m = /^ {2}updated +package\.json \(added npm scripts: verify, verify:full, acceptance; old file kept as (\.git\/orchestrator-kit-backups\/[\d-]+\/package\.json)\)$/m.exec(r.stdout);
+    assert.ok(m, r.stdout);
+    assert.equal(read(dir, m[1]), before);
+    assert.deepEqual(status(dir), [" M package.json", ...[...GUIDE_FILES, ...ACC].map((f) => `?? ${f}`), "?? scripts/verify.mjs"].sort());
+    // .git/info/exclude's backup is in the same run's folder, not .git/info.
+    assert.deepEqual(fs.readdirSync(path.join(dir, ".git", "info")), ["exclude"]);
+    assert.ok(fs.existsSync(path.join(dir, path.dirname(m[1]), ".git", "info", "exclude")));
   });
 
   test("a CRLF settings.local.json with a BOM keeps both and its final-newline state", () => {
@@ -343,7 +575,7 @@ describe("kit-init: safety", () => {
     const r = init(dir, "--mode", "whole-repo");
     ok(r);
     // (.gitignore has uncommitted changes, so git can't restore it: backed up.)
-    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/; old file kept as \.gitignore\.bak-/m);
+    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/, \/\.playwright-mcp\/; old file kept as \.git\/orchestrator-kit-backups\/[\d-]+\/\.gitignore\)$/m);
     assert.doesNotMatch(read(dir, ".gitignore"), /worktrees/);
     assert.match(init(dir, "--mode", "whole-repo").stdout, /^ {2}skipped +\.gitignore \(already ignores/m);
   });
@@ -411,6 +643,57 @@ describe("kit-init: safety", () => {
     assert.deepEqual(fs.readdirSync(dir), ["x.txt"]);
     assert.equal(fs.readFileSync(path.join(dir, "x.txt"), "utf8"), "two");
   });
+
+  // The rename that puts the new content in place, failing (as when another
+  // program has the file open): io.rename is replaced for these two tests.
+  const failingRename = (times, code = "EBUSY") => {
+    let calls = 0;
+    const real = io.rename;
+    const pause = io.pause;
+    io.pause = () => {};
+    io.rename = (from, to) => {
+      if (calls++ < times) {
+        assert.ok(fs.existsSync(from), "the temp file is written before the rename");
+        throw Object.assign(new Error(code), { code });
+      }
+      real(from, to);
+    };
+    return () => {
+      io.rename = real;
+      io.pause = pause;
+      return calls;
+    };
+  };
+  test("writeFile: a rename that keeps failing leaves the target as it was, no temp file and no backup", () => {
+    const dir = path.join(tmp, `a${n++}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "x.txt"), "original");
+    const restore = failingRename(Infinity);
+    try {
+      assert.throws(
+        () => writeFile(path.join(dir, "x.txt"), "new", { backupTo: path.join(dir, "backups", "x.txt") }),
+        (e) => e instanceof WriteError && /Couldn't replace .*x\.txt \(it's open in another program\?\): EBUSY\. It was left as it was\./.test(e.message),
+      );
+    } finally {
+      assert.equal(restore(), 5);
+    }
+    assert.equal(fs.readFileSync(path.join(dir, "x.txt"), "utf8"), "original");
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["backups", "x.txt"]);
+    assert.deepEqual(fs.readdirSync(path.join(dir, "backups")), []);
+  });
+  test("writeFile: a rename that fails a couple of times is tried again and succeeds", () => {
+    const dir = path.join(tmp, `a${n++}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "x.txt"), "original");
+    const restore = failingRename(2, "EPERM");
+    try {
+      writeFile(path.join(dir, "x.txt"), "new");
+    } finally {
+      assert.equal(restore(), 3);
+    }
+    assert.equal(fs.readFileSync(path.join(dir, "x.txt"), "utf8"), "new");
+    assert.deepEqual(fs.readdirSync(dir), ["x.txt"]);
+  });
 });
 
 describe("kit-init: verify steps", () => {
@@ -439,6 +722,43 @@ describe("kit-init: verify steps", () => {
     const r = verifySteps(tmp, { scripts: { test: "vitest", "test:unit": "react-scripts test" } });
     assert.deepEqual(r.steps, []);
     assert.deepEqual(r.skipped.map((s) => s.name).sort(), ["test", "test:unit"]);
+  });
+  test("scripts that update snapshots, open a UI or collect coverage are never picked, and are listed with the reason", () => {
+    for (const cmd of ["vitest run -u", "jest --updateSnapshot", "vitest run --update", "vitest --ui", "jest --coverage", "jest -u --ci"])
+      assert.ok(skipReason(cmd), cmd);
+    for (const cmd of ["vitest run", "jest --ci", "jest --runInBand", "node --test --test-reporter=spec", "jest --watchAll=false"])
+      assert.equal(skipReason(cmd), null, cmd);
+    const r = verifySteps(tmp, {
+      scripts: { "test:update": "vitest run -u", "test:snap": "jest --updateSnapshot", "test:cov": "jest --coverage", "test:api": "jest api" },
+    });
+    assert.deepEqual(r.steps.map((s) => s.cmd), ["npm run test:api"]);
+    assert.deepEqual(
+      Object.fromEntries(r.skipped.map((s) => [s.name, s.why])),
+      {
+        "test:cov": "it collects coverage (--coverage), which is slow and can fail on thresholds",
+        "test:snap": "it updates snapshots (--updateSnapshot), so a failing test would rewrite its expectation and pass",
+        "test:update": "it updates snapshots (-u), so a failing test would rewrite its expectation and pass",
+      },
+    );
+    // `test` itself is held to the same rule.
+    assert.deepEqual(verifySteps(tmp, { scripts: { test: "jest -u", "test:unit": "jest unit" } }).steps.map((s) => s.cmd), ["npm run test:unit"]);
+  });
+  test("test:ci is preferred, then test:unit, then the other test:* scripts", () => {
+    const scripts = { "test:api": "jest api", "test:unit": "jest unit", "test:ci": "jest --ci" };
+    assert.deepEqual(cmds(tmp, { scripts }), ["npm run test:ci"]);
+    assert.deepEqual(verifySteps(tmp, { scripts }).unused.sort(), ["test:api", "test:unit"]);
+    assert.deepEqual(cmds(tmp, { scripts: { ...scripts, "test:ci": "jest --ci --coverage" } }), ["npm run test:unit"]);
+  });
+  test("init warns about test-like scripts it didn't use, and about each it skipped", () => {
+    const dir = repo();
+    const pkg = JSON.parse(read(dir, "package.json"));
+    pkg.scripts = { ...pkg.scripts, "test:e2e": "playwright test", "test:update": "node --test -u" };
+    setPkg(dir, `${JSON.stringify(pkg, null, 2)}\n`);
+    commitAll(dir);
+    const r = init(dir);
+    ok(r);
+    assert.match(r.stdout, /^WARNING: Test-like npm scripts not used for verify: test:e2e\. Add them to scripts\/verify\.mjs if they should run\.$/m);
+    assert.match(r.stdout, /^WARNING: npm script "test:update" not used for verify: it updates snapshots \(-u\)/m);
   });
   test("npm's placeholder test script counts as no test", () =>
     assert.deepEqual(cmds(tmp, { scripts: { test: 'echo "Error: no test specified" && exit 1' } }), []));
@@ -538,6 +858,12 @@ describe("kit-init: package.json edited in place", () => {
     const out = splice('{\n  "scripts": {\n    "x": "echo \\"}{\\" \\\\"\n  },\n  "z": "}"\n}\n');
     assert.deepEqual(JSON.parse(out).scripts, { x: 'echo "}{" \\', verify: "node scripts/verify.mjs", "verify:full": "node scripts/verify.mjs --full" });
     assert.equal(JSON.parse(out).z, "}");
+  });
+  test("two scripts keys: the splice would land in the one JSON ignores, so the safety check rewrites the file instead", () => {
+    // JSON.parse keeps the last "scripts"; the scanner finds the first.
+    const r = addScripts(fake('{\n  "scripts": { "a": "1" },\n  "name": "x",\n  "scripts": { "b": "2" }\n}\n'), ADD);
+    assert.equal(r.reformatted, true);
+    assert.deepEqual(JSON.parse(r.text), { scripts: { b: "2", ...Object.fromEntries(ADD) }, name: "x" });
   });
   test("a file it can't splice safely is rewritten as JSON, and says so", () => {
     const r = addScripts(fake('{"name":"x"}'), ADD);

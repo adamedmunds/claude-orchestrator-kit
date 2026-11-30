@@ -41,8 +41,8 @@ describe("manifests", () => {
     assert.match(fs.readFileSync(path.join(plugin, "agents", "orchestrator.md"), "utf8"), /^effort: high$/m));
   test("no agent or plugin file still names the old config or npm run wt", () => {
     const files = ["agents", "hooks", "scripts", "templates", "bin"].flatMap((d) =>
-      fs.readdirSync(path.join(plugin, d)).map((f) => path.join(plugin, d, f)),
-    ).filter((f) => fs.statSync(f).isFile());
+      fs.readdirSync(path.join(plugin, d), { recursive: true }).map((f) => path.join(plugin, d, f)).filter((f) => fs.statSync(f).isFile()),
+    );
     // kit-init names guard-config.json only to spot the old per-repo kit.
     for (const f of files)
       assert.doesNotMatch(fs.readFileSync(f, "utf8"), path.basename(f) === "kit-init.mjs" ? /npm run wt/ : /guard-config|npm run wt/, f);
@@ -61,44 +61,232 @@ describe("manifests", () => {
   });
 });
 
+// The kit's two fact files: the project file (workflow facts) and the
+// verification guide (verification facts). Each fact is a heading holding a
+// placeholder, in exactly one of them (design §1).
+const WORKFLOW_FACTS = ["Tracker", "Notes folder", "Shared local database", "Owner-only checks", "PR release notes must cover", "Merge style", "Never run"];
+const VERIFICATION_FACTS = [
+  "Local stack start",
+  "Dev server per port",
+  "Health check",
+  "Default port and other ports",
+  "Sign-in",
+  "Test data",
+  "Where data-testids exist",
+  "Read-only DB command",
+  "Where evidence goes",
+  "Video settings",
+  "Single-test command (JSON report)",
+  "Cleanup",
+];
+// { heading: section text } for ## and ### headings.
+function sectionsOf(text) {
+  const out = {};
+  const parts = text.split(/^#{2,3} (.+)$/m);
+  for (let i = 1; i < parts.length; i += 2) out[parts[i]] = parts[i + 1];
+  return out;
+}
+const factHeadings = (text) =>
+  Object.entries(sectionsOf(text))
+    .filter(([, body]) => body.includes("<fill in>"))
+    .map(([h]) => h);
+const projectText = fs.readFileSync(path.join(plugin, "templates", "project.md"), "utf8");
+const guideText = fs.readFileSync(path.join(plugin, "templates", "verify-app", "SKILL.md"), "utf8");
+
 describe("templates/project.md", () => {
-  const text = fs.readFileSync(path.join(plugin, "templates", "project.md"), "utf8");
-  const headings = [...text.matchAll(/^#{2,3} (.+)$/gm)].map((m) => m[1]);
-  test("has a heading, a placeholder and an example for each fact, each fact once", () => {
-    const facts = [
-      "Tracker",
-      "Notes folder",
-      "Shared local database",
-      "Owner-only checks",
-      "PR release notes must cover",
-      "Merge style",
-      "Never run",
-      "Local stack start",
-      "Dev server per port",
-      "Default port and other ports",
-      "Test account env var names",
-      "Read-only DB command",
-      "Single-test command",
-    ];
-    assert.deepEqual(headings.filter((h) => !h.startsWith("Verification facts")), facts);
-    assert.equal(new Set(headings).size, headings.length);
-    const sections = text.split(/^#{2,3} .+$/m).slice(1);
-    const factSections = sections.filter((s) => s.trim()).filter((s) => !/^\s*These move/.test(s));
-    assert.equal(factSections.length, facts.length);
-    for (const s of factSections) {
+  const headings = [...projectText.matchAll(/^#{2,3} (.+)$/gm)].map((m) => m[1]);
+  test("has a heading, a placeholder and an example for each workflow fact, each fact once", () => {
+    assert.deepEqual(headings, WORKFLOW_FACTS);
+    const sections = Object.values(sectionsOf(projectText));
+    for (const s of sections) {
       assert.equal(s.split("<fill in>").length - 1, 1, s);
       assert.match(s, /Example: |Or: none/, s);
     }
   });
-  test("the verification facts sit under their own heading, last", () =>
-    assert.match(text, /^## Verification facts \(moving to the verification guide\)$[\s\S]*^### Local stack start$/m));
+  test("no longer holds the verification facts, and says where they are", () => {
+    for (const h of [...VERIFICATION_FACTS, "Test account env var names", "Single-test command", "Verification facts (moving to the verification guide)"])
+      assert.ok(!headings.includes(h), h);
+    assert.doesNotMatch(projectText, /moving to the verification guide/);
+    assert.match(projectText, /verification guide, `\.claude\/skills\/verify-app\/SKILL\.md`, not here/);
+  });
   test("only the placeholders say <fill in> (the doctor counts them)", () =>
-    assert.equal(text.split("<fill in>").length - 1, 13));
+    assert.equal(projectText.split("<fill in>").length - 1, WORKFLOW_FACTS.length));
+});
+
+describe("templates/verify-app (the verification guide)", () => {
+  const dir = path.join(plugin, "templates", "verify-app");
+  test("SKILL.md is the verify-app skill, with a description", () => {
+    const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(guideText);
+    assert.ok(m, "no frontmatter");
+    assert.equal(/^name:\s*(.+)$/m.exec(m[1])?.[1].trim(), "verify-app");
+    assert.ok(/^description:\s*\S.{20,}$/m.test(m[1]), "description missing or too short");
+  });
+  test("has Launch, Health check, Drive, Evidence and Cleanup, in that order, then the feature map", () =>
+    assert.deepEqual([...guideText.matchAll(/^## (.+)$/gm)].map((m) => m[1]), ["Launch", "Health check", "Drive", "Evidence", "Cleanup", "Features"]));
+  test("Drive covers sign-in, test data, ports and where data-testids exist; Evidence covers where files go and video", () => {
+    const under = (h2) => [...(guideText.split(new RegExp(`^## ${h2}$`, "m"))[1].split(/^## /m)[0].matchAll(/^### (.+)$/gm))].map((m) => m[1]);
+    assert.deepEqual(under("Launch"), ["Local stack start", "Dev server per port"]);
+    assert.deepEqual(under("Drive"), ["Default port and other ports", "Sign-in", "Test data", "Where data-testids exist", "Read-only DB command"]);
+    assert.deepEqual(under("Evidence"), ["Where evidence goes", "Video settings", "Single-test command (JSON report)"]);
+  });
+  test("has a placeholder and an example for each verification fact", () => {
+    assert.deepEqual(factHeadings(guideText), VERIFICATION_FACTS);
+    for (const h of VERIFICATION_FACTS) {
+      const s = sectionsOf(guideText)[h];
+      assert.equal(s.split("<fill in>").length - 1, 1, h);
+      assert.match(s, /Example: |Or: none/, h);
+    }
+    assert.equal(guideText.split("<fill in>").length - 1, VERIFICATION_FACTS.length);
+  });
+  test("the sign-in section names the test account env vars, and the JSON-mode test command is there", () => {
+    assert.match(sectionsOf(guideText)["Sign-in"], /env var names/);
+    assert.match(sectionsOf(guideText)["Single-test command (JSON report)"], /JSON report/);
+  });
+  test("an example in the template is never itself a placeholder the doctor would flag", () => {
+    const PLACEHOLDER = /<[^<>\s][^<>\n]*\s[^<>\n]*>|\bTODO\b|\bTBD\b/;
+    for (const [h, body] of Object.entries(sectionsOf(guideText)))
+      for (const line of body.split("\n").filter((l) => l.trim() !== "<fill in>")) assert.doesNotMatch(line, PLACEHOLDER, `${h}: ${line}`);
+  });
+  test("Cleanup closes the browser for every run, which the verifier inherits; screenshots go to the evidence folder", () => {
+    const cleanup = sectionsOf(guideText).Cleanup;
+    assert.match(cleanup.split("<fill in>")[0], /Every run ends with these, whatever happened: close the browser \(the Playwright browser tools' `browser_close`\), and check no browser this run opened is left/);
+    assert.match(guideText, /give the Playwright browser tools' screenshot the full path as its filename, not their default `\.playwright-mcp\/` folder/);
+  });
+  test("each run without a ticket gets its own <yyyy-mm-dd-hhmm> evidence folder, never an existing one", () => {
+    for (const [name, text] of [
+      ["template", guideText],
+      ["kit-verify-guide", fs.readFileSync(path.join(plugin, "skills", "kit-verify-guide", "SKILL.md"), "utf8")],
+      ["kit-maintain-guide", fs.readFileSync(path.join(plugin, "skills", "kit-maintain-guide", "SKILL.md"), "utf8")],
+    ]) {
+      assert.match(
+        text,
+        /a new folder named `<yyyy-mm-dd-hhmm>` \(24-hour, local time\); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder/,
+        name,
+      );
+      assert.doesNotMatch(text, /dated folder|a new folder for this run/, name);
+    }
+    assert.equal(guideText.split("never write into an existing run's folder").length - 1, 1, "the template says it once");
+  });
+  test("Launch guards the shared database and points at the project file for migrations", () => {
+    const launch = sectionsOf(guideText).Launch;
+    assert.match(launch, /never-run list/);
+    assert.match(launch, /in the main checkout\) if you have it; otherwise ask the repo's kit user/);
+    assert.match(launch, /"Shared local database" section, which says how migrations are applied and holds the migration-slot rule \(that is their one home/);
+    // A ticket's verification follows the slot rule (the orchestrator's step 6
+    // applies the slot holder's migrations); a run with no ticket never does.
+    assert.match(launch, /^- \*\*Verifying a ticket:\*\* follow the migration-slot rule: only the ticket holding the slot applies its migrations, in its own worktree\.$/m);
+    assert.match(launch, /^- \*\*A run with no ticket\*\* \(writing or maintaining this guide\): never apply migrations\.$/m);
+    assert.match(launch, /^- \*\*Always:\*\* never reset, drop or re-seed the shared local database\. If launching would need any of that, stop and say why instead of launching\.$/m);
+    assert.doesNotMatch(launch, /migrations applied|says it is safe/);
+    assert.match(fs.readFileSync(path.join(plugin, "agents", "orchestrator.md"), "utf8"), /Apply the ticket's migrations, run in its worktree, only while it holds the migration slot/);
+  });
+  test("features/: an index, and a feature template with the four headings", () => {
+    assert.deepEqual(fs.readdirSync(path.join(dir, "features")).sort(), ["README.md", "_template.md"]);
+    const feature = fs.readFileSync(path.join(dir, "features", "_template.md"), "utf8");
+    assert.deepEqual([...feature.matchAll(/^## (.+)$/gm)].map((m) => m[1]), ["Sub-features", "How to get to it (user's view)", "Driving it", "Gotchas"]);
+    const index = fs.readFileSync(path.join(dir, "features", "README.md"), "utf8");
+    assert.match(index, /_template\.md/);
+    assert.match(index, /acceptance\/<feature>\//);
+  });
+});
+
+describe("each fact in exactly one place", () => {
+  test("every fact heading is in exactly one of the two templates", () => {
+    const project = factHeadings(projectText);
+    const guide = factHeadings(guideText);
+    assert.deepEqual(project, WORKFLOW_FACTS);
+    assert.deepEqual(guide, VERIFICATION_FACTS);
+    for (const h of [...project, ...guide]) assert.equal(Number(project.includes(h)) + Number(guide.includes(h)), 1, h);
+    const allHeadings = (text) => Object.keys(sectionsOf(text));
+    assert.deepEqual(allHeadings(projectText).filter((h) => allHeadings(guideText).includes(h)), []);
+  });
+});
+
+describe("agents and the verification guide", () => {
+  const agent = (name) => fs.readFileSync(path.join(plugin, "agents", `${name}.md`), "utf8");
+  test("the verifier preloads the guide as a skill, and falls back to reading it by absolute path", () => {
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(agent("verifier"))[1];
+    assert.match(front, /^skills: verify-app$/m);
+    assert.match(agent("verifier"), /If it isn't in your context, read `SKILL\.md` there by the absolute path you're given/);
+  });
+  for (const name of ["orchestrator", "implementer", "reviewer", "verifier"])
+    test(`${name} reads verification facts from the guide, not the project file`, () => {
+      const text = agent(name);
+      assert.match(text, /`\.claude\/skills\/verify-app\/`/);
+      assert.doesNotMatch(text, /verification guide arrives|(ports?|test account env vars?|read-only database command|single-test command|local stack)[^.]*\bin the project file\b/i);
+      assert.doesNotMatch(text, /project file \([^)]*(single-test|ports|test account)[^)]*\)/i);
+    });
 });
 
 describe("skills", () => {
   const dirs = fs.readdirSync(path.join(plugin, "skills"), { withFileTypes: true }).filter((d) => d.isDirectory());
   test("there are skills", () => assert.ok(dirs.length >= 2));
+  test("the guide's create and maintain skills are there", () => {
+    const read = (s) => fs.readFileSync(path.join(plugin, "skills", s, "SKILL.md"), "utf8");
+    const create = read("kit-verify-guide");
+    assert.match(create, /Interview the repo, not the user/);
+    assert.match(create, /Prove it with a real run/);
+    assert.match(create, /Confirm cleanup, and that the evidence survived it/);
+    assert.match(create, /stand-in did that the real target won't/);
+    assert.match(create, /A guide that was never run is a draft, not a deliverable\./);
+    const maintain = read("kit-maintain-guide");
+    assert.match(maintain, /Edit only `\.claude\/skills\/verify-app\/`/);
+    assert.match(maintain, /\*\*Never edit product code\*\*/);
+    for (const o of ["clean", "changed", "blocked"]) assert.match(maintain, new RegExp(`^- \\*\\*${o}\\*\\*: `, "m"));
+    assert.match(maintain, /Health check before the first drive/);
+    assert.match(maintain, /Evidence survives cleanup/);
+    assert.match(maintain, /Nothing a drive started outlives it/);
+    assert.match(maintain, /\*\*Report it; don't change the guide to route around it\.\*\*/);
+    assert.match(read("kit-init"), /kit-verify-guide/);
+  });
+  test("both guide skills close the browser, guard the shared database, and retry a failed fix only once", () => {
+    const read = (s) => fs.readFileSync(path.join(plugin, "skills", s, "SKILL.md"), "utf8");
+    for (const s of ["kit-verify-guide", "kit-maintain-guide"]) {
+      const text = read(s);
+      assert.match(text, /close the browser \(the Playwright browser tools' `browser_close`\)/i, s);
+      assert.match(text, /no browser this run opened is left/, s);
+      assert.match(text, /never-run list/, s);
+      assert.match(text, /migration-slot rule/, s);
+      assert.match(text, /if you have the project file; otherwise ask the repo's kit user\. This (run|pass) has no ticket, so it never applies migrations\. Never reset, drop or re-seed the shared local database\./, s);
+      assert.doesNotMatch(text, /says it is safe/, s);
+      assert.match(text, /\*\*once( more)?\*\*/, s);
+      assert.match(text, /full path/, s);
+    }
+  });
+  test("kit-verify-guide ends every path with one PROOF RUN line, and never runs the full init", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-verify-guide", "SKILL.md"), "utf8");
+    assert.match(text, /^ {2}- `PROOF RUN: PASSED`: every proof step in step 4 ran and passed, the browser drive included/m);
+    assert.match(text, /^ {2}- `PROOF RUN: FAILED \(<step>: <reason>\)`: .*couldn't be proven/m);
+    assert.match(text, /^ {2}- `PROOF RUN: NOT RUN \(<reason>\)`: the proof run never started/m);
+    assert.match(text, /on every path, including when you stop early/);
+    for (const path_ of ["already filled in", "the app doesn't start", "write was refused", "touch the shared database"]) assert.match(text, new RegExp(`NOT RUN[^\\n]*${path_}|${path_}[^\\n]*NOT RUN`), path_);
+    // Kit commands run from the Bash tool with each argument single-quoted.
+    assert.match(text, /`orchestrator-kit-init '--guide-only'` from the main checkout, from the Bash tool with each argument in single quotes, never from PowerShell/);
+    assert.match(text, /Never run the full `orchestrator-kit-init` from this skill/);
+    assert.doesNotMatch(text.replace(/`orchestrator-kit-init '--guide-only'`|full `orchestrator-kit-init`/g, ""), /orchestrator-kit-init/);
+  });
+  test("kit-maintain-guide: one OUTCOME line, and unreachable features are listed, never a failure", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-maintain-guide", "SKILL.md"), "utf8");
+    assert.match(text, /first line exactly `OUTCOME: clean`, `OUTCOME: changed` or `OUTCOME: blocked` \(nothing else on that line\)/);
+    assert.match(text, /\*\*Unreachable features:\*\*.*never a failure and never a reason for `blocked`, and it is never silently dropped: the outcome is still `clean` or `changed`, and the report lists it under \*\*Unreachable:\*\*/);
+    assert.match(text, /^ {3}- \*\*Unreachable:\*\* each unreachable feature with the missing prerequisite and what you tried, or "none"\.$/m);
+  });
+  test("kit-maintain-guide: a missing prerequisite the guide provides is blocked, and nothing driven is never clean", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-maintain-guide", "SKILL.md"), "utf8");
+    assert.match(text, /\*\*Unreachable features:\*\* a feature the guide says can't be driven from here \(a phone app, hardware, a third-party UI\) is unreachable\./);
+    assert.match(
+      text,
+      /\*\*A missing prerequisite the guide itself provides is not "unreachable"\.\*\* If the guide's test account env vars aren't set, its seed data or test data isn't there, or its local stack won't start, the features behind it weren't driven: the outcome is `blocked`, naming the missing prerequisite/,
+    );
+    assert.match(text, /If no feature at all was driven live, the outcome can't be `clean` or `changed`: it is `blocked`\./);
+    assert.match(text, /^- \*\*clean\*\*: .*\(at least one feature was driven live\)/m);
+    assert.doesNotMatch(text, /an account this run doesn't have/);
+  });
+  test("kit-init's guide step reports the PROOF RUN line, NOT RUN included", () => {
+    const text = fs.readFileSync(path.join(plugin, "skills", "kit-init", "SKILL.md"), "utf8");
+    assert.match(text, /`PROOF RUN: PASSED`, `PROOF RUN: FAILED \(\.\.\.\)` or `PROOF RUN: NOT RUN \(\.\.\.\)`/);
+    assert.match(text, /A guide whose proof run failed or never ran is a draft/);
+  });
   for (const d of dirs)
     test(`${d.name}/SKILL.md has name and description frontmatter, named after its folder`, () => {
       const file = path.join(plugin, "skills", d.name, "SKILL.md");
@@ -108,6 +296,105 @@ describe("skills", () => {
       assert.equal(/^name:\s*(.+)$/m.exec(m[1])?.[1].trim(), d.name);
       assert.ok(/^description:\s*\S.{20,}$/m.test(m[1]), "description missing or too short");
     });
+});
+
+// The principles (design §14): the index skill lists all 24 in the design's
+// groups, each a skill of its own; each agent's prompt names its groups.
+const PRINCIPLE_GROUPS = {
+  Everyone: [
+    "prove-it-works",
+    "test-behavior-not-implementation",
+    "fix-root-causes",
+    "sequence-verifiable-units",
+    "laziness-protocol",
+    "subtract-before-you-add",
+    "encode-lessons-in-structure",
+  ],
+  "Shaping code": [
+    "foundational-thinking",
+    "model-the-domain",
+    "boundary-discipline",
+    "type-system-discipline",
+    "minimize-reader-load",
+    "redesign-from-first-principles",
+    "migrate-callers-then-delete-legacy-apis",
+    "make-operations-idempotent",
+    "separate-before-serializing-shared-state",
+  ],
+  "Stuck or measuring": ["attack-the-premise", "explain-the-number", "build-the-lever", "outcome-oriented-execution"],
+  "Product and UX": ["experience-first", "exhaust-the-design-space"],
+  "Running agents": ["guard-the-context-window", "never-block-on-the-human"],
+};
+const AGENT_GROUPS = {
+  orchestrator: Object.keys(PRINCIPLE_GROUPS),
+  implementer: ["Everyone", "Shaping code", "Stuck or measuring"],
+  reviewer: ["Everyone", "Shaping code"],
+  verifier: ["Everyone"],
+};
+
+describe("principles", () => {
+  const skills = path.join(plugin, "skills");
+  const leaves = fs.readdirSync(skills).filter((d) => d.startsWith("principle-"));
+  const index = fs.readFileSync(path.join(skills, "principles", "SKILL.md"), "utf8");
+  const all = Object.values(PRINCIPLE_GROUPS).flat();
+
+  test("there are 24 principle skills, one per principle, plus the index", () => {
+    assert.equal(all.length, 24);
+    assert.deepEqual(leaves.sort(), all.map((p) => `principle-${p}`).sort());
+    assert.ok(fs.existsSync(path.join(skills, "principles", "SKILL.md")));
+  });
+  test("the index lists every principle under its group, in the design's order", () => {
+    const sections = index.split(/^## /m).slice(1);
+    assert.deepEqual(
+      sections.map((s) => s.split("\n")[0].trim()),
+      Object.keys(PRINCIPLE_GROUPS),
+    );
+    for (const s of sections) {
+      const group = s.split("\n")[0].trim();
+      const named = [...s.matchAll(/`principle-([a-z-]+)`/g)].map((m) => m[1]);
+      assert.deepEqual(named, PRINCIPLE_GROUPS[group], group);
+    }
+  });
+  test("every principle the index names is a skill that exists", () => {
+    const named = [...index.matchAll(/principle-([a-z][a-z-]*[a-z])/g)].map((m) => m[1]);
+    assert.ok(named.length >= 24);
+    for (const p of named) assert.ok(fs.existsSync(path.join(skills, `principle-${p}`, "SKILL.md")), `principle-${p}`);
+  });
+  test("the index carries the naming rule", () =>
+    assert.match(index, /Name each principle that shaped a decision and the specific choice it changed\. Cite only principles read in full this session\./));
+  // A model can't read a skill file outside the repo without permission, so
+  // the principles must be reachable through the Skill tool.
+  test("the index and every principle can be invoked by the model", () => {
+    for (const d of ["principles", ...leaves])
+      assert.doesNotMatch(fs.readFileSync(path.join(skills, d, "SKILL.md"), "utf8"), /^disable-model-invocation:\s*true/m, d);
+  });
+  // Thin in pstack, filled out here: each gives its rule, when it applies,
+  // and a test.
+  for (const p of ["exhaust-the-design-space", "migrate-callers-then-delete-legacy-apis", "guard-the-context-window", "encode-lessons-in-structure"])
+    test(`principle-${p} says when it applies and gives a test`, () => {
+      const body = fs.readFileSync(path.join(skills, `principle-${p}`, "SKILL.md"), "utf8").split(/^---$/m)[2];
+      assert.match(body, /^\*\*When (it|this) applies:\*\*/m);
+      assert.match(body, /^The test: .+\?/m);
+      assert.ok(body.split(/\n\s*\n/).length >= 5, "still thin");
+    });
+  for (const [agent, groups] of Object.entries(AGENT_GROUPS))
+    test(`the ${agent} prompt names its principles groups and the index skill`, () => {
+      const text = fs.readFileSync(path.join(plugin, "agents", `${agent}.md`), "utf8");
+      const section = /^## Principles\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text)?.[1];
+      assert.ok(section, "no ## Principles section");
+      assert.match(section, /`orchestrator-kit:principles`/);
+      for (const g of Object.keys(PRINCIPLE_GROUPS))
+        if (groups.includes(g)) assert.match(section, new RegExp(`\\*\\*${g}\\*\\*`), g);
+        else assert.doesNotMatch(section, new RegExp(`\\*\\*${g}\\*\\*`), `${g} isn't the ${agent}'s`);
+    });
+  test("the orchestrator and the reviewer carry the naming rule; the orchestrator logs with the kit's command", () => {
+    const read = (a) => fs.readFileSync(path.join(plugin, "agents", `${a}.md`), "utf8");
+    for (const a of ["orchestrator", "reviewer"])
+      assert.match(read(a), /Name each principle that shaped a decision and the specific choice it changed; cite only principles read in full this session\./, a);
+    const m = /`(orchestrator-kit-log-decision) <[^`]*decisions\.tsv> <phase> <decision> <why> <principle> <evidence> <result>`/.exec(read("orchestrator"));
+    assert.ok(m, "no decision log command line");
+    assert.ok(fs.existsSync(path.join(plugin, "bin", m[1])));
+  });
 });
 
 // Claude Code puts the plugin's bin/ on the Bash and PowerShell tools' PATH:

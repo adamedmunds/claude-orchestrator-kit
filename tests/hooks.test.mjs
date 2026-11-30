@@ -1,6 +1,7 @@
 // node --test tests/
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,12 +20,24 @@ const exampleConfig = path.join(plugin, "templates", "orchestrator-kit.json");
 const cfgFile = (dir) => path.join(dir, ".claude", "orchestrator-kit.json");
 // realpath: git reports resolved paths, so compare against the same spelling.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-test-")));
+// Agent ids for the stop gate, unique to this run: the gate keeps per-agent
+// counters in the real temp folder, named by the project path's end and the
+// agent_id, and Windows reuses process ids, so an id built from the pid could
+// read a counter an earlier run left behind. AID("b1") is the same id all
+// through this run.
+const agentIds = new Map();
+const AID = (name) => {
+  if (!agentIds.has(name)) agentIds.set(name, `${String(name).replace(/[^\w-]/g, "")}-${crypto.randomUUID()}`);
+  return agentIds.get(name);
+};
 after(() => {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
-  // The stop gate's per-agent state files for this run's projects (their
-  // names hold the end of the project path, so this run's folder name).
+  // The stop gate's per-agent state files: this run's projects (their names
+  // hold the end of the project path, so this run's folder name), and every
+  // file for an id this run handed out.
+  const ids = [...agentIds.values()];
   for (const f of fs.readdirSync(os.tmpdir()))
-    if (/^orch-kit-(bounces|vbounces|worktree|start)-/.test(f) && f.includes(path.basename(tmp)))
+    if (/^orch-kit-(bounces|vbounces|worktree|start)-/.test(f) && (f.includes(path.basename(tmp)) || ids.some((id) => f.endsWith(`-${id}`) || f.endsWith(`-${id}.json`))))
       fs.rmSync(path.join(os.tmpdir(), f), { recursive: true, force: true });
 });
 
@@ -239,13 +252,13 @@ describe("implementer stop gate", () => {
   const stop = (input) => gate(runHook("implementer-stop.mjs", { cwd: proj, ...input }, { CLAUDE_PROJECT_DIR: proj }));
   test("passes when verify passes", () => {
     setVerify('node -e "process.exit(0)"');
-    assert.equal(stop({ agent_id: "a1" }), "stop");
+    assert.equal(stop({ agent_id: AID("a1") }), "stop");
   });
   test("sends back twice, then lets it stop, then a resumed run is gated again", () => {
     setVerify('node -e "process.exit(1)"');
-    assert.deepEqual([1, 2, 3, 4].map(() => stop({ agent_id: "b1" })), ["block", "block", "stop", "block"]);
+    assert.deepEqual([1, 2, 3, 4].map(() => stop({ agent_id: AID("b1") })), ["block", "block", "stop", "block"]);
     setVerify('node -e "process.exit(0)"');
-    assert.equal(stop({ agent_id: "b1" }), "stop"); // and clears the counter
+    assert.equal(stop({ agent_id: AID("b1") }), "stop"); // and clears the counter
   });
   test("without an agent id it bounces once", () => {
     setVerify('node -e "process.exit(1)"');
@@ -256,7 +269,7 @@ describe("implementer stop gate", () => {
   // missing as a non-blocking error, which would let the agent stop unverified.
   test("a verify failure that mentions a missing file still blocks", () => {
     setVerify(`node -e "console.log('Error: ENOENT: No such file or directory, open x.json'); process.exit(1)"`);
-    const r = runHook("implementer-stop.mjs", { cwd: proj, agent_id: "c1" }, { CLAUDE_PROJECT_DIR: proj });
+    const r = runHook("implementer-stop.mjs", { cwd: proj, agent_id: AID("c1") }, { CLAUDE_PROJECT_DIR: proj });
     assert.equal(gate(r), "block");
     assert.match(gateReason(r), /No such file or directory/);
   });
@@ -546,7 +559,7 @@ const asksForLine = /End your report with a line `WORKTREE: <absolute path>`/;
 describe("implementer stop gate: worktrees", () => {
   const stop = (input, project = main) => runHook("implementer-stop.mjs", { cwd: main, ...input }, { CLAUDE_PROJECT_DIR: project });
   let n = 0;
-  const id = () => `wt-${process.pid}-${n++}`;
+  const id = () => AID(`wt-${n++}`);
   const withFail = (dir, fn) => {
     fs.writeFileSync(path.join(dir, "FAIL"), "");
     try {
@@ -708,7 +721,7 @@ describe("not a kit repo (no .claude/orchestrator-kit.json): every hook does not
           silent(run("command-guard.mjs", { agent_type: ORCHESTRATOR, tool_name: "Bash", tool_input: { command }, cwd: nokit }, bin)));
       for (const msg of ["Done.", `Done.${NL}WORKTREE: ${nokitWt}`])
         test(`stop gate: the kit's implementer stops though verify fails (${msg.includes("WORKTREE") ? "worktree" : "no line"})`, () =>
-          silent(run("implementer-stop.mjs", { agent_type: IMPLEMENTER, agent_id: `nokit-${process.pid}`, last_assistant_message: msg, cwd: nokit }, bin)));
+          silent(run("implementer-stop.mjs", { agent_type: IMPLEMENTER, agent_id: AID("nokit"), last_assistant_message: msg, cwd: nokit }, bin)));
     });
   for (const file of ["orchestrator-guard.mjs", "implementer-guard.mjs", "command-guard.mjs", "implementer-stop.mjs"])
     test(`${file}: unreadable hook input`, () => silent(runIn(noGit, file, "{", nokit)));
@@ -727,7 +740,7 @@ describe("not a kit repo (no .claude/orchestrator-kit.json): every hook does not
       silent(
         runHook(
           "implementer-stop.mjs",
-          { ...at, agent_type: IMPLEMENTER, agent_id: `nokit-${label.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${nokitWt}` },
+          { ...at, agent_type: IMPLEMENTER, agent_id: AID(`nokit-${label.length}`), last_assistant_message: `WORKTREE: ${nokitWt}` },
           env,
         ),
       );
@@ -771,7 +784,7 @@ describe("bare agent names aren't the kit's agents", () => {
         gate(
           runHook(
             "implementer-stop.mjs",
-            { agent_type, agent_id: `bare-${agent_type.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${wt}`, cwd: main },
+            { agent_type, agent_id: AID(`bare-${agent_type.length}`), last_assistant_message: `WORKTREE: ${wt}`, cwd: main },
             { CLAUDE_PROJECT_DIR: main },
           ),
         );
@@ -828,7 +841,7 @@ describe("config found above the project folder (worktree or subfolder sessions)
         try {
           const r = runHook(
             "implementer-stop.mjs",
-            { agent_type: IMPLEMENTER, agent_id: `gi-${label.length}-${process.pid}`, last_assistant_message: `WORKTREE: ${giWt}`, cwd: project },
+            { agent_type: IMPLEMENTER, agent_id: AID(`gi-${label.length}`), last_assistant_message: `WORKTREE: ${giWt}`, cwd: project },
             env,
           );
           assert.equal(gate(r), "block");
@@ -853,7 +866,7 @@ describe("config found above the project folder (worktree or subfolder sessions)
     assert.equal(decision(r), "deny");
     fs.writeFileSync(path.join(dWt, "FAIL"), "");
     try {
-      const s = runHook("implementer-stop.mjs", { agent_type: IMPLEMENTER, agent_id: `div-${process.pid}`, last_assistant_message: `WORKTREE: ${dWt}`, cwd: dWt }, env);
+      const s = runHook("implementer-stop.mjs", { agent_type: IMPLEMENTER, agent_id: AID("div"), last_assistant_message: `WORKTREE: ${dWt}`, cwd: dWt }, env);
       assert.equal(gate(s), "block");
     } finally {
       fs.rmSync(path.join(dWt, "FAIL"));
@@ -933,7 +946,7 @@ describe("config found by repo: outside worktrees, links, nested repos", () => {
     try {
       const r = runHook(
         "implementer-stop.mjs",
-        { ...at, agent_type: IMPLEMENTER, agent_id: `bnd-${path.basename(project)}-${process.pid}`, last_assistant_message: `WORKTREE: ${worktree}` },
+        { ...at, agent_type: IMPLEMENTER, agent_id: AID(`bnd-${path.basename(project)}`), last_assistant_message: `WORKTREE: ${worktree}` },
         env,
       );
       assert.equal(gate(r), "block");
@@ -973,7 +986,7 @@ describe("config found by repo: outside worktrees, links, nested repos", () => {
     silent(runHook("implementer-guard.mjs", { ...at, agent_type: IMPLEMENTER, tool_name: "Edit", tool_input: { file_path: code } }, env));
     for (const command of ["npx supabase db push", "git commit -m x", "gh pr merge 1 --squash"])
       silent(runHook("command-guard.mjs", { ...at, tool_name: "Bash", tool_input: { command } }, env));
-    silent(runHook("implementer-stop.mjs", { ...at, agent_type: IMPLEMENTER, agent_id: `nest-${process.pid}`, last_assistant_message: "Done." }, env));
+    silent(runHook("implementer-stop.mjs", { ...at, agent_type: IMPLEMENTER, agent_id: AID("nest"), last_assistant_message: "Done." }, env));
   };
   test("a repo nested inside a kit repo: every hook does nothing", () => noOp(nested));
   test("a subfolder of the nested repo: every hook does nothing", () => {
@@ -1004,7 +1017,7 @@ describe("config found by repo: outside worktrees, links, nested repos", () => {
     assert.match(reason(r), /\.git can't be read \(no gitdir line\)/);
     const e = runHook("orchestrator-guard.mjs", { cwd: odd, agent_type: ORCHESTRATOR, tool_name: "Edit", tool_input: { file_path: path.join(odd, "a") } }, env);
     assert.equal(decision(e), "deny");
-    const s = runHook("implementer-stop.mjs", { cwd: odd, agent_type: IMPLEMENTER, agent_id: `odd-${process.pid}`, last_assistant_message: "Done." }, env);
+    const s = runHook("implementer-stop.mjs", { cwd: odd, agent_type: IMPLEMENTER, agent_id: AID("odd"), last_assistant_message: "Done." }, env);
     assert.equal(gate(s), "block");
     assert.match(gateReason(s), /The stop check failed \(.*\.git can't be read/);
   });
@@ -1257,7 +1270,7 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
       assert.match(reason(r), /orchestrator-kit\.json can't be used .*`protectedBranches`/);
     });
   test("stop gate: a broken config bounces, with the reason", () => {
-    const r = runHook("implementer-stop.mjs", { agent_id: `cfg-${process.pid}`, last_assistant_message: "Done.", cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig });
+    const r = runHook("implementer-stop.mjs", { agent_id: AID("cfg"), last_assistant_message: "Done.", cwd: badConfig }, { CLAUDE_PROJECT_DIR: badConfig });
     assert.equal(gate(r), "block");
     assert.match(gateReason(r), /The stop check failed \(orchestrator-kit\.json can't be used/);
   });
@@ -1363,7 +1376,7 @@ describe("implementer stop gate: if it can't tell, it bounces", () => {
   const stop = (input, project = main, env = {}) =>
     runHook("implementer-stop.mjs", { cwd: main, ...input }, { ...env, CLAUDE_PROJECT_DIR: project });
   let n = 0;
-  const id = () => `fc-${process.pid}-${n++}`;
+  const id = () => AID(`fc-${n++}`);
   // The gate's per-agent state files, as it names them.
   const slug = (project) => path.resolve(project).replace(/[^a-zA-Z0-9]/g, "-").slice(-40);
   const counterOf = (a, project = main) => path.join(os.tmpdir(), `orch-kit-bounces-${slug(project)}-${a}`);
@@ -1983,7 +1996,7 @@ function scopeRepo({ lib = "acceptance" } = {}) {
   return { d, w };
 }
 let agents = 0;
-const agentId = () => `a${process.pid}x${agents++}`;
+const agentId = () => AID(`scope-${agents++}`); // unique to this run, and cleaned up after it (see AID)
 const startHook = (project, agent_type, agent_id) =>
   runHook("agent-start.mjs", { hook_event_name: "SubagentStart", agent_type, agent_id, cwd: project }, { CLAUDE_PROJECT_DIR: project });
 const stopHook = (file, project, input) => runHook(file, { hook_event_name: "SubagentStop", cwd: project, ...input }, { CLAUDE_PROJECT_DIR: project });

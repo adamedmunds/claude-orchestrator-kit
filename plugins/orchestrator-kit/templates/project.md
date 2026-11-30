@@ -1,6 +1,6 @@
 # Orchestrator kit: project facts
 
-The workflow facts the orchestrator kit's agents need for this repo. Only the kit's agents read this file; architecture and code conventions stay in CLAUDE.md, which the kit never edits. Replace each placeholder line with this repo's answer (or "none"); the examples under them can go. Keep each fact in one place.
+The workflow facts the orchestrator kit's agents need for this repo. Only the kit's agents read this file; architecture and code conventions stay in CLAUDE.md, which the kit never edits. The verification facts (how to start the local stack and a dev server, the ports, the test account env var names, the read-only database command, the single-test command) are in the repo's verification guide, `.claude/skills/verify-app/SKILL.md`, not here. Replace each placeholder line with this repo's answer (or "none"); the examples under them can go. Keep each fact in one place.
 
 ## Tracker
 
@@ -44,42 +44,3 @@ Example: `gh pr merge <n> --merge --delete-branch`, never `--squash`.
 
 Commands no agent may run; the enforced ones are `blockedCommands` in `.claude/orchestrator-kit.json`. Example: `supabase db push` (production), `supabase db reset` (wipes local data).
 
-## Verification facts (moving to the verification guide)
-
-These move to the repo's verification guide when the kit adds it; until then they live here.
-
-### Local stack start
-
-<fill in>
-
-How to start the shared services, from the main checkout. Example: `docker compose up -d`.
-
-### Dev server per port
-
-<fill in>
-
-How to start one ticket's dev server in its worktree on a given port. Example: `npm --prefix <worktree> run dev -- -p <port>`.
-
-### Default port and other ports
-
-<fill in>
-
-The default port (what only works there; one ticket at a time) and the other ports (one per ticket, for plain page and API checks). Example: 3000 for OAuth redirects and payment return links; 3001-3003 for everything else.
-
-### Test account env var names
-
-<fill in>
-
-The names only: the values are set in the OS, never in a file. Example: `APP_TEST_EMAIL` and `APP_TEST_PASSWORD`.
-
-### Read-only DB command
-
-<fill in>
-
-Example: `docker exec my_db psql -U postgres -d postgres -c "<query>"`.
-
-### Single-test command
-
-<fill in>
-
-How to run one test file. Example: `npx vitest run path/to/file.test.ts`.

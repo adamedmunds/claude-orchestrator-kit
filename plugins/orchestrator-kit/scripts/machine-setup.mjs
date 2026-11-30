@@ -28,6 +28,7 @@ import {
   isObject,
   lineDiff,
   LinkError,
+  WriteError,
   MIN_NODE_TEXT,
   nodeOnPath,
   readJsonFile,
@@ -80,11 +81,12 @@ else {
 
 // --- settings ----------------------------------------------------------------
 const file = userSettingsFile();
-const hash = fileHash(file);
+// The hash covers the file and the options, so an apply must match the dry run on both.
+const hash = fileHash(file, force ? "--force" : "");
 console.log(`\nSettings file: ${file}\nFile hash: ${hash}`);
 if (expect && expect !== hash) {
   console.error(
-    `Refusing to change ${file}: it changed since the dry run (hash ${hash}, expected ${expect}). Run the dry run again and check the new diff; nothing was written.`,
+    `Refusing to change ${file}: the file changed since the dry run, or the options differ from the dry run's (hash ${hash}, expected ${expect}). Run the dry run again with the same options and check the new diff; nothing was written.`,
   );
   process.exit(1);
 }
@@ -156,8 +158,10 @@ let saved;
 try {
   saved = safeWrite(file, afterText, { backup: true });
 } catch (e) {
-  if (!(e instanceof LinkError)) throw e;
-  console.error(`${e.message} Edit the file it points to by hand; nothing was written.`);
+  if (!(e instanceof LinkError || e instanceof WriteError)) throw e;
+  console.error(
+    e instanceof LinkError ? `${e.message} Edit the file it points to by hand; nothing was written.` : `${e.message} Close it and run this again.`,
+  );
   process.exit(1);
 }
 console.log(`\nWrote ${file}.${saved ? ` The old file is kept as ${saved}.` : ""}`);

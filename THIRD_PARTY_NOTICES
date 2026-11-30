@@ -1,0 +1,76 @@
+Third-party notices
+===================
+
+This repository includes material adapted from the following project.
+
+-------------------------------------------------------------------------------
+pstack (Cursor plugin)
+https://github.com/cursor/plugins/tree/main/pstack
+-------------------------------------------------------------------------------
+
+Adapted for Claude Code (the Agent tool, Explore agents, Claude Code paths and
+the orchestrator kit's agents); Cursor-only steps were dropped, and some text
+was changed or added as noted.
+
+Files adapted from pstack's skills/ folder:
+
+  plugins/orchestrator-kit/skills/how/SKILL.md
+  plugins/orchestrator-kit/skills/why/SKILL.md
+  plugins/orchestrator-kit/skills/teach/SKILL.md
+  plugins/orchestrator-kit/skills/technical-writing/SKILL.md
+      (emoji allowed only as fixed status markers)
+  plugins/orchestrator-kit/skills/unslop/SKILL.md
+      (rule 18: emoji allowed only as fixed status markers)
+  plugins/orchestrator-kit/skills/blast-radius/SKILL.md
+  plugins/orchestrator-kit/skills/principles/SKILL.md
+      (from the Principles section of poteto-mode/SKILL.md, regrouped)
+  plugins/orchestrator-kit/skills/principle-*/SKILL.md (24 skills)
+      (exhaust-the-design-space, migrate-callers-then-delete-legacy-apis,
+      guard-the-context-window and encode-lessons-in-structure filled out;
+      build-the-lever says where a tool lives and keeps an implementer in scope)
+
+Files adapted from pstack's show-me-your-work skill:
+
+  plugins/orchestrator-kit/scripts/log-decision.mjs
+      (a Node port of scripts/log.sh, with a principle column)
+  plugins/orchestrator-kit/agents/orchestrator.md, "Decision log" section
+      (the logging rules from SKILL.md)
+
+Files adapted from pstack's create-verification-skill and
+maintain-verification-skill skills:
+
+  plugins/orchestrator-kit/skills/kit-verify-guide/SKILL.md
+      (from create-verification-skill/SKILL.md; writes the kit's verify-app
+      guide, ends with a PROOF RUN line, never edits product code)
+  plugins/orchestrator-kit/skills/kit-maintain-guide/SKILL.md
+      (from maintain-verification-skill/SKILL.md; edits only the guide, and
+      defines unreachable features and missing prerequisites)
+  plugins/orchestrator-kit/templates/verify-app/SKILL.md
+      (the guide's sections, from create-verification-skill's generated
+      skill: Launch, Health check, Drive, Evidence, Cleanup)
+  plugins/orchestrator-kit/templates/verify-app/features/README.md
+  plugins/orchestrator-kit/templates/verify-app/features/_template.md
+      (from create-verification-skill/references/feature-map-example/:
+      README.md, and create-note.md's four-heading shape)
+
+MIT License
+
+Copyright (c) 2026 Lauren Tan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

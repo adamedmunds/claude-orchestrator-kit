@@ -76,10 +76,25 @@ describe("machine setup", () => {
     fs.writeFileSync(settings(dir), '{ "theme": "light" }'); // changed since the dry run
     const stale = run(dir, "--apply", "--expect", hash);
     assert.equal(stale.status, 1);
-    assert.match(stale.stderr, /it changed since the dry run/);
+    assert.match(stale.stderr, /the file changed since the dry run/);
     assert.equal(fs.readFileSync(settings(dir), "utf8"), '{ "theme": "light" }');
     const fresh = /^File hash: ([0-9a-f]{16})$/m.exec(run(dir).stdout)[1];
     ok(run(dir, "--apply", "--expect", fresh));
+    assert.equal(json(dir).modelSettings[FABLE_MODEL].effortLevel, "high");
+  });
+
+  test("--expect also pins the options: an apply with --force needs a dry run with --force", () => {
+    const dir = configDir(JSON.stringify({ modelSettings: { [FABLE_MODEL]: { effortLevel: "medium" } } }));
+    const hashOf = (...args) => /^File hash: ([0-9a-f]{16})$/m.exec(run(dir, ...args).stdout)[1];
+    const plain = hashOf();
+    const forced = hashOf("--force");
+    assert.notEqual(plain, forced);
+    const r = run(dir, "--apply", "--force", "--expect", plain);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /the options differ from the dry run's/);
+    assert.equal(json(dir).modelSettings[FABLE_MODEL].effortLevel, "medium");
+    assert.match(run(dir, "--force").stdout, new RegExp(`--apply --expect ${forced} --force`));
+    ok(run(dir, "--apply", "--force", "--expect", forced));
     assert.equal(json(dir).modelSettings[FABLE_MODEL].effortLevel, "high");
   });
 
