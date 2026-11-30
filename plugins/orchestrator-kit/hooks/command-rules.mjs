@@ -150,7 +150,7 @@ function cdTarget(words, ps) {
   if (!push && !["cd", "set-location", "sl", "chdir"].includes(c)) return null;
   const args = w
     .slice(1)
-    .filter((x) => !/^-(path|literalpath)$/i.test(x) && !/^-[PLe@]+$|^--$/.test(x));
+    .filter((x) => !/^-(path|literalpath)$/i.test(x) && !/^-[PLe@]+$|^--$/.test(x) && !/^\/d$/i.test(x)); // cmd's cd /d
   const arg = args.length === 1 ? args[0].replace(/^~(?=[\\/]|$)/, os.homedir()) : null;
   const to = arg !== null && !unknowable(arg) ? toPath(arg, ps) : null;
   return { kind: push ? "push" : "cd", to };
@@ -204,6 +204,7 @@ function dropRedirects(words) {
 const CONTROL = ["--abort", "--continue", "--skip", "--quit"];
 
 function checkOne(words, cwd, home, ps, config, depth, ctx) {
+  const next = words.next; // the separator after this command (simpleCommands)
   let w = dropRedirects(words);
   for (;;) {
     if (!w.length) return null;
@@ -350,7 +351,14 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
   if (sub === "branch" || sub === "update-ref") {
     // Moving a branch by hand: `git branch -f <b> <commit>`, `git branch -M
     // <old> <b>`, `git update-ref refs/heads/<b> <commit>`.
-    const target = setsBranch(sub, subArgs);
+    let target = setsBranch(sub, subArgs);
+    // `git update-ref HEAD <commit>` moves the checked-out branch.
+    if (target === "HEAD") target = subArgs.includes("--no-deref") ? null : current() || null;
+    if (sub === "branch" && protectedBranches.length) {
+      // `git branch -m <protected> <new>` renames the protected branch away.
+      const from = renamedFrom(subArgs);
+      if (from && (unknowable(from) || isProtected(from))) return rewriteDenial(from);
+    }
     if (target === null) return null;
     ctx.moved ??= `git ${sub}`;
     if (protectedBranches.length && (unknowable(target) || isProtected(target))) return rewriteDenial(target);
@@ -371,6 +379,10 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
   }
   const refspecs = positional.slice(1); // first positional is the remote
   const deleting = args.some((x) => x === "--delete" || x === "-d");
+  // A later `gh pr create` on the line can rely on this push only when it
+  // goes to origin for real and the next command runs only if it worked.
+  const reachesOrigin =
+    next === "&&" && positional[0] === "origin" && !args.some((x) => x === "--dry-run" || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(x));
   // Every branch at once (`--all`, `--branches`, `--mirror`, or the
   // matching refspec `:`): neither a protected branch nor a ticket branch's
   // evidence can be checked, so it's blocked.
@@ -412,7 +424,7 @@ function checkOne(words, cwd, home, ps, config, depth, ctx) {
       }
       sha = r.out;
     }
-    ctx.pushed.set(dst, sha);
+    ctx.pushed.set(dst, reachesOrigin ? sha : null);
     const verdict = pushGate({ branch: dst, sha, dir: at(), config, moved: ctx.moved, deps: ctx.deps });
     if (verdict) return verdict;
   }
@@ -470,6 +482,11 @@ function onProtectedBranch(sub, subArgs, control, b, at) {
 
 // "That would move <b> onto other commits", for a protected branch `b`.
 function rewriteDenial(b) {
+  if (unknowable(b))
+    return {
+      decision: "deny",
+      reason: "Can't tell which branch that moves (it's computed when the command runs), so it might be a protected one. Name the branch itself.",
+    };
   return {
     decision: "deny",
     reason: `That would move ${b} onto other commits. ${b} only moves to its own upstream (\`git rebase origin/${b}\`, \`git reset --hard origin/${b}\`); ticket work goes on the ticket's branch in its worktree.`,
@@ -491,6 +508,14 @@ function rebaseArgs(subArgs) {
   return { onto, pos };
 }
 
+// The branch `git branch -m|-M|--move <old> <new>` renames, or null (one
+// name renames the current branch, which the target check covers).
+function renamedFrom(subArgs) {
+  if (!subArgs.some((x) => ["-m", "-M", "--move"].includes(x))) return null;
+  const pos = subArgs.filter((x) => !x.startsWith("-"));
+  return pos.length >= 2 ? pos[0].replace(/^refs\/heads\//, "") : null;
+}
+
 // The branch a `git branch` or `git update-ref` sets to a commit, or null
 // when it sets none (listing, creating a new branch without --force,
 // deleting).
@@ -506,7 +531,7 @@ function setsBranch(sub, subArgs) {
     else if (!a.startsWith("-")) pos.push(a);
   }
   const strip = (b) => b?.replace(/^refs\/heads\//, "") ?? null;
-  if (sub === "update-ref") return subArgs.includes("--stdin") ? "$stdin" : strip(pos[0]);
+  if (sub === "update-ref") return subArgs.includes("--stdin") ? "$" : strip(pos[0]);
   const has = (...f) => subArgs.some((x) => f.includes(x));
   if (has("-m", "-M", "--move", "-c", "-C", "--copy")) return pos.length ? strip(pos[pos.length - 1]) : null;
   if (has("-f", "--force")) return strip(pos[0]);
@@ -609,11 +634,18 @@ export const CLOSE = Object.freeze([")"]);
 
 // Split a Bash or PowerShell command line into simple commands (arrays of
 // words, quotes removed), with OPEN/CLOSE markers where `(` and `)` are.
+// Each command array's `next` is the separator after it: "&&", "||", ";",
+// "|", "&", "(", ")" or null at the end, so a later command can tell whether
+// it runs only when this one succeeded.
 // Order matters: here-string and heredoc bodies are dropped first (they are
 // data), then line continuations are joined. Separators outside quotes:
-// && || ; | & newline ( ) { }. `#` starting a word begins a comment. Escapes:
-// the backtick in PowerShell; `\` in Bash, which inside double quotes only
-// escapes $ ` " \ and newline (so "C:\Users" keeps its backslashes).
+// && || ; | & newline ( ) and, in PowerShell, { }. In Bash, `{` is a group
+// only when a blank follows it and `}` only standing alone; inside a word an
+// unquoted {a,b} is expanded as Bash does (`main{,}` is `main main`), while
+// ${x}, @{u} and {} stay as they are. `#` starting a word begins a comment.
+// Escapes: the backtick in PowerShell; `\` in Bash, which inside double
+// quotes only escapes $ ` " \ and newline (so "C:\Users" keeps its
+// backslashes).
 export function simpleCommands(src, ps) {
   let s = src.replace(/@(['"])\r?\n[\s\S]*?\r?\n\1@/g, " "); // PowerShell here-strings
   s = stripHeredocs(s);
@@ -624,14 +656,21 @@ export function simpleCommands(src, ps) {
   let words = [];
   let word = "";
   let inWord = false;
+  let braces = 0; // open unquoted {...} in this word (brace expansion)
+  let params = 0; // open ${...} in this word
   const endWord = () => {
-    if (inWord) words.push(word);
+    if (inWord) words.push(...(word.includes(OB) ? expandBraces(word) : [word]));
     word = "";
     inWord = false;
+    braces = 0;
+    params = 0;
   };
-  const endCmd = () => {
+  const endCmd = (sep) => {
     endWord();
-    if (words.length) cmds.push(words);
+    if (words.length) {
+      words.next = sep;
+      cmds.push(words);
+    }
     words = [];
   };
   for (let i = 0; i < s.length; i++) {
@@ -676,20 +715,76 @@ export function simpleCommands(src, ps) {
       word += c; // 2>&1, >&2
     } else if (/\s/.test(c) && c !== "\n") {
       endWord();
-    } else if ((c === "{" || c === "}") && inWord && !ps) {
-      word += c; // Bash: a brace inside a word (@{u}, ${x}, a{b,c}) is part of it
+    } else if (!ps && c === "{" && (inWord || (i + 1 < s.length && !/\s/.test(s[i + 1])))) {
+      // Part of a word: ${x} or a brace expansion.
+      if (word.endsWith("$")) {
+        params++;
+        word += c;
+      } else {
+        braces++;
+        word += OB;
+      }
+      inWord = true;
+    } else if (!ps && c === "}" && (inWord || params || braces)) {
+      if (params) {
+        params--;
+        word += c;
+      } else if (braces) {
+        braces--;
+        word += CB;
+      } else word += c; // a stray } inside a word
+      inWord = true;
     } else if (c === "(" || c === ")") {
-      endCmd();
+      endCmd(c);
       cmds.push(c === "(" ? OPEN : CLOSE);
     } else if ("\n;|&{}".includes(c)) {
-      endCmd();
+      let sep = c === "\n" || c === "{" || c === "}" ? ";" : c;
+      if ((c === "&" || c === "|") && s[i + 1] === c) {
+        sep = c + c;
+        i++;
+      }
+      endCmd(sep);
     } else {
-      word += c;
+      word += !ps && c === "," && braces ? CM : c;
       inWord = true;
     }
   }
-  endCmd();
+  endCmd(null);
   return cmds;
+}
+
+// Stand-ins for the unquoted { } , of a brace expansion while a word is read.
+const OB = "\u0001";
+const CB = "\u0002";
+const CM = "\u0003";
+const LITERAL = { [OB]: "{", [CB]: "}", [CM]: "," };
+
+// Bash brace expansion of one word read by simpleCommands: `a{b,c}d` is
+// `abd acd`. A {...} with no comma at its own level stays as written
+// (`{}`, `@{u}`, `{1..3}`). At most 64 words come out.
+function expandBraces(w) {
+  for (let i = 0; i < w.length; i++) {
+    if (w[i] !== OB) continue;
+    let depth = 0;
+    let last = i + 1;
+    const parts = [];
+    let j = i;
+    for (; j < w.length; j++) {
+      if (w[j] === OB) depth++;
+      else if (w[j] === CB && --depth === 0) break;
+      else if (w[j] === CM && depth === 1) {
+        parts.push(w.slice(last, j));
+        last = j + 1;
+      }
+    }
+    if (j >= w.length) break; // no matching }
+    if (!parts.length) continue; // no comma: literal
+    parts.push(w.slice(last, j));
+    const pre = w.slice(0, i);
+    const post = w.slice(j + 1);
+    return parts.flatMap((p) => expandBraces(pre + p + post)).slice(0, 64);
+  }
+  return [w.replace(/[\u0001-\u0003]/g, (c) => LITERAL[c])];
 }
 
 function stripHeredocs(s) {

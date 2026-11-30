@@ -64,8 +64,8 @@ const isLegacy = (branch, config) => (config.legacyPrs ?? []).some((p) => p.bran
 // the same level or higher, one item per line: `- AC1 (web): ...`,
 // `1. AC1 (web): ...` or `- [ ] AC1 (web): ...` (the id may be in ** or
 // backticks). Items indented deeper than the first are sub-points. A line
-// that isn't a list item but starts with an id and `(` or `:` (`AC6 (web):
-// ...`) counts as an item too, so a missing bullet can't hide one. Returns
+// that isn't a list item but starts with an id and how it's checked
+// (`AC6 (web): ...`) counts as an item too, so a missing bullet can't hide one. Returns
 // { ids, unlabelled } (list items that don't start with an id), or null when
 // there is no such heading.
 export function briefChecklistIds(text) {
@@ -98,7 +98,7 @@ export function briefChecklistIds(text) {
     if (h && h[1].length <= level) break;
     const item = /^( *)(?:[-*+]|\d{1,3}[.)])\s+(?:\[[ xX]\]\s+)?(.*)$/.exec(line);
     if (!item) {
-      const bare = /^ {0,3}(?:\*\*|__|`)?([A-Za-z][A-Za-z-]*\d+[A-Za-z0-9]*)(?:\*\*|__|`)?\s*[(:]/.exec(line);
+      const bare = /^ {0,3}(?:\*\*|__|`)?([A-Za-z][A-Za-z-]*\d+[A-Za-z0-9]*)(?:\*\*|__|`)?\s*\((?:unit|web|api|db|owner)\)/i.exec(line);
       if (bare) ids.push(bare[1]);
       continue;
     }

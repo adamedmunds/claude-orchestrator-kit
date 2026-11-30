@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
-import { check } from "../plugins/orchestrator-kit/hooks/command-rules.mjs";
+import { check, simpleCommands } from "../plugins/orchestrator-kit/hooks/command-rules.mjs";
 import { loadConfig } from "../plugins/orchestrator-kit/hooks/config.mjs";
 import { briefChecklistIds, GhUnknown, ticketRun } from "../plugins/orchestrator-kit/hooks/pr-gate.mjs";
 import { git, kit, plugin, tempDir } from "./setup-helpers.mjs";
@@ -508,4 +508,66 @@ describe("review round 1", () => {
     assert.deepEqual(briefChecklistIds("## Done checklist\n- AC1 (web): a\nAC2 (web): b\n").ids, ["AC1", "AC2"]);
     assert.deepEqual(briefChecklistIds("## Done checklist\n- [ ] AC1 (web): a\n- [x] **AC2** (unit): b\n"), { ids: ["AC1", "AC2"], unlabelled: [] });
   });
+});
+
+// Review round 2: each case is a reproduction the reviewer ran.
+describe("review round 2", () => {
+  function originBehind(fn) {
+    git(wt, "commit", "-q", "--allow-empty", "-m", "fix 3");
+    const tip = git(wt, "rev-parse", "HEAD");
+    try {
+      evidence((d) => {
+        d.commit = tip;
+        for (const i of d.checklist) if (i.checkedAt) i.checkedAt = tip;
+        d.changedCases.commit = d.testsFailBefore.commit = d.library.commit = tip;
+      });
+      fn(tip);
+    } finally {
+      git(wt, "reset", "-q", "--hard", TIP);
+    }
+  }
+  test("Bash brace expansion: main{,} and {main,<b>} push main", () => {
+    for (const c of ["git push origin main{,}", `git push origin {main,${BR}}`, "git push origin ma{in,x}"])
+      assert.match(judge(c, wt, { openPr: prOpen(7) }).reason, /Never push to main/, c);
+    // Braces that don't expand stay as written.
+    assert.equal(decision("git rebase @{u}", main), "allow");
+    assert.equal(decision("find . -name x -exec grep -l y {} ;", main), "allow");
+    assert.equal(decision("echo ${X:-a,b} && git status", main), "allow");
+    assert.equal(decision("{ git commit -m x; }", main), "deny");
+    // ${...} is a variable, not a brace expansion, even with a comma inside.
+    assert.deepEqual([...simpleCommands("git push origin ${B:-main,x} a{b,c}", false)[0]], ["git", "push", "origin", "${B:-main,x}", "ab", "ac"]);
+  });
+  test("gh pr create relies on an earlier push only when it surely reached origin first", () =>
+    originBehind(() => {
+      assert.equal(judge(`git -C ${W} push -u origin HEAD && ${CREATE}`).reason, "");
+      for (const c of [
+        `git -C ${W} push --dry-run origin HEAD && ${CREATE}`,
+        `git -C ${W} push -n origin HEAD && ${CREATE}`,
+        `git -C ${W} push -un origin HEAD && ${CREATE}`,
+        `git -C ${W} push fork HEAD && ${CREATE}`,
+        `git -C ${W} push origin HEAD || ${CREATE}`,
+        `git -C ${W} push origin HEAD; ${CREATE}`,
+        `git -C ${W} push && ${CREATE}`,
+      ])
+        assert.match(judge(c).reason, /the push earlier on this line sends a commit the guard can't know/, c);
+    }));
+  test("git update-ref HEAD moves the checked-out branch", () => {
+    assert.match(judge("git update-ref HEAD HEAD~1", main).reason, /That would move main onto other commits/);
+    assert.equal(decision("git update-ref --no-deref HEAD HEAD~1", main), "allow");
+    assert.equal(decision("git update-ref HEAD HEAD~1", wt), "allow");
+  });
+  test("renaming a protected branch away is blocked", () => {
+    assert.equal(decision("git branch -m main trunk", wt), "deny");
+    assert.equal(decision("git branch -m spike spike2", wt), "allow");
+  });
+  test("a branch the guard can't know gets a plain message", () => {
+    assert.match(judge("git update-ref --stdin", wt).reason, /Can't tell which branch that moves/);
+    assert.match(judge("git rebase origin/main $B", wt).reason, /Can't tell which branch that moves/);
+  });
+  test("cmd's cd /d is followed", () => {
+    fs.rmSync(evidenceFile);
+    assert.match(judge(`cmd /c "cd /d ${wt} && gh pr create --base main"`, main, { ps: true }).reason, /a PR for it needs the ticket's evidence first/);
+  });
+  test("a note in the checklist section isn't taken for an item", () =>
+    assert.deepEqual(briefChecklistIds("## Done checklist\n- AC1 (web): a\nIE11: not supported, see the ticket.\nAC2 (unit): b\n").ids, ["AC1", "AC2"]));
 });
