@@ -93,7 +93,7 @@ How recordings are made. Example: Playwright `video: "on"` at 1280x720 (webm) in
 
 <fill in>
 
-How to run one test file, plain and with a JSON report. The kit's tests-fail-before check (`orchestrator-kit-prove-tests`) runs each new or changed test file with the report form: `{file}` stands for the test file and `{report}` for where the JSON report goes, and the check fills both in, quoted (don't add quotes around them). Example (vitest): `npx vitest run <file>`; with a report: `npx vitest run {file} --reporter=json --outputFile={report}`. Jest: `npx jest <file>`; with a report: `npx jest {file} --json --outputFile={report}`. Node's own runner (`node --test <file>`) has no JSON reporter: write `--runner node-test` as the report form, and the check uses the kit's.
+How to run one test file, plain and with a JSON report. The kit's tests-fail-before check (`orchestrator-kit-prove-tests`) runs each new or changed test file with the report form: `{file}` stands for the test file and `{report}` for where the JSON report goes, and the check fills both in, quoted (don't add quotes around them). Example: vitest, `npx vitest run <file>`; with a report: `npx vitest run {file} --reporter=json --outputFile={report}`. Jest: `npx jest <file>`; with a report: `npx jest {file} --json --outputFile={report}`. Node's own runner (`node --test <file>`) has no JSON reporter: write `--runner node-test` as the report form, and the check uses the kit's.
 
 ## Cleanup
 
