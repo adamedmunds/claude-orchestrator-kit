@@ -104,7 +104,7 @@ The diff of `acceptance/` against `origin/<base>`, made by the changed-cases che
 ```json
 {
   "commit": "<SHA the diff was taken at>",
-  "baseCommit": "<SHA of origin/<base>>",
+  "baseCommit": "<SHA of the merge base of origin/<base> and the commit: what the diff is against>",
   "flagged": [
     { "file": "acceptance/refunds/refund.spec.ts", "test": "refund a payment", "change": "assertion-changed",
       "old": "await expect(page.getByText('Refunded')).toBeVisible();",
@@ -129,7 +129,7 @@ The tests-fail-before check: the branch's new and changed test files run against
 ```json
 {
   "commit": "<SHA the test files came from>",
-  "baseCommit": "<SHA they were run against>",
+  "baseCommit": "<SHA they were run against: the merge base of origin/<base> and the commit>",
   "command": "npx vitest run <file> --reporter=json --outputFile=<report>",
   "tests": [
     { "file": "src/refunds.test.ts", "name": "refunds > leaves the rest refundable", "bucket": "failed-on-base", "excerpt": "expected 30 to equal 50" }
@@ -151,7 +151,7 @@ The last run of the whole acceptance library, with failures outside this ticket'
 ```json
 {
   "commit": "<SHA the library ran at>",
-  "baseCommit": "<SHA of origin/<base> used for the re-runs, or null if nothing was re-run>",
+  "baseCommit": "<SHA the base app was running for the re-runs, or null if nothing was re-run>",
   "ranAt": "<time>",
   "total": 42, "passed": 40, "failed": 2, "ticketFailed": 0,
   "brokeIt": [],
