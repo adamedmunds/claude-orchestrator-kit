@@ -282,6 +282,13 @@ describe("the base app is checked before anything is sorted", () => {
     await assert.rejects(classify({ report: fewer, lister: () => readCases(rep), rerunner: runner("base", log), probe: async () => true }), /2 of the library's tests aren't in it \("passes" \(acceptance\/a\.spec\.ts, chromium\), "new behaviour"/);
     assert.deepEqual(log, []);
   });
+  test("a report from one of the library's projects only: refused, naming the other project's tests", async () => {
+    const log = [];
+    const bothProjects = () =>
+      readCases(rep).flatMap((c) => [c, { ...c, project: "firefox", key: c.key.replace('["chromium"', '["firefox"') }]);
+    await assert.rejects(classify({ lister: bothProjects, rerunner: runner("base", log), probe: async () => true }), /3 of the library's tests aren't in it \("passes" \(acceptance\/a\.spec\.ts, firefox\)/);
+    assert.deepEqual(log, []);
+  });
   test("a report from part of the library: refused before anything runs", async () => {
     const log = [];
     const filtered = { ...rep, config: { argv: [...WHOLE_RUN, "--grep", "@SAMPLE-7"] } };
