@@ -159,18 +159,48 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.doesNotMatch(orch, /left `OWNER CHECK\` by the verifier/);
     assert.match(verifier, /When the orchestrator has retagged it in the brief, change its kind to `owner\` in the draft/);
   });
-  test("a base that can't be compared blocks the PR: separate database, or stop and ask the owner; never touch unrelated checks", () => {
+  test("a base that can't be compared blocks the PR until the owner says a failure isn't the ticket's; never touch unrelated checks", () => {
     const apps = section(orch, "Apps");
-    assert.match(apps, /\*\*When the base can't be compared, every failure outside the ticket's own cases blocks the PR\*\*, and nothing overrides the gate/);
+    assert.match(apps, /\*\*When the base can't be compared, every failure outside the ticket's own cases blocks the PR\*\* until the owner says it isn't this ticket's/);
+    assert.doesNotMatch(orch, /nothing overrides the gate/);
+    assert.doesNotMatch(apps, /otherwise stop, and bring it to the owner/);
     for (const when of [/a ticket holding the migration slot/, /`--base-url 'none'`/, /a ticket with no acceptance cases of its own/, /whose own cases all pass on the base too/])
       assert.match(apps, when);
-    assert.match(apps, /otherwise stop, and bring it to the owner: the failing cases, what each failure says, and what you tried/);
+    // Show, ask, and record only on the owner's yes, in their words.
+    assert.match(apps, /otherwise show the owner each failure: the case and its file \(as in `library\.json`\), what the failure says, why the sort couldn't compare .*and what you tried\. Ask whether it is this ticket's/);
+    assert.match(apps, /Only when the owner says a failure isn't this ticket's, record it in the verifier's draft \(`<evidence folder>\/draft\.json`\) under `overrides`, in their words/);
+    assert.match(apps, /Never write one the owner didn't give, and never for a failure that was compared \(the build refuses it\)/);
+    assert.match(apps, /An override carries over to later library runs while the case still fails and still can't be compared/);
     assert.match(apps, /Never change unrelated checks or code on the ticket's branch to get past it/);
+    assert.match(steps[10], /a failure that couldn't be compared with the base goes to the owner \(Apps, above\)/);
+    // The verifier lists them for the owner and never writes an override.
+    assert.match(verifier, /Whenever the sort says it couldn't compare against the base .*list in your report each such failure with its file and test as in `library\.json`, what the failure says, and why the sort couldn't compare/);
+    assert.match(verifier, /Never write `overrides` in the draft yourself: they are the owner's word, recorded by the orchestrator/);
+  });
+  test("the override the orchestrator writes is the shape the draft format and the build take", async () => {
+    const { checkDraft } = await import("../plugins/orchestrator-kit/scripts/evidence-build.mjs");
+    const span = /under `overrides`, in their words: `(\{[^`]+\})`/.exec(section(orch, "Apps"))?.[1];
+    assert.ok(span, "no override shape in the prompt");
+    const keys = [...span.matchAll(/"(\w+)":/g)].map((m) => m[1]);
+    assert.deepEqual(keys, ["file", "test", "note", "givenAt", "givenOn"]);
+    // Filled in, it is a draft override the build accepts; the reference
+    // page's example is too.
+    const draftDoc = fs.readFileSync(path.join(plugin, "reference", "evidence-draft.md"), "utf8");
+    const example = JSON.parse(/^`(\{ "file": [^`]*"givenAt"[^`]*\})`$/m.exec(draftDoc)[1].replace("<full SHA the library ran at>", "a".repeat(40)));
+    const filled = { file: "acceptance/a.spec.ts", test: "t", note: "Not ours.", givenAt: "a".repeat(40), givenOn: "2026-11-30T14:05:09Z" };
+    for (const o of [filled, example]) {
+      const problems = [];
+      checkDraft({ ticket: "A-1", title: "t", base: "main", summary: {}, checklist: [{ id: "AC1", text: "t", kind: "web", status: "PASS" }], overrides: [o] }, problems);
+      assert.deepEqual(problems, [], JSON.stringify(o));
+    }
+    assert.deepEqual(Object.keys(example), keys);
   });
   test("the orchestrator's parts of the draft: owner answers, followUps, review, risk (blast-radius), howItWorks (teach)", () => {
     const parts = section(orch, "Your parts of the draft");
     assert.ok(parts, "no ## Your parts of the draft section");
-    for (const key of ["**Owner answers**", "**`followUps`:**", "**`review`**", "**`risk`**", "**`howItWorks`**"]) assert.ok(parts.includes(key), key);
+    for (const key of ["**Owner answers**", "**`overrides`:**", "**`followUps`:**", "**`review`**", "**`risk`**", "**`howItWorks`**"]) assert.ok(parts.includes(key), key);
+    assert.match(parts, /\*\*`overrides`:\*\* the owner's word that a library failure that couldn't be compared isn't this ticket's, only when they said so/);
+    assert.match(verifier, /Some parts are the orchestrator's: .*`overrides`, `followUps`/);
     assert.match(parts, /run the `orchestrator-kit:blast-radius` skill/);
     assert.match(parts, /run the `orchestrator-kit:teach` skill/);
     assert.match(parts, /"confidence": 1-5/);
