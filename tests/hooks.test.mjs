@@ -2321,3 +2321,29 @@ describe("implementer guard: the acceptance folder itself is placed by its real 
     fs.rmdirSync(path.join(w, "acceptance"));
   });
 });
+
+describe("guards: both paths, and network paths", () => {
+  const run = (file, agent_type, tool_input) =>
+    runHook(file, { agent_type, tool_name: "NotebookEdit", tool_input, cwd: main }, { CLAUDE_PROJECT_DIR: main });
+  test("verifier: file_path and notebook_path naming different files is denied; the same file is judged as usual", () => {
+    const r = run("verifier-guard.mjs", VERIFIER, { file_path: path.join(wt, "acceptance", "a.ipynb"), notebook_path: path.join(wt, "src", "a.ipynb") });
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /names two different files/);
+    const same = path.join(wt, "acceptance", "a.ipynb");
+    assert.equal(decision(run("verifier-guard.mjs", VERIFIER, { file_path: same, notebook_path: same })), "allow");
+  });
+  test("verifier: a notebook_path alone is judged", () =>
+    assert.equal(decision(run("verifier-guard.mjs", VERIFIER, { notebook_path: path.join(wt, "src", "a.ipynb") })), "deny"));
+  test("implementer: a network path outside the repo's checkouts is denied, admin shares included", { skip: process.platform !== "win32" && "Windows only" }, () => {
+    const drive = wt.slice(0, 1);
+    for (const p of [
+      `\\\\localhost\\${drive}$${wt.slice(2)}\\acceptance\\x.spec.ts`,
+      `\\\\?\\UNC\\localhost\\${drive}$${wt.slice(2)}\\src\\a.ts`,
+      "\\\\nohost-orch-kit\\share\\a.ts",
+    ]) {
+      const r = run("implementer-guard.mjs", IMPLEMENTER, { file_path: p });
+      assert.equal(decision(r), "deny", p);
+      assert.match(reason(r), /can't place the network path/);
+    }
+  });
+});

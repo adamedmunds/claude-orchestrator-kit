@@ -74,6 +74,14 @@ function decide(raw) {
   }
   if (reals.length === 2 && !samePath(reals[0], reals[1]))
     return `The tool input names two different files (file_path ${given[0]}, notebook_path ${given[1]}), so the edit is blocked.`;
+  // A network path (\\host\share\..., an admin share like \\host\C$\... too)
+  // can be any folder, this repo's included, under another name: allowed only
+  // when it resolves inside one of the repo's checkouts, where the checks
+  // below apply.
+  const checkouts = all.map((co) => realPath(co));
+  for (const at of reals)
+    if (/^[\\/]{2}/.test(at) && !checkouts.some((co) => samePath(co, at) || inside(co, at)))
+      return `The implementer guard can't place the network path ${at} (it may be this repo under another name), so the edit is blocked. Use the file's local absolute path.`;
   for (const at of reals) {
     const lib = all.find((co) => inside(realPath(path.join(co, ACCEPTANCE_DIR)), at));
     if (lib)

@@ -19,7 +19,7 @@
 // guard itself is a deny, never an allow.
 import path from "node:path";
 import { ACCEPTANCE_DIR, ConfigError, emitDecision, findConfigRoot, loadConfig, projectRoot, readStdin, VERIFIER } from "./config.mjs";
-import { GitUnknown, inside, isEvidence, mainRoot, plainPath, realPath, worktrees } from "./worktrees.mjs";
+import { GitUnknown, inside, isEvidence, mainRoot, plainPath, realPath, samePath, worktrees } from "./worktrees.mjs";
 
 let reason;
 try {
@@ -48,10 +48,13 @@ function decide(raw) {
     return "The verifier guard couldn't read the hook input, so the write is blocked. Try it again.";
   if (input.agent_type !== VERIFIER) return null;
 
-  const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
-  if (typeof target !== "string" || !target) return "The verifier guard couldn't tell which file this writes, so it's blocked.";
-  const plain = plainPath(target);
-  if (plain === null) return `The verifier guard can't place ${target} in a folder (a device or volume path), so the write is blocked. Use the file's ordinary absolute path.`;
+  // Every path the call names: file_path (Edit, Write) and notebook_path
+  // (NotebookEdit). Both given, they must be the same file.
+  const given = [input.tool_input?.file_path, input.tool_input?.notebook_path].filter((p) => p !== undefined && p !== null && p !== "");
+  if (!given.length || given.some((p) => typeof p !== "string")) return "The verifier guard couldn't tell which file this writes, so it's blocked.";
+  const plains = given.map(plainPath);
+  const bad = given.find((p, i) => plains[i] === null);
+  if (bad !== undefined) return `The verifier guard can't place ${bad} in a folder (a device or volume path), so the write is blocked. Use the file's ordinary absolute path.`;
   const main = mainRoot(root);
   if (!main) return `${root} isn't in a git repo, so the verifier guard can't find the ticket worktrees. The write is blocked.`;
   // The main checkout's config, which is usually the one found above; the one
@@ -61,7 +64,10 @@ function decide(raw) {
   const all = worktrees(main);
   if (!all.length) throw new GitUnknown(main, "git listed no checkouts");
 
-  const abs = realPath(path.resolve(input.cwd || main, plain));
+  const reals = plains.map((p) => realPath(path.resolve(input.cwd || main, p)));
+  if (reals.length === 2 && !samePath(reals[0], reals[1]))
+    return `The tool input names two different files (file_path ${given[0]}, notebook_path ${given[1]}), so the write is blocked.`;
+  const abs = reals[0];
   // Acceptance scripts, in a ticket worktree.
   if (all.slice(1).some((wt) => inside(realPath(path.join(wt, ACCEPTANCE_DIR)), abs))) return null;
   // Evidence: runs/<run>/evidence/<file...> in the main checkout's notes folder.
