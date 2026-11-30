@@ -83,7 +83,7 @@ Each has a `type`. The page shows them in the order given.
 
 | `type` | Keys | Re-run by the orchestrator? |
 |---|---|---|
-| `acceptance` | `spec` (repo path), `test` (test title), `titlePath` (the test's `titlePath` from `acceptance-results.json`, so a re-run finds exactly this test), `step` (the `ac()` label), `status` (`passed` \| `failed` \| `interrupted`), `video` (evidence path or `null`), `startMs`, `endMs` (step times in the video, ms, `endMs` may be `null`), `results` (*optional*: evidence path of the copied `acceptance-results.json`) | yes: re-runs the spec |
+| `acceptance` | `spec` (repo path), `test` (test title), `titlePath` (the test's `titlePath` as `acceptance-results.json` has it: the spec file relative to `acceptance/`, any `describe` titles, then the test title; a re-run finds exactly this test by it), `step` (the `ac()` label), `status` (`passed` \| `failed` \| `interrupted`), `video` (evidence path or `null`), `startMs`, `endMs` (step times in the video, ms, `endMs` may be `null`), `results` (*optional*: evidence path of the copied `acceptance-results.json`) | yes: re-runs the spec |
 | `test` | `file` (repo path), `name` (full test name) | yes: through the tests-fail-before check and the test command |
 | `query` | `command` (the exact read-only command run, query included, as the verification guide gives it), `output` (what it printed, trimmed), `expect`: `{ "contains": ["…"] }` (every string must appear in the output) or `{ "equals": "…" }` (the trimmed output) | yes: runs `command` and checks `expect` |
 | `request` | `method`, `url`, `status` (HTTP status, integer), `takenAt` (SHA), `request` and `response` (*optional*: body excerpts, strings) | no |

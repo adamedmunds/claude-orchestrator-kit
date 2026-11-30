@@ -425,39 +425,54 @@ export function needsVerifier(item) {
 
 const short = (sha) => (typeof sha === "string" ? sha.slice(0, 7) : String(sha));
 
+// A flagged change in words, for messages a teammate reads.
+export const CHANGE_WORDS = {
+  "step-renamed": "a step was renamed",
+  "assertion-changed": "what the check expects changed",
+  "step-removed": "a step was removed",
+  "case-removed": "the check was removed",
+  "case-renamed": "the check was renamed",
+};
+
 // What keeps `data` from being enough to open or update a PR at commit
-// `head`, in plain words; [] when it is. Lists every shortfall.
+// `head`; [] when it is. Lists every shortfall. The messages are shown as
+// they are on the proof page, in the PR body and in the gates' block
+// messages, so they are plain words for someone who doesn't know the kit.
 export function prReadiness(data, head) {
   const errors = validateEvidence(data);
   if (errors.length) return [`the evidence file isn't valid (${errors.length} problem${errors.length === 1 ? "" : "s"}): ${errors.join("; ")}`];
   const missing = [];
-  if (data.commit !== head) missing.push(`the evidence covers commit ${short(data.commit)}, not ${short(head)}: re-verify`);
+  const latest = `the latest commit, ${short(head)}`;
+  if (data.commit !== head) missing.push(`the checks were run at commit ${short(data.commit)}, not ${latest}: they need running again`);
   for (const item of data.checklist) {
     const name = `${item.id} (${item.text})`;
-    if (item.status === "PASS" && item.checkedAt !== head) missing.push(`${name} was checked at ${short(item.checkedAt)}, not ${short(head)}`);
-    else if (item.status === "FAIL") missing.push(`${name} is FAIL`);
+    if (item.status === "PASS" && item.checkedAt !== head) missing.push(`${name} was last checked at commit ${short(item.checkedAt)}, not ${latest}`);
+    else if (item.status === "FAIL") missing.push(`${name} fails`);
     else if (item.status === "OWNER CHECK" && item.owner?.deferred !== true)
       missing.push(`${name} needs the owner's check (or the owner's word that it can wait)`);
   }
   const cc = data.changedCases;
-  if (!cc) missing.push("the changed-cases check hasn't run");
+  if (!cc) missing.push("nobody has checked yet whether this ticket changed existing acceptance checks");
   else {
-    if (cc.commit !== head) missing.push(`the changed-cases check ran at ${short(cc.commit)}, not ${short(head)}`);
+    if (cc.commit !== head) missing.push(`changes to existing acceptance checks were looked for at commit ${short(cc.commit)}, not ${latest}`);
     for (const f of cc.flagged)
-      if (!f.reason || !f.reason.trim()) missing.push(`the change to ${f.file}${f.test ? ` ("${f.test}")` : ""} (${f.change}) has no reason`);
+      if (!f.reason || !f.reason.trim())
+        missing.push(`an existing acceptance check changed with no reason given: ${f.file}${f.test ? ` ("${f.test}")` : ""}, ${CHANGE_WORDS[f.change]}`);
   }
   const t = data.testsFailBefore;
-  if (!t) missing.push("the tests-fail-before check hasn't run");
-  else if (t.commit !== head) missing.push(`the tests-fail-before check ran on the tests at ${short(t.commit)}, not ${short(head)}`);
+  if (!t) missing.push(`the new tests haven't been run without the change, to show they fail on ${data.base}`);
+  else if (t.commit !== head) missing.push(`the new tests were run without the change as they were at commit ${short(t.commit)}, not ${latest}`);
   const lib = data.library;
-  if (!lib) missing.push("the acceptance library hasn't run");
+  if (!lib) missing.push("the full set of saved acceptance checks hasn't been run");
   else {
     for (const c of lib.brokeIt)
-      missing.push(`this ticket broke "${c.test}" (${c.file}): it passes on ${data.base} and fails on the branch`);
-    if (lib.ticketFailed > 0) missing.push(`${lib.ticketFailed} of this ticket's own acceptance cases failed in the library run`);
+      missing.push(`this ticket broke "${c.test}" (${c.file}): it passes on ${data.base} and fails on this branch`);
+    if (lib.ticketFailed > 0) missing.push(`${lib.ticketFailed} of this ticket's own acceptance checks failed when the full set ran`);
     const unsorted = lib.failed - librarySorted(lib);
     if (unsorted > 0)
-      missing.push(`${unsorted} library failure${unsorted === 1 ? " hasn't" : "s haven't"} been re-run against ${data.base} to see whether this ticket broke ${unsorted === 1 ? "it" : "them"}`);
+      missing.push(
+        `${unsorted} saved acceptance check${unsorted === 1 ? " that failed hasn't" : "s that failed haven't"} been re-run on ${data.base} to see whether this ticket broke ${unsorted === 1 ? "it" : "them"}`,
+      );
   }
   return missing;
 }
