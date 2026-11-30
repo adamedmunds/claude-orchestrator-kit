@@ -11,9 +11,9 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { classifyCase, countRun, locationFilter, readCases } from "../plugins/orchestrator-kit/scripts/classify-library.mjs";
+import { classifyCase, classifyLibrary, countRun, locationFilter, readCases, sameApp } from "../plugins/orchestrator-kit/scripts/classify-library.mjs";
 import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
-import { commitAll, findPlaywright, fixtureRepo, git, kit, plugin, runScript, tempDir } from "./setup-helpers.mjs";
+import { commitAll, findPlaywright, fixture, fixtureRepo, git, kit, plugin, runScript, tempDir } from "./setup-helpers.mjs";
 
 const FULL = JSON.parse(fs.readFileSync(path.join(kit, "tests", "fixtures", "evidence", "full.json"), "utf8"));
 // The library section is valid evidence: the full example with it swapped in.
@@ -75,7 +75,7 @@ describe("counting the main run", () => {
     ["refunds/b.spec.ts", [], "own case", ["SAMPLE-7"], ["unexpected"]],
     ["refunds/b.spec.ts", [], "own passing case", ["SAMPLE-7"], ["expected"]],
     ["refunds/b.spec.ts", [], "set aside, failing", ["flaky"], ["unexpected"]],
-    ["refunds/b.spec.ts", [], "set aside, passing", ["flaky", "SAMPLE-7"], ["expected"]],
+    ["refunds/b.spec.ts", [], "own case tagged @flaky", ["flaky", "SAMPLE-7"], ["unexpected"]],
     ["refunds/b.spec.ts", [], "skipped", [], ["skipped"]],
     ["refunds/b.spec.ts", [], "passed on a retry", [], ["flaky"]],
   ]);
@@ -83,14 +83,19 @@ describe("counting the main run", () => {
   const counts = countRun(cases, "SAMPLE-7");
 
   test("total, passed and failed leave out cases tagged @flaky; skipped cases count only in total", () => {
-    assert.equal(counts.total, 7);
+    assert.equal(counts.total, 8);
     assert.equal(counts.passed, 3);
-    assert.equal(counts.failed, 3);
+    assert.equal(counts.failed, 4);
   });
-  test("setAside counts the @flaky cases, passing or failing", () => assert.equal(counts.setAside, 2));
-  test("the ticket's own failure is counted in ticketFailed and isn't re-run", () => {
-    assert.equal(counts.ticketFailed, 1);
-    assert.ok(!counts.outside.some((c) => c.test === "own case"));
+  test("setAside counts the @flaky cases, but never the ticket's own", () => assert.equal(counts.setAside, 1));
+  test("the ticket's own failures (even one tagged @flaky) are counted in ticketFailed and aren't re-run", () => {
+    assert.equal(counts.ticketFailed, 2);
+    assert.ok(!counts.outside.some((c) => c.test.startsWith("own case")));
+  });
+  test("the check for the base app is a case that passed and isn't the ticket's own", () => {
+    assert.equal(counts.control.test, "passes");
+    const onlyOwn = countRun(readCases(report([["a.spec.ts", [], "own", ["SAMPLE-7"], ["expected"]], ["a.spec.ts", [], "x", [], ["unexpected"]]])), "SAMPLE-7");
+    assert.equal(onlyOwn.control, null);
   });
   test("every other failure is re-run, a pass after a retry included; two cases with one title stay apart", () => {
     assert.deepEqual(counts.outside.map((c) => [c.file, c.test]), [
@@ -99,7 +104,7 @@ describe("counting the main run", () => {
     ]);
     assert.ok(cases.some((c) => c.test === "export > breaks"));
   });
-  test("the ticket's tag matches whatever its case", () => assert.equal(countRun(cases, "sample-7").ticketFailed, 1));
+  test("the ticket's tag matches whatever its case", () => assert.equal(countRun(cases, "sample-7").ticketFailed, 2));
   test("the filter picks the case's file (as a pattern, escaped and anchored) and line", () => {
     const c = counts.outside[0];
     assert.equal(locationFilter(c), "(^|[\\\\/])refunds[\\\\/]a\\.spec\\.ts$:11");
@@ -109,6 +114,68 @@ describe("counting the main run", () => {
     assert.doesNotMatch("/repo/acceptance/xrefunds/a.spec.ts", new RegExp(file));
     assert.doesNotMatch("/repo/acceptance/refunds/aXspec.ts", new RegExp(file));
     assert.doesNotMatch("/repo/acceptance/refunds/a.spec.ts.bak", new RegExp(file));
+  });
+});
+
+describe("which URLs are the same app", () => {
+  test("case, a trailing slash and the loopback name don't make another app", () => {
+    for (const [a, b] of [
+      ["http://127.0.0.1:3100", "http://127.0.0.1:3100/"],
+      ["http://LOCALHOST:3100", "http://127.0.0.1:3100"],
+      ["http://[::1]:3100/", "http://localhost:3100"],
+      ["http://localhost", "http://127.0.0.1:80"],
+    ])
+      assert.ok(sameApp(a, b), `${a} ${b}`);
+  });
+  test("another port, host or path is another app", () => {
+    for (const [a, b] of [
+      ["http://127.0.0.1:3100", "http://127.0.0.1:3101"],
+      ["http://app.test:3100", "http://127.0.0.1:3100"],
+      ["http://127.0.0.1:3100/a", "http://127.0.0.1:3100/b"],
+    ])
+      assert.ok(!sameApp(a, b), `${a} ${b}`);
+  });
+});
+
+describe("the base app is checked before anything is sorted", () => {
+  const tmp = tempDir("orch-kit-classify-base-");
+  after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+  fixtureRepo(tmp);
+  const rep = report([
+    ["a.spec.ts", [], "passes", [], ["expected"]],
+    ["a.spec.ts", [], "breaks", [], ["unexpected"]],
+  ]);
+  const base = { worktree: tmp, report: rep, ticket: "SAMPLE-7", branchUrl: "http://127.0.0.1:1", baseUrl: "http://127.0.0.1:2", baseCommit: "main" };
+  // Stands in for Playwright: "passes" passes on `good`, "breaks" always fails.
+  const runner = (good, log) => ({ cases, url, runs, side }) => {
+    log.push([side, url, cases.map((c) => c.test)]);
+    return new Map(cases.map((c) => [c.key, { passed: c.test === "passes" && url === good ? runs : 0, runs }]));
+  };
+  test("a base that doesn't answer: refused before any re-run", async () => {
+    const log = [];
+    await assert.rejects(classifyLibrary({ ...base, rerunner: runner(base.baseUrl, log), probe: async (u) => u !== base.baseUrl }), /nothing answers at http:\/\/127\.0\.0\.1:2 \(the base app\)/);
+    assert.deepEqual(log, []);
+  });
+  test("a base that fails a check the branch passes: refused, nothing sorted", async () => {
+    const log = [];
+    await assert.rejects(classifyLibrary({ ...base, rerunner: runner("http://elsewhere", log), probe: async () => true }), /doesn't pass "passes".*is it running the base/);
+    assert.deepEqual(log, [["control", base.baseUrl, ["passes"]]]);
+  });
+  test("the branch's own URL as the base: refused", async () => {
+    const log = [];
+    await assert.rejects(classifyLibrary({ ...base, baseUrl: "http://localhost:1/", rerunner: runner(base.baseUrl, log), probe: async () => true }), /the base URL is the branch's URL/);
+    assert.deepEqual(log, []);
+  });
+  test("a real base: the check passes once, then the failure is re-run on both sides", async () => {
+    const log = [];
+    const { library } = await classifyLibrary({ ...base, rerunner: runner(base.baseUrl, log), probe: async () => true });
+    assert.deepEqual(log.map(([side, , t]) => [side, t]), [["control", ["passes"]], ["branch", ["breaks"]], ["base", ["breaks"]]]);
+    assert.equal(library.alreadyBroken.length, 1);
+  });
+  test("with no passing case to check, it only needs the base to answer, and says so", async () => {
+    const only = report([["a.spec.ts", [], "breaks", [], ["unexpected"]]]);
+    const { notes } = await classifyLibrary({ ...base, report: only, rerunner: runner(base.baseUrl, []), probe: async () => true });
+    assert.match(notes.join(), /only checked to answer/);
   });
 });
 
@@ -134,6 +201,7 @@ describe("the command, without running Playwright", () => {
       args(["--nope"]),
       ["--worktree", repo, "--report", reportFile, "--ticket", "X-1", "--branch-url", "localhost:3000", "--base-url", "none"],
       ["--worktree", repo, "--report", reportFile, "--ticket", "X-1", "--branch-url", "http://a", "--base-url", "http://b"],
+      ["--worktree", repo, "--report", reportFile, "--ticket", "X-1", "--branch-url", "http://127.0.0.1:3100", "--base-url", "http://LOCALHOST:3100/", "--base-commit", "main"],
     ]) {
       const res = runScript("classify-library.mjs", bad, tmp);
       assert.equal(res.status, 2, `${bad.join(" ")}\n${res.stderr}`);
@@ -248,12 +316,20 @@ test("the ticket's own case", { tag: "@SAMPLE-7" }, async ({ page }) => {
 });
 `;
 
-// Starts the sample app in `dir` on a free port: { url, port, child }.
-function startApp(dir) {
+// Starts an app server (the sample app's server.mjs in `dir`, or `args`) on
+// a free port: { url, port, child }. Each child goes in `started` as soon as
+// it is spawned, so after() stops it even when starting failed.
+const WRONG_APP = `require("node:http").createServer((q, s) => { s.writeHead(404, { "content-type": "text/html" }); s.end("<h1>Some other app</h1>"); })
+  .listen(0, "127.0.0.1", function () { console.log("listening on http://127.0.0.1:" + this.address().port); });`;
+function startApp(dir, started, args = ["server.mjs"]) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["server.mjs"], { cwd: dir, env: { ...process.env, PORT: "0" } });
+    const child = spawn(process.execPath, args, { cwd: dir, env: { ...process.env, PORT: "0" } });
+    started.push(child);
     let out = "";
-    const timer = setTimeout(() => reject(new Error(`the app in ${dir} didn't start: ${out}`)), 15000);
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`the app in ${dir} didn't start: ${out}`));
+    }, 15000);
     child.stdout.on("data", (c) => {
       out += c;
       const m = /listening on (http:\/\/127\.0\.0\.1:(\d+))/.exec(out);
@@ -265,11 +341,10 @@ function startApp(dir) {
     child.on("exit", () => reject(new Error(`the app in ${dir} exited: ${out}`)));
   });
 }
-async function stopApp(app) {
-  if (!app) return;
-  if (app.child.exitCode === null) {
-    const gone = new Promise((r) => app.child.once("exit", r));
-    app.child.kill();
+async function stopChild(child) {
+  if (child.exitCode === null && child.signalCode === null) {
+    const gone = new Promise((r) => child.once("exit", r));
+    child.kill();
     await gone;
   }
 }
@@ -289,6 +364,24 @@ const listening = (port) =>
     s.once("error", () => resolve(false));
   });
 
+describe("the test's app helper", () => {
+  test("when one app fails to start, the one that started is still tracked and stopped", async () => {
+    const empty = tempDir("orch-kit-classify-noapp-");
+    const started = [];
+    let app;
+    try {
+      await assert.rejects(Promise.all([startApp(fixture, started).then((a) => (app = a)), startApp(empty, started)]), /exited/);
+      while (!app) await new Promise((r) => setTimeout(r, 50)); // the good one is still starting
+      assert.equal(started.length, 2);
+    } finally {
+      await Promise.all(started.map(stopChild));
+      fs.rmSync(empty, { recursive: true, force: true, maxRetries: 3 });
+    }
+    assert.ok(started.every((c) => c.exitCode !== null || c.signalCode !== null));
+    assert.equal(await listening(app.port), false);
+  });
+});
+
 describe("the command, run with Playwright on the sample app", { skip: pw.skip ?? false }, () => {
   const tmp = tempDir("orch-kit-classify-pw-");
   const repo = path.join(tmp, "repo");
@@ -296,7 +389,8 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
   const logFile = path.join(tmp, "runs.log");
   const flakyDir = path.join(tmp, "flaky");
   const env = { LIB_LOG: logFile, FLAKY_DIR: flakyDir, ACCEPTANCE_BANNER_MS: "0" };
-  let branchApp, baseApp, main, mainReport, videos, run, slot, logAtSlot, base;
+  const started = [];
+  let branchApp, baseApp, wrongApp, main, mainReport, videos, run, dead, wrong, same, slot, logAt, base;
   const lines = (from = 0) =>
     fs
       .readFileSync(logFile, "utf8")
@@ -323,7 +417,7 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     commitAll(wt, "rename the heading");
     fs.symlinkSync(pw.nodeModules, path.join(wt, "node_modules"), "junction");
 
-    [branchApp, baseApp] = await Promise.all([startApp(wt), startApp(repo)]);
+    [branchApp, baseApp, wrongApp] = await Promise.all([startApp(wt, started), startApp(repo, started), startApp(tmp, started, ["-e", WRONG_APP])]);
     const { NODE_TEST_CONTEXT, ...rest } = process.env;
     main = spawnSync(process.execPath, [pw.cli, "test", "--config", "acceptance/playwright.config.ts"], {
       cwd: wt,
@@ -335,18 +429,29 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     videos = fs.readdirSync(path.join(results, "test-output"), { recursive: true }).filter((f) => String(f).endsWith(".webm"));
 
     const args = ["--worktree", wt, "--report", path.join(results, "report.json"), "--ticket", "SAMPLE-7", "--branch-url", branchApp.url];
-    run = runScript("classify-library.mjs", [...args, "--base-url", baseApp.url, "--base-commit", "main"], wt, env);
-    logAtSlot = lines().length;
-    slot = runScript("classify-library.mjs", [...args, "--base-url", baseApp.url, "--base-commit", "main", "--migration-slot"], wt, env);
+    const classify = (baseUrl, ...more) => {
+      const res = runScript("classify-library.mjs", [...args, "--base-url", baseUrl, "--base-commit", "main", ...more], wt, env);
+      logAt.push(lines().length);
+      return res;
+    };
+    logAt = [lines().length];
+    run = classify(baseApp.url);
+    dead = classify("http://127.0.0.1:9");
+    wrong = classify(wrongApp.url);
+    same = classify(branchApp.url.replace("127.0.0.1", "localhost") + "/");
+    slot = classify(baseApp.url, "--migration-slot");
   });
   after(async () => {
-    await Promise.all([stopApp(branchApp), stopApp(baseApp)]);
-    for (const app of [branchApp, baseApp]) if (app) assert.equal(await listening(app.port), false, `port ${app.port} is still in use`);
-    // The link to the shared Playwright install goes first, on its own:
-    // `git worktree remove --force` on Windows follows a junction and
-    // empties the folder it points at.
-    unlinkJunction(path.join(wt, "node_modules"));
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+    try {
+      await Promise.all(started.map(stopChild));
+    } finally {
+      // The link to the shared Playwright install goes first, on its own:
+      // `git worktree remove --force` on Windows follows a junction and
+      // empties the folder it points at.
+      unlinkJunction(path.join(wt, "node_modules"));
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+    }
+    for (const app of [branchApp, baseApp, wrongApp]) if (app) assert.equal(await listening(app.port), false, `port ${app.port} is still in use`);
     assert.ok(fs.existsSync(path.join(pw.nodeModules, "@playwright", "test", "package.json")), "the shared Playwright install was damaged");
   });
 
@@ -382,7 +487,7 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.match(run.stderr, /@flaky[\s\S]*acceptance\/refunds\/library\.spec\.ts: "fails every other run"/);
   });
   test("each outside failure ran 3 times against each app, from the ticket's specs; the ticket's own case and the set-aside case weren't re-run", () => {
-    const ran = lines(0).slice(0, logAtSlot);
+    const ran = lines(0).slice(0, logAt[1]);
     const count = (title, url) => ran.filter(([t, u]) => t === title && (!url || u === url)).length;
     for (const t of ["issued refunds are listed", "refunds can be exported", "fails every other run"]) {
       assert.equal(count(t, branchApp.url), 4, t); // the main run and 3 re-runs
@@ -390,8 +495,26 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     }
     assert.equal(count("the ticket's own case"), 1);
     assert.equal(count("set aside earlier"), 1);
-    assert.equal(count("the page loads"), 1);
+    assert.equal(count("the page loads", branchApp.url), 1);
+    assert.equal(count("the page loads", baseApp.url), 1); // the check that the base app is the base
     assert.equal(count("export > refunds can be exported"), 1);
+  });
+  test("a base app that doesn't answer: exit 1, nothing re-run, nothing written", () => {
+    assert.equal(dead.status, 1, dead.stderr);
+    assert.match(dead.stderr, /nothing answers at http:\/\/127\.0\.0\.1:9 \(the base app\)/);
+    assert.equal(dead.stdout, "");
+    assert.equal(logAt[2], logAt[1]);
+  });
+  test("an app that answers but isn't the base (a passing check fails there): exit 1 after that one check", () => {
+    assert.equal(wrong.status, 1, wrong.stderr);
+    assert.match(wrong.stderr, /doesn't pass "the page loads".*is it running the base/);
+    assert.equal(wrong.stdout, "");
+    assert.deepEqual(lines(logAt[2]).slice(0, logAt[3] - logAt[2]), [["the page loads", wrongApp.url]]);
+  });
+  test("the branch's app given as the base (another spelling of it): a usage error", () => {
+    assert.equal(same.status, 2, same.stderr);
+    assert.match(same.stderr, /--base-url is the same app as --branch-url/);
+    assert.equal(logAt[4], logAt[3]);
   });
   test("the main run's report and videos are still there, unchanged", () => {
     const results = path.join(wt, "acceptance", ".results");
@@ -412,6 +535,6 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.deepEqual([l.alreadyBroken, l.unreliable], [[], []]);
     assert.equal(l.ticketFailed, 1);
     assert.match(slot.stderr, /Couldn't compare against main/);
-    assert.deepEqual(lines(logAtSlot).filter(([, u]) => u === baseApp.url), []);
+    assert.deepEqual(lines(logAt[4]).filter(([, u]) => u === baseApp.url), []);
   });
 });

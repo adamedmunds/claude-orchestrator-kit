@@ -14,7 +14,14 @@
 // From the report it counts the run, leaving out cases already tagged
 // @flaky: `total`, `passed`, `failed`, and `ticketFailed` (failures of the
 // ticket's own cases, tagged @<KEY>: they show as checklist FAILs and aren't
-// re-run). `setAside` is how many cases are tagged @flaky.
+// re-run). `setAside` is how many cases are tagged @flaky; a case tagged
+// with the ticket's key is never set aside, @flaky or not.
+//
+// A base app that is down, or the branch's app given as the base, would make
+// every failure look already broken. So --base-url must differ from
+// --branch-url (a usage error otherwise), both apps must answer HTTP, and one
+// case that passed in the main run (not the ticket's own) is first run once
+// against the base: if it fails there, nothing is sorted and it exits 1.
 //
 // Every other failure is re-run --runs times against the ticket's app
 // (--branch-url) and --runs times against the base's app (--base-url), with
@@ -42,8 +49,9 @@
 // the verifier by hand.
 //
 // Exit 0 when it ran (whatever the rows say), 1 when it couldn't (report
-// missing or unreadable, Playwright not installed or failing to start, a
-// case it couldn't re-run), 2 for a usage error.
+// missing or unreadable, an app that doesn't answer, a base app that fails
+// the check above, Playwright not installed or failing to start, a case it
+// couldn't re-run), 2 for a usage error.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -120,13 +128,16 @@ const hasTag = (c, tag) => c.tags.some((t) => t.toLowerCase() === tag.toLowerCas
 const failedIn = (c) => c.runs.includes("failed");
 const passedIn = (c) => !failedIn(c) && c.runs.includes("passed");
 
-// The counts from the main run, and the failures to re-run. Cases tagged
-// @flaky before the run are left out of the counts (setAside counts them);
-// the ticket's own failures are counted, not re-run.
+// The counts from the main run, the failures to re-run, and a passing case
+// to check the base app with. Cases tagged @flaky before the run are left
+// out of the counts (setAside counts them), except the ticket's own: a
+// ticket can't set aside its own checks. The ticket's own failures are
+// counted, not re-run.
 export function countRun(cases, ticket) {
-  const counted = cases.filter((c) => !hasTag(c, "@flaky"));
+  const isOwn = (c) => hasTag(c, `@${ticket}`);
+  const counted = cases.filter((c) => isOwn(c) || !hasTag(c, "@flaky"));
   const failed = counted.filter(failedIn);
-  const own = failed.filter((c) => hasTag(c, `@${ticket}`));
+  const own = failed.filter(isOwn);
   return {
     total: counted.length,
     passed: counted.filter(passedIn).length,
@@ -134,6 +145,8 @@ export function countRun(cases, ticket) {
     ticketFailed: own.length,
     setAside: cases.length - counted.length,
     outside: failed.filter((c) => !own.includes(c)),
+    // Not the ticket's own: those may check what only the branch has.
+    control: counted.find((c) => passedIn(c) && !isOwn(c)) ?? null,
   };
 }
 
@@ -224,10 +237,43 @@ function git(args, cwd) {
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
+// Whether anything answers HTTP at `url` (any status will do).
+export async function answers(url) {
+  try {
+    await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10000) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Two app URLs are the same app when they differ only in case, a trailing
+// slash, or which name they give this machine (localhost, 127.0.0.1, ::1).
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "0.0.0.0"]);
+export function sameApp(a, b) {
+  const norm = (u) => {
+    try {
+      const url = new URL(String(u).toLowerCase());
+      const host = LOOPBACK.has(url.hostname) ? "loopback" : url.hostname;
+      const port = url.port || (url.protocol === "https:" ? "443" : "80");
+      return `${url.protocol}//${host}:${port}${url.pathname.replace(/\/+$/, "")}`;
+    } catch {
+      return String(u).toLowerCase().replace(/\/+$/, "");
+    }
+  };
+  return norm(a) === norm(b);
+}
+
 // The `library` section for a main run's report, re-running its outside
-// failures. Returns { library, toTag, compared } and throws CouldNotRun.
-// `rerunner` stands in for rerun() in tests.
-export function classifyLibrary({ worktree, report, ticket, branchUrl, baseUrl, baseCommit = null, runs = 3, migrationSlot = false, rerunner = rerun }) {
+// failures. Returns { library, toTag, compared, notes } and throws
+// CouldNotRun. `rerunner` and `probe` stand in for rerun() and answers() in
+// tests.
+//
+// A base app that is down, or isn't the base at all, would make every
+// failure look already broken. So before the re-runs both apps must answer,
+// and one case that passed in the main run (not the ticket's own) must pass
+// against the base too.
+export async function classifyLibrary({ worktree, report, ticket, branchUrl, baseUrl, baseCommit = null, runs = 3, migrationSlot = false, rerunner = rerun, probe = answers }) {
   const commit = git(["rev-parse", "HEAD"], worktree);
   if (!commit) throw new CouldNotRun(`${worktree} isn't a git worktree with a commit`);
   const cases = readCases(report);
@@ -252,11 +298,26 @@ export function classifyLibrary({ worktree, report, ticket, branchUrl, baseUrl, 
     unreliable: [],
     setAside: counts.setAside,
   };
+  const notes = [];
   if (counts.outside.length) {
+    // Playwright first: it's local, and cheap to check.
+    const cli = rerunner === rerun ? findPlaywright(worktree) : undefined;
+    if (compare && sameApp(baseUrl, branchUrl)) throw new CouldNotRun(`the base URL is the branch's URL (${branchUrl}): start the base app on its own port`);
+    for (const [what, url] of [["the ticket's app", branchUrl], ...(compare ? [["the base app", baseUrl]] : [])])
+      if (!(await probe(url))) throw new CouldNotRun(`nothing answers at ${url} (${what}): start it, then run this again`);
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-library-"));
     try {
-      const branchRuns = rerunner({ worktree, cases: counts.outside, url: branchUrl, runs, scratch, side: "branch" });
-      const baseRuns = compare ? rerunner({ worktree, cases: counts.outside, url: baseUrl, runs, scratch, side: "base" }) : null;
+      if (compare && counts.control) {
+        const c = counts.control;
+        const check = rerunner({ worktree, cases: [c], url: baseUrl, runs: 1, scratch, side: "control", cli }).get(c.key);
+        if (check.passed < check.runs)
+          throw new CouldNotRun(
+            `the base app at ${baseUrl} doesn't pass "${c.test}" (${c.file}), a check that passes on the branch: is it running the base (${baseCommit})? Nothing was sorted.`,
+          );
+      } else if (compare)
+        notes.push(`no case outside this ticket's own passed in the main run, so the base app at ${baseUrl} was only checked to answer, not to pass a check`);
+      const branchRuns = rerunner({ worktree, cases: counts.outside, url: branchUrl, runs, scratch, side: "branch", cli });
+      const baseRuns = compare ? rerunner({ worktree, cases: counts.outside, url: baseUrl, runs, scratch, side: "base", cli }) : null;
       for (const c of counts.outside) {
         const b = branchRuns.get(c.key);
         const o = baseRuns ? baseRuns.get(c.key) : null;
@@ -266,7 +327,7 @@ export function classifyLibrary({ worktree, report, ticket, branchUrl, baseUrl, 
       fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
     }
   }
-  return { library, toTag: library.unreliable, compared: compare };
+  return { library, toTag: library.unreliable, compared: compare, notes };
 }
 
 // When the main run started: the report's start time, as a UTC time.
@@ -317,10 +378,12 @@ function parseArgs(argv) {
   else if (!isUrl(opts.baseUrl)) return { error: `--base-url must be an http(s) URL or none, not "${opts.baseUrl}".` };
   if (opts.baseUrl !== null && !opts.migrationSlot && !opts.baseCommit)
     return { error: "--base-commit is required when the base is compared against (the commit the base app runs)." };
+  if (opts.baseUrl !== null && sameApp(opts.baseUrl, opts.branchUrl))
+    return { error: `--base-url is the same app as --branch-url (${opts.branchUrl}): the base app runs from a base worktree, on its own port.` };
   return { opts };
 }
 
-function main(argv) {
+async function main(argv) {
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     console.log(USAGE);
     return 0;
@@ -339,13 +402,13 @@ function main(argv) {
   }
   let result;
   try {
-    result = classifyLibrary({ ...opts, worktree: path.resolve(opts.worktree), report });
+    result = await classifyLibrary({ ...opts, worktree: path.resolve(opts.worktree), report });
   } catch (e) {
     if (!(e instanceof CouldNotRun)) throw e;
     console.error(`Couldn't sort the library's failures: ${e.message}`);
     return 1;
   }
-  const { library, toTag, compared } = result;
+  const { library, toTag, compared, notes } = result;
   const text = `${JSON.stringify(library, null, 2)}\n`;
   if (opts.out) writeAtomic(opts.out, text);
   else process.stdout.write(text);
@@ -361,6 +424,7 @@ function main(argv) {
       }.`,
     );
   for (const k of ["brokeIt", "alreadyBroken", "unreliable"]) if (library[k].length) console.error(`${k}: ${library[k].map((c) => `"${c.test}" (${c.file})`).join(", ")}`);
+  for (const n of notes) console.error(`Note: ${n}.`);
   if (toTag.length) {
     console.error("Tag these cases @flaky in acceptance/ (add the tag to each test's tag list), and draft a fix ticket for each:");
     for (const c of toTag) console.error(`  - ${c.file}: "${c.test}"`);
@@ -369,4 +433,4 @@ function main(argv) {
 }
 
 const invoked = process.argv[1] && fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url));
-if (invoked) process.exitCode = main(process.argv.slice(2));
+if (invoked) process.exitCode = await main(process.argv.slice(2));
