@@ -12,7 +12,7 @@ Keep the draft next to the evidence, as `draft.json` in the ticket's evidence fo
 - **Acceptance entries**, from the `acceptance-results.json` files under `--acceptance` (the library's `acceptance/.results` folder). Only tests tagged with the ticket (`@ABC-123`) are read, and each must have run at the worktree's HEAD with nothing uncommitted (the acceptance helper records both in the results file). Each `ac()` step goes on the item its label names: the label's text before the first colon is the item id, so `AC 2: the refund shows as issued` goes on `AC2` (spaces, hyphens and case don't matter). One step covers one item: a step whose label names no id (`Sign in: ...`, `AC 1 and AC 2: ...`, or no colon) is left out and listed on stderr. Each test's video (a `.webm` in the results folder) and results file are copied into the evidence folder as `videos/<name>.webm` and `results/<name>.json`; an item's acceptance entries come before its other entries.
 - `testsFailBefore`, `changedCases` and `library`, from the files `prove-tests`, `changed-cases` and `classify-library` wrote (`--tests-fail-before`, `--changed-cases`, `--library`). Left out, the section is `null`.
 
-**The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the evidence folder (`orchestrator-kit-classify-library ... --out '<evidence folder>/library.json'`; it refuses a report that isn't the whole library as committed); (4) build, with `--acceptance` pointing at the same run's results. If you change `acceptance/` after step 3, commit, re-run just the ticket's cases (`-- --grep '@ABC-123'`), and build again with the `library.json` you already have.
+**The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the evidence folder (`orchestrator-kit-classify-library ... --out '<evidence folder>/library.json'`; it refuses a report that isn't the whole library as committed); (4) build, with `--acceptance` pointing at the same run's results and `--app-url` at the app it ran against, still running. If you change `acceptance/` after step 3, commit, re-run just the ticket's cases (`-- --grep '@ABC-123'`), and build again with the `library.json` you already have.
 - `decisions`, from the ticket's decision log (`--decisions`, the `decisions.tsv` that `orchestrator-kit-log-decision` writes).
 
 ## The draft's keys
@@ -67,14 +67,24 @@ From the Bash tool, each argument in single quotes:
 
 ```sh
 orchestrator-kit-evidence build --draft '<evidence folder>/draft.json' --worktree '<ticket worktree>' \
-  --evidence-dir '<evidence folder>' --acceptance '<ticket worktree>/acceptance/.results' \
+  --evidence-dir '<evidence folder>' --app-url '<the ticket's app URL>' --acceptance '<ticket worktree>/acceptance/.results' \
   --tests-fail-before '<file>' --changed-cases '<file>' --library '<evidence folder>/library.json' --decisions '<decision log>'
 orchestrator-kit-evidence check '<evidence folder>/evidence.json'
 ```
 
+`--app-url` is required. It is the URL of the ticket's app that the acceptance cases ran against, or `none` for a ticket with no acceptance results. The acceptance helper stamps each result with the worktree's HEAD, not with the code the app was running, so the build checks the app itself:
+
+- the URL is on this machine (`localhost`, `127.0.0.1` or `[::1]`);
+- exactly one process is listening on its port;
+- that process started after HEAD last moved in the worktree (a commit, checkout or merge there);
+- every one of the ticket's results started after that process did, so the app wasn't restarted or replaced between the run and the build.
+
+So restart the app after every commit, then run the ticket's cases, then build. What the build can't check: that the cases ran against this URL (the results don't record it), and that the process runs this worktree's code rather than another checkout's or an old build's. The message names the process and its pid, so a proxy in front of the app (Docker's, say) is recognisable. Requests, screenshots and checks by hand carry no time, so they aren't checked against the app.
+
 The build refuses, writing nothing and listing every problem, when:
 
 - the worktree has uncommitted changes (gitignored output, such as `acceptance/.results/`, doesn't count): commit your `acceptance/` changes first;
+- `--app-url` is missing; it isn't on this machine; nothing, or more than one process, is listening on its port; that process started before HEAD last moved, or before one of the ticket's results started; or it is `none` while the ticket has acceptance results;
 - an acceptance result for the ticket didn't run at HEAD, ran with uncommitted changes, or is for a spec that isn't in HEAD: re-run the ticket's cases after committing;
 - a test behind a `PASS` failed (even after the step that names the item), or one of its attempts failed and a retry passed;
 - a step names an item id the draft doesn't have;
