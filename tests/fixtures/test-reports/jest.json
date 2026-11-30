@@ -1,0 +1,193 @@
+{
+  "numFailedTestSuites": 2,
+  "numFailedTests": 3,
+  "numPassedTestSuites": 0,
+  "numPassedTests": 1,
+  "numPendingTestSuites": 0,
+  "numPendingTests": 1,
+  "numRuntimeErrorTestSuites": 1,
+  "numTodoTests": 1,
+  "numTotalTestSuites": 2,
+  "numTotalTests": 6,
+  "openHandles": [],
+  "startTime": 1764511509000,
+  "success": false,
+  "wasInterrupted": false,
+  "testResults": [
+    {
+      "name": "/home/dev/shop/src/refunds.test.js",
+      "status": "failed",
+      "message": "",
+      "summary": "",
+      "startTime": 1764511509100,
+      "endTime": 1764511509300,
+      "assertionResults": [
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "leaves the rest refundable",
+          "fullName": "refunds leaves the rest refundable",
+          "status": "passed",
+          "duration": 3,
+          "failureDetails": [],
+          "failureMessages": [],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 1,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds", "limits"],
+          "title": "refuses more than was paid",
+          "fullName": "refunds limits refuses more than was paid",
+          "status": "failed",
+          "duration": 4,
+          "failureDetails": [
+            {
+              "matcherResult": {
+                "actual": 5000,
+                "expected": 3000,
+                "message": "expect(received).toBe(expected) // Object.is equality\n\nExpected: 3000\nReceived: 5000",
+                "name": "toBe",
+                "pass": false
+              }
+            }
+          ],
+          "failureMessages": [
+            "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m3000\u001b[39m\nReceived: \u001b[31m5000\u001b[39m\n    at Object.toBe (/home/dev/shop/src/refunds.test.js:14:30)\n    at Promise.then.completed (/home/dev/shop/node_modules/jest-circus/build/utils.js:298:28)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "can be cancelled",
+          "fullName": "refunds can be cancelled",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{}],
+          "failureMessages": [
+            "TypeError: store.cancel is not a function\n    at Object.cancel (/home/dev/shop/src/refunds.test.js:22:11)\n    at Promise.then.completed (/home/dev/shop/node_modules/jest-circus/build/utils.js:298:28)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "rounds to the penny",
+          "fullName": "refunds rounds to the penny",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [
+            { "generatedMessage": true, "code": "ERR_ASSERTION", "actual": 1250, "expected": 1251, "operator": "strictEqual" }
+          ],
+          "failureMessages": [
+            "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n1250 !== 1251\n\n    at Object.equal (/home/dev/shop/src/refunds.test.js:30:12)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "emails a receipt",
+          "fullName": "refunds emails a receipt",
+          "status": "pending",
+          "duration": null,
+          "failureDetails": [],
+          "failureMessages": [],
+          "invocations": 0,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refunds to a gift card",
+          "fullName": "refunds refunds to a gift card",
+          "status": "todo",
+          "duration": null,
+          "failureDetails": [],
+          "failureMessages": [],
+          "invocations": 0,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (toThrow, a pattern)",
+          "fullName": "refunds refuses more than the total (toThrow, a pattern)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "matcherResult": { "message": "expect(received).toThrow(expected)", "pass": false } }],
+          "failureMessages": [
+            "Error: expect(received).toThrow(expected)\n\nExpected pattern: /Insufficient/\nReceived message:   \"cart.refund is not a function\"\n\n      42 |   expect(() => cart.refund(10)).toThrow(/Insufficient/);\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:42:33)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (toThrow, a class)",
+          "fullName": "refunds refuses more than the total (toThrow, a class)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "matcherResult": { "message": "expect(received).toThrow(expected)", "pass": false } }],
+          "failureMessages": [
+            "Error: expect(received).toThrow(expected)\n\nExpected constructor: InsufficientFunds\nReceived constructor: SyntaxError\n\nReceived message: \"Unexpected token 'u', \\\"undefined\\\" is not valid JSON\"\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:47:33)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (assert.throws)",
+          "fullName": "refunds refuses more than the total (assert.throws)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "generatedMessage": false, "code": "ERR_ASSERTION", "operator": "throws" }],
+          "failureMessages": [
+            "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /Insufficient/. Input:\n\n'SyntaxError: Unexpected end of JSON input'\n\n    at Object.throws (/home/dev/shop/src/refunds.test.js:52:12)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        },
+        {
+          "ancestorTitles": ["refunds"],
+          "title": "refuses more than the total (no check on the base)",
+          "fullName": "refunds refuses more than the total (no check on the base)",
+          "status": "failed",
+          "duration": 1,
+          "failureDetails": [{ "matcherResult": { "message": "expect(received).toThrow()", "pass": false } }],
+          "failureMessages": [
+            "Error: expect(received).toThrow()\n\nReceived function did not throw\n    at Object.toThrow (/home/dev/shop/src/refunds.test.js:57:33)"
+          ],
+          "invocations": 1,
+          "location": null,
+          "numPassingAsserts": 0,
+          "retryReasons": []
+        }
+      ]
+    },
+    {
+      "name": "/home/dev/shop/src/receipts.test.js",
+      "status": "failed",
+      "message": "  \u001b[1m● \u001b[22mTest suite failed to run\n\n    Cannot find module '../src/receipts' from 'src/receipts.test.js'\n\n    \u001b[0m \u001b[90m 1 |\u001b[39m \u001b[36mimport\u001b[39m { receipt } \u001b[36mfrom\u001b[39m \u001b[32m'../src/receipts'\u001b[39m\u001b[33m;\u001b[39m\n\n      at Resolver._throwModNotFoundError (node_modules/jest-resolve/build/resolver.js:427:11)",
+      "summary": "",
+      "startTime": 1764511509100,
+      "endTime": 1764511509200,
+      "assertionResults": []
+    }
+  ]
+}
