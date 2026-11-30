@@ -273,6 +273,14 @@ async function stopApp(app) {
     await gone;
   }
 }
+// Removes a link (a junction on Windows) without touching what it points at.
+function unlinkJunction(link) {
+  try {
+    fs.unlinkSync(link);
+  } catch (e) {
+    if (e.code !== "ENOENT") fs.rmdirSync(link);
+  }
+}
 // Whether something still listens on `port`.
 const listening = (port) =>
   new Promise((resolve) => {
@@ -334,8 +342,12 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
   after(async () => {
     await Promise.all([stopApp(branchApp), stopApp(baseApp)]);
     for (const app of [branchApp, baseApp]) if (app) assert.equal(await listening(app.port), false, `port ${app.port} is still in use`);
-    spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: repo });
+    // The link to the shared Playwright install goes first, on its own:
+    // `git worktree remove --force` on Windows follows a junction and
+    // empties the folder it points at.
+    unlinkJunction(path.join(wt, "node_modules"));
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+    assert.ok(fs.existsSync(path.join(pw.nodeModules, "@playwright", "test", "package.json")), "the shared Playwright install was damaged");
   });
 
   const lib = () => JSON.parse(run.stdout);
