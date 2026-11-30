@@ -3,8 +3,9 @@
 // nothing in the main checkout. The verifier guard only sees the file tools;
 // Bash and PowerShell can write anything (`sed -i`, `git checkout -- src`,
 // `npm i`), so this gate checks the result instead (see scope.mjs): every
-// path changed since the verifier started, in its worktree and in the main
-// checkout.
+// path changed since the verifier started in its worktree, and the
+// uncommitted files in the main checkout (whose commits move on with every
+// merged PR the orchestrator pulls, and aren't the verifier's).
 //
 // Which worktree: the verifier ends its report with `WORKTREE: <path>`, the
 // ticket worktree it checked (read like the implementer's: its final message
@@ -16,7 +17,9 @@
 //   - a path it changed from a clean state: sent back with how to put it
 //     back, at most maxVerifyBounces times (the implementer's verify budget);
 //   - a path that already had uncommitted changes when it started (maybe not
-//     its doing), no start record (can't tell), or the budget used up: it may
+//     its doing), anything in the main checkout (shared with the orchestrator
+//     and the owner: never the agent's to undo), no start record (can't
+//     tell), or the budget used up: it may
 //     stop, loudly (stop-gate.mjs's warnLoudly: the scope warnings file in the
 //     notes folder, read by the orchestrator, and a message to the user).
 //
@@ -146,14 +149,21 @@ function gate() {
     notesDir: config.notesDir,
     checks: [
       { dir, allowed: inAcceptance },
-      { dir: main, allowed: () => false },
+      { dir: main, allowed: () => false, uncommittedOnly: true },
     ],
   });
   const where = (f) => `${f.path}${samePath(f.dir, main) ? " (main checkout)" : ""}`;
-  const mine = findings.filter((f) => f.before === "clean");
-  const unsure = findings.filter((f) => f.before !== "clean");
+  // The main checkout is shared with the orchestrator and the owner: what
+  // changed there is never the verifier's to undo, only to report (loudly).
+  const inMain = findings.filter((f) => samePath(f.dir, main));
+  const mine = findings.filter((f) => f.before === "clean" && !samePath(f.dir, main));
+  const unsure = findings.filter((f) => f.before !== "clean" && !samePath(f.dir, main));
   const warnings = [];
   if (!recorded) warnings.push("no start record (SubagentStart didn't record one), so commits weren't checked and uncommitted files couldn't be told apart");
+  if (inMain.length)
+    warnings.push(
+      `uncommitted changes in the main checkout appeared or changed during the run (the verifier changes nothing there; whose they are needs checking, and nobody was told to undo them): ${inMain.map((f) => f.path).join(", ")}`,
+    );
   if (unsure.length)
     warnings.push(
       `changed during the run, but ${recorded ? "they already had uncommitted changes when it started, so they may not be its doing" : "whose they are is unknown"}: ${unsure.map(where).join(", ")}`,
@@ -163,14 +173,14 @@ function gate() {
     const byDir = {};
     for (const f of mine) (byDir[f.dir] ??= []).push(f.path);
     const undo = Object.entries(byDir)
-      .map(([d, ps]) => `in ${d}: ${ps.join(", ")}. Put ${ps.length > 1 ? "them" : "it"} back as at your start (\`git -C ${d} checkout ${heads[d]} -- <path>\`, or remove a file you created)`)
+      .map(([d, ps]) => `in ${d}: ${ps.join(", ")}. Put ${ps.length > 1 ? "them" : "it"} back as at your start (\`git -C '${d}' checkout ${heads[d]} -- '<path>'\`, or remove a file you created)`)
       .join("; ");
-    const leave = unsure.length
-      ? ` These already had uncommitted changes before you started, so don't touch them; say in your report that they changed: ${unsure.map(where).join(", ")}.`
+    const leave = unsure.length || inMain.length
+      ? ` These you must not touch (they had uncommitted changes before you started, or they're in the main checkout); say in your report that they changed: ${[...unsure, ...inMain].map(where).join(", ")}.`
       : "";
     bounce(
       `You changed files you mustn't ({n}): the verifier changes nothing but ${ACCEPTANCE_DIR}/ in its ticket worktree, and nothing in the main checkout, by any tool. ${undo}.${leave} If the app needs a change for a check to pass, that's a FAIL for your report, not a fix. ${KEEP_LINE}`,
-      `changed from a clean state: ${mine.map(where).join(", ")}${unsure.length ? `; ${warnings.at(-1)}` : ""}`,
+      [`changed from a clean state: ${mine.map(where).join(", ")}`, ...warnings].join("; "),
     );
   }
   if (warnings.length) stop(warnings);

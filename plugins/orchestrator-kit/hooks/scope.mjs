@@ -66,13 +66,16 @@ export function checkoutState(dir) {
   const out = run(dir, ["-c", "core.quotepath=off", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]);
   const tokens = out.split("\0").filter(Boolean);
   const dirty = {};
+  // With --untracked-files=all, a folder shows only when it's another repo
+  // nested here. A registered worktree of this repo (a ticket worktree in the
+  // main checkout, where worktreesDir isn't ignored) isn't this checkout's
+  // files; any other nested repo (`git init src/hide`) is a change like any.
+  let linked = null;
+  const isWorktree = (abs) => (linked ??= worktrees(dir)).some((w) => samePath(w, abs));
   for (let i = 0; i < tokens.length; i++) {
     const code = tokens[i].slice(0, 2);
     const rel = tokens[i].slice(3);
-    // With --untracked-files=all, a folder shows only when it's another
-    // repo or a worktree nested here (a ticket worktree in the main checkout,
-    // where worktreesDir isn't ignored): not this checkout's files.
-    if (rel.endsWith("/")) continue;
+    if (code === "??" && rel.endsWith("/") && isWorktree(path.join(dir, rel))) continue;
     dirty[rel] = hashOf(path.join(dir, rel));
     if (code[0] === "R" || code[0] === "C") {
       const from = tokens[++i];
@@ -175,12 +178,18 @@ export function startOf(root, agentId) {
 //       //         "unknown" (no record for that checkout: can't tell)
 //     evidence: [files changed],
 //     heads: { dir: HEAD at the start, or null } }
+//
+// A check with `uncommittedOnly` (the main checkout, when it isn't the agent's
+// own folder) judges only uncommitted files: agents can't commit there (the
+// command guard blocks commits on a protected branch), but the orchestrator
+// pulls merged PRs into it while agents work, and those commits aren't theirs.
 export function judge({ root, agentId, main, notesDir, checks, evidenceRuns }) {
   const record = startOf(root, agentId);
   const findings = [];
   const heads = {};
-  for (const { dir, allowed } of checks) {
-    const start = record?.checkouts?.find((c) => samePath(c.dir, dir));
+  for (const { dir, allowed, uncommittedOnly } of checks) {
+    let start = record?.checkouts?.find((c) => samePath(c.dir, dir));
+    if (start && uncommittedOnly) start = { ...start, head: checkoutState(dir).head };
     heads[dir] = start?.head ?? null;
     for (const p of changedSince(dir, start).paths)
       if (!allowed(p)) findings.push({ dir, path: p, before: !start ? "unknown" : Object.hasOwn(start.dirty, p) ? "dirty" : "clean" });
@@ -213,7 +222,9 @@ export function settle(root, agentId, dir) {
       const entry = rec.checkouts?.find((c) => samePath(c.dir, dir));
       if (!entry) continue;
       Object.assign(entry, now);
-      fs.writeFileSync(file, JSON.stringify(rec));
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(rec));
+      fs.renameSync(tmp, file);
     } catch {}
   }
 }

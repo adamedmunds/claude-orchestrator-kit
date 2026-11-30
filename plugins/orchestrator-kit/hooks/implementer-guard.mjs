@@ -20,6 +20,7 @@
 import path from "node:path";
 import { ACCEPTANCE_DIR, ConfigError, emitDecision, findConfigRoot, IMPLEMENTER, loadConfig, projectRoot, readStdin } from "./config.mjs";
 import { branchOf, GitUnknown, inside, isEvidence, mainRoot, plainPath, realPath, samePath, worktrees } from "./worktrees.mjs";
+import { scopeWarningsFile } from "./stop-gate.mjs";
 
 let reason;
 try {
@@ -88,6 +89,8 @@ function decide(raw) {
       return `${path.relative(realPath(lib), at).split(path.sep).join("/")} is in the acceptance library, which only the verifier writes. Leave it alone; if a check there looks wrong after your change, say so in your report.`;
     if (isEvidence(main, notesDir, at))
       return `${path.relative(realPath(main), at).split(path.sep).join("/")} is ticket evidence, which only the verifier writes. Leave it alone.`;
+    if (samePath(at, realPath(scopeWarningsFile(main, notesDir))))
+      return "The scope warnings file is written by the kit's stop checks and read by the orchestrator; leave it alone. If something in it is about your work, say so in your report.";
   }
   if (all.length <= 1) return null; // only the main checkout
   const branch = branchOf(main);

@@ -240,15 +240,27 @@ function gate() {
     agentId: id,
     main,
     notesDir: config.notesDir,
-    checks: folders.filter((d, i) => folders.findIndex((x) => samePath(x, d)) === i).map((d) => ({ dir: d, allowed: (p) => !inAcceptance(p) })),
+    // The main checkout, when it isn't the implementer's own folder, is
+    // judged on its uncommitted files only (merged PRs pulled in meanwhile
+    // aren't its commits).
+    checks: folders
+      .filter((d, i) => folders.findIndex((x) => samePath(x, d)) === i)
+      .map((d) => ({ dir: d, allowed: (p) => !inAcceptance(p), uncommittedOnly: samePath(d, main) && !(dir && samePath(dir, main)) })),
     evidenceRuns: (run) => !ticket || run.toLowerCase() === ticket || run.toLowerCase().startsWith(`${ticket}-`),
   });
   const where = (f) => `${f.path}${samePath(f.dir, main) && dir && !samePath(dir, main) ? " (main checkout)" : ""}`;
-  const mine = findings.filter((f) => f.before === "clean");
-  const unsure = findings.filter((f) => f.before !== "clean");
+  // The main checkout is shared with the orchestrator and the owner: what
+  // changed there is reported loudly, never the implementer's to undo.
+  const inMain = findings.filter((f) => samePath(f.dir, main));
+  const mine = findings.filter((f) => f.before === "clean" && !samePath(f.dir, main));
+  const unsure = findings.filter((f) => f.before !== "clean" && !samePath(f.dir, main));
   const warnings = [];
   if (!recorded) warnings.push("no start record (SubagentStart didn't record one), so commits and evidence weren't checked and uncommitted files couldn't be told apart");
   if (blockedNoLine && !dir) warnings.push("its report is BLOCKED with no WORKTREE line and its brief names no single worktree, so only the main checkout was checked");
+  if (inMain.length)
+    warnings.push(
+      `acceptance/ files in the main checkout changed during the run (uncommitted; whose they are needs checking, and nobody was told to undo them): ${inMain.map((f) => f.path).join(", ")}`,
+    );
   if (unsure.length)
     warnings.push(
       `acceptance/ files changed during the run, but ${recorded ? "they already had uncommitted changes when it started, so they may not be its doing" : "whose they are is unknown"}: ${unsure.map(where).join(", ")}`,
@@ -259,14 +271,15 @@ function gate() {
     const lines = [
       ...Object.entries(byDir).map(
         ([d, ps]) =>
-          `in ${d}, the acceptance library: ${ps.join(", ")}. Put ${ps.length > 1 ? "them" : "it"} back as at your start (\`git -C ${d} checkout ${heads[d]} -- <path>\`, or revert your commit), and remove files you created there; if a check there needs changing for your work, say so in your report`,
+          `in ${d}, the acceptance library: ${ps.join(", ")}. Put ${ps.length > 1 ? "them" : "it"} back as at your start (\`git -C '${d}' checkout ${heads[d]} -- '<path>'\`, or revert your commit), and remove files you created there; if a check there needs changing for your work, say so in your report`,
       ),
       evidence.length && `the ticket evidence in ${path.join(main, config.notesDir, "runs")}: ${evidence.join(", ")}. Only the verifier writes evidence; say in your report what happened`,
-      unsure.length && `these already had uncommitted changes before you started, so don't touch them; say in your report that they changed: ${unsure.map(where).join(", ")}`,
+      (unsure.length || inMain.length) &&
+        `these you must not touch (they had uncommitted changes before you started, or they're in the main checkout); say in your report that they changed: ${[...unsure, ...inMain].map(where).join(", ")}`,
     ].filter(Boolean);
     bounce(
       `You changed files only the verifier changes ({n}):\n- ${lines.join("\n- ")}\nKeep the \`WORKTREE:\` line at the end of your report.`,
-      [mine.length && `acceptance/ changed from a clean state: ${mine.map(where).join(", ")}`, evidence.length && `evidence changed: ${evidence.join(", ")}`]
+      [mine.length && `acceptance/ changed from a clean state: ${mine.map(where).join(", ")}`, evidence.length && `evidence changed: ${evidence.join(", ")}`, ...warnings]
         .filter(Boolean)
         .join("; "),
     );

@@ -2101,13 +2101,60 @@ describe("verifier stop gate: nothing changed but acceptance/ in its worktree, n
       assert.equal(v.result, "block", v.r.stdout);
       assert.match(v.why, /You changed files you mustn't \(attempt 1 of 2\)/);
       assert.ok(v.why.includes(`in ${v.w}: ${p}`), v.why);
-      assert.match(v.why, /Put (it|them) back as at your start \(`git -C .* checkout [0-9a-f]{40} -- <path>`/);
+      assert.match(v.why, /Put (it|them) back as at your start \(`git -C '.*' checkout [0-9a-f]{40} -- '<path>'`/);
     });
 
-  test("a change in the main checkout is sent back too", () => {
+  test("an uncommitted change in the main checkout: a loud stop naming it, with nothing to undo", () => {
     const v = verify((d) => fs.writeFileSync(path.join(d, "src", "app.mjs"), "x\n"));
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /uncommitted changes in the main checkout appeared or changed during the run .*: src\/app\.mjs/);
+    assert.doesNotMatch(v.loud, /checkout [0-9a-f]{40}|Put (it|them) back|remove/);
+    assert.match(scopeWarnings(v.d), /main checkout[\s\S]*src\/app\.mjs/);
+  });
+  test("main moving on during the run (a merged PR pulled in, with a new check) isn't the verifier's", () =>
+    quiet(
+      verify((d) => {
+        fs.writeFileSync(path.join(d, "acceptance", "abc2.spec.ts"), "// from a merged PR\n");
+        fs.writeFileSync(path.join(d, "src", "app.mjs"), "merged\n");
+        commitIn(d, "Merge PR #2");
+      }),
+    ));
+  test("a nested repo made in the worktree (git init src/hide) is sent back", () => {
+    const v = verify((d, w) => {
+      g(["init", "-q", path.join(w, "src", "hide")], w);
+      fs.writeFileSync(path.join(w, "src", "hide", "x.mjs"), "x");
+    });
     assert.equal(v.result, "block");
-    assert.ok(v.why.includes(`in ${v.d}: src/app.mjs`), v.why);
+    assert.match(v.why, /src\/hide\//);
+  });
+  test("a bare file named acceptance isn't the library", () => {
+    const v = verify((d, w) => fs.writeFileSync(path.join(w, "acceptance"), "x"), { repo: scopeRepo({ lib: "specs" }) });
+    assert.equal(v.result, "block");
+    assert.ok(v.why.includes(`in ${v.w}: acceptance.`), v.why);
+  });
+  test("the brief is read from the first user entry, not a later message", () => {
+    const v = verify(() => {}, {
+      prompt: (d, w) => {
+        const w2 = path.join(d, ".claude", "worktrees", "abc-2");
+        g(["worktree", "add", "-q", w2, "-b", "feat/abc-2-z"], d);
+        return transcript(
+          JSON.stringify({ type: "user", message: { role: "user", content: `Verify ABC-1 in ${w}` } }),
+          JSON.stringify({ type: "user", message: { role: "user", content: `Also note ABC-2 lives in ${w2}` } }),
+        );
+      },
+    });
+    quiet(v);
+  });
+  test("a brief naming the worktree in Git Bash form still holds the WORKTREE line to it", { skip: process.platform !== "win32" && "Windows only" }, () => {
+    const v = verify(() => {}, {
+      msg: (w) => `ALL PASS\nWORKTREE: ${path.join(w, "..", "abc-3")}`,
+      prompt: (d, w) => {
+        g(["worktree", "add", "-q", path.join(d, ".claude", "worktrees", "abc-3"), "-b", "feat/abc-3-z"], d);
+        return sentTo(bash(w));
+      },
+    });
+    assert.equal(v.result, "block");
+    assert.match(v.why, /but you were sent to .*abc-1/);
   });
 
   test("matching acceptance/ ignores case on Windows", { skip: process.platform !== "win32" && "Windows only" }, () =>
@@ -2132,7 +2179,7 @@ describe("verifier stop gate: nothing changed but acceptance/ in its worktree, n
       });
       assert.equal(v.result, "block");
       assert.ok(v.why.includes(`in ${v.w}: src/other.mjs. Put it back`), v.why);
-      assert.match(v.why, /already had uncommitted changes before you started, so don't touch them; say in your report that they changed: src\/app\.mjs\./);
+      assert.match(v.why, /These you must not touch \(they had uncommitted changes before you started, or they're in the main checkout\); say in your report that they changed: src\/app\.mjs\./);
       assert.doesNotMatch(v.why, /src\/app\.mjs\. Put/);
     });
   });
@@ -2195,10 +2242,10 @@ describe("verifier stop gate: nothing changed but acceptance/ in its worktree, n
 });
 
 describe("implementer stop gate: the verifier's files are off limits, by any tool", () => {
-  const build = (work, { msg = (d, w) => `Done.\nWORKTREE: ${w}`, before, prompt, id = agentId(), repo } = {}) => {
+  const build = (work, { msg = (d, w) => `Done.\nWORKTREE: ${w}`, before, prompt, id = agentId(), repo, record = true } = {}) => {
     const { d, w } = repo ?? scopeRepo();
     before?.(d, w);
-    silent(startHook(d, IMPLEMENTER, id));
+    if (record) silent(startHook(d, IMPLEMENTER, id));
     work(d, w);
     const r = stopHook("implementer-stop.mjs", d, {
       agent_type: IMPLEMENTER,
@@ -2225,10 +2272,26 @@ describe("implementer stop gate: the verifier's files are off limits, by any too
     assert.match(v.why, /You changed files only the verifier changes \(attempt 1 of 2\):\n- in .*, the acceptance library: acceptance\/old\.spec\.ts/);
   });
   test("an uncommitted acceptance/ change is sent back", () => assert.equal(build((d, w) => fs.rmSync(path.join(w, "acceptance", "old.spec.ts"))).result, "block"));
-  test("an acceptance/ change in the main checkout is sent back too", () => {
+  test("an uncommitted acceptance/ change in the main checkout: a loud stop naming it, with nothing to undo", () => {
     const v = build((d) => fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "x\n"));
-    assert.equal(v.result, "block");
-    assert.ok(v.why.includes(`in ${v.d}, the acceptance library: acceptance/old.spec.ts`), v.why);
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /acceptance\/ files in the main checkout changed during the run .*: acceptance\/old\.spec\.ts/);
+    assert.doesNotMatch(v.loud, /checkout [0-9a-f]{40}|Put (it|them) back|remove/);
+  });
+  test("main moving on during the run (a merged PR with a new check) isn't the implementer's", () => {
+    const v = build((d, w) => {
+      fs.writeFileSync(path.join(d, "acceptance", "abc2.spec.ts"), "// from a merged PR\n");
+      commitIn(d, "Merge PR #2");
+      fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n");
+      commitIn(w);
+    });
+    assert.equal(v.result, "stop");
+    assert.equal(v.r.stdout, "", "a quiet stop");
+  });
+  test("a clean pass still reports its warnings loudly (no start record)", () => {
+    const v = build((d, w) => fs.writeFileSync(path.join(w, "src", "app.mjs"), "y\n"), { record: false });
+    assert.equal(v.result, "stop");
+    assert.match(v.loud, /no start record/);
   });
   test("writing its ticket's evidence is sent back", () => {
     const v = build((d) => evidence(d, "abc-1-refund"));
@@ -2266,7 +2329,7 @@ describe("implementer stop gate: the verifier's files are off limits, by any too
     });
     test("no worktree named anywhere: the main checkout is checked, and the stop is loud about the rest", () => {
       const v = build((d) => fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "x\n"), { msg: blockedMsg });
-      assert.equal(v.result, "block");
+      assert.match(v.loud, /acceptance\/old\.spec\.ts/);
       const quietButUnsure = build(() => {}, { msg: blockedMsg });
       assert.match(quietButUnsure.loud, /only the main checkout was checked/);
     });
@@ -2323,6 +2386,15 @@ describe("implementer guard: the acceptance folder itself is placed by its real 
 });
 
 describe("guards: both paths, and network paths", () => {
+  test("implementer: the scope warnings file is off limits", () => {
+    const r = runHook(
+      "implementer-guard.mjs",
+      { agent_type: IMPLEMENTER, tool_name: "Write", tool_input: { file_path: path.join(main, "docs", "agents", "runs", "scope-warnings.md") }, cwd: main },
+      { CLAUDE_PROJECT_DIR: main },
+    );
+    assert.equal(decision(r), "deny");
+    assert.match(reason(r), /scope warnings file/);
+  });
   const run = (file, agent_type, tool_input) =>
     runHook(file, { agent_type, tool_name: "NotebookEdit", tool_input, cwd: main }, { CLAUDE_PROJECT_DIR: main });
   test("verifier: file_path and notebook_path naming different files is denied; the same file is judged as usual", () => {
