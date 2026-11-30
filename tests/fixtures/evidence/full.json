@@ -1,0 +1,267 @@
+{
+  "format": 1,
+  "ticket": "SAMPLE-12",
+  "title": "Refund reason on the refund form",
+  "branch": "sample-12-refund-reason",
+  "base": "main",
+  "commit": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+  "generatedAt": "2026-11-30T14:05:09Z",
+  "pr": null,
+  "pageUrl": null,
+  "summary": {
+    "what": "The refund form asks for a reason, and each issued refund shows it.",
+    "why": "Support staff couldn't tell why a refund was made without asking the person who made it.",
+    "scope": "The refund form, the refunds API and the list of issued refunds.",
+    "outOfScope": "Editing the reason of a refund already issued.",
+    "tradeoffs": "The reason is free text, not a fixed list, until support agree the list."
+  },
+  "releaseNotes": "Refunds now record a reason, shown in the list of issued refunds.",
+  "checklist": [
+    {
+      "id": "AC1",
+      "text": "Refunding 12.50 with the reason \"Damaged item\" shows \"12.50 - Damaged item\" in the list of issued refunds",
+      "kind": "web",
+      "status": "PASS",
+      "checkedAt": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+      "note": "Typed 12.50 and the reason, pressed Refund; the list showed the new line.",
+      "evidence": [
+        {
+          "type": "acceptance",
+          "spec": "acceptance/refunds/refund-reason.spec.ts",
+          "test": "a refund records its reason",
+          "titlePath": [
+            "refunds/refund-reason.spec.ts",
+            "a refund records its reason"
+          ],
+          "step": "AC 1: the reason shows in the list of issued refunds",
+          "status": "passed",
+          "video": "videos/refund-reason.webm",
+          "startMs": 1200,
+          "endMs": 4350,
+          "results": "results/refund-reason.json"
+        },
+        {
+          "type": "screenshot",
+          "path": "screenshots/ac1-list.png",
+          "caption": "The list after the refund",
+          "takenAt": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2"
+        }
+      ]
+    },
+    {
+      "id": "AC2",
+      "text": "Pressing Refund with no reason shows \"Enter a reason\" and issues nothing",
+      "kind": "web",
+      "status": "PASS",
+      "checkedAt": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+      "evidence": [
+        {
+          "type": "acceptance",
+          "spec": "acceptance/refunds/refund-reason.spec.ts",
+          "test": "a refund records its reason",
+          "titlePath": [
+            "refunds/refund-reason.spec.ts",
+            "a refund records its reason"
+          ],
+          "step": "AC 2: no reason, no refund",
+          "status": "passed",
+          "video": "videos/refund-reason.webm",
+          "startMs": 4400,
+          "endMs": 6900
+        }
+      ]
+    },
+    {
+      "id": "AC3",
+      "text": "POST /api/refunds with { \"amount\": \"5\" } and no reason answers 400 { \"error\": \"Enter a reason\" }",
+      "kind": "api",
+      "status": "PASS",
+      "checkedAt": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+      "evidence": [
+        {
+          "type": "acceptance",
+          "spec": "acceptance/refunds/refund-api.spec.ts",
+          "test": "the API asks for a reason",
+          "titlePath": [
+            "refunds/refund-api.spec.ts",
+            "the API asks for a reason"
+          ],
+          "step": "AC 3: no reason answers 400",
+          "status": "passed",
+          "video": null,
+          "startMs": 0,
+          "endMs": 85
+        },
+        {
+          "type": "request",
+          "method": "POST",
+          "url": "http://localhost:3101/api/refunds",
+          "status": 400,
+          "request": "{\"amount\":\"5\"}",
+          "response": "{\"error\":\"Enter a reason\"}",
+          "takenAt": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2"
+        }
+      ]
+    },
+    {
+      "id": "AC4",
+      "text": "A reason longer than 200 characters is refused with \"Keep the reason under 200 characters\"",
+      "kind": "unit",
+      "status": "PASS",
+      "checkedAt": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+      "evidence": [
+        {
+          "type": "test",
+          "file": "test/refunds.test.mjs",
+          "name": "refuses a reason over 200 characters"
+        }
+      ]
+    },
+    {
+      "id": "AC5",
+      "text": "Support agree the wording \"Enter a reason\"",
+      "kind": "owner",
+      "status": "OWNER CONFIRMED",
+      "checkedAt": null,
+      "evidence": [],
+      "owner": {
+        "note": "Checked with support, wording is fine.",
+        "confirmedAt": "aa11bb22cc33dd44ee55ff660011223344556677",
+        "confirmedOn": "2026-11-30T13:40:00Z"
+      }
+    }
+  ],
+  "changedCases": {
+    "commit": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+    "baseCommit": "0123456789abcdef0123456789abcdef01234567",
+    "flagged": [
+      {
+        "file": "acceptance/refunds/refund.spec.ts",
+        "test": "issue a refund",
+        "change": "assertion-changed",
+        "old": "await expect(page.getByRole('list', { name: 'Issued refunds' })).toContainText('12.50');",
+        "new": "await expect(page.getByRole('list', { name: 'Issued refunds' })).toContainText('12.50 - Test reason');",
+        "reason": "AC 1 adds the reason to each line of the list."
+      }
+    ],
+    "maintenance": [
+      {
+        "file": "acceptance/refunds/refund.spec.ts",
+        "test": "issue a refund",
+        "summary": "fills the new Reason field before pressing Refund"
+      }
+    ]
+  },
+  "testsFailBefore": {
+    "commit": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+    "baseCommit": "0123456789abcdef0123456789abcdef01234567",
+    "command": "node --test --test-reporter=<kit reporter> <file>",
+    "tests": [
+      {
+        "file": "test/refunds.test.mjs",
+        "name": "refuses a reason over 200 characters",
+        "bucket": "failed-on-base",
+        "excerpt": "Expected values to be strictly equal: undefined !== 'Keep the reason under 200 characters'"
+      },
+      {
+        "file": "test/refunds.test.mjs",
+        "name": "the store keeps each refund's reason",
+        "bucket": "failed-on-base",
+        "excerpt": "expected { id: 1, amount: '1.00', status: 'issued' } to have reason 'Damaged item'"
+      },
+      {
+        "file": "test/refunds.test.mjs",
+        "name": "formats pence",
+        "bucket": "passed-on-base",
+        "excerpt": ""
+      }
+    ]
+  },
+  "library": {
+    "commit": "3f9c2a7b1d4e5f60718293a4b5c6d7e8f9a0b1c2",
+    "baseCommit": "0123456789abcdef0123456789abcdef01234567",
+    "ranAt": "2026-11-30T14:01:30Z",
+    "total": 6,
+    "passed": 5,
+    "failed": 1,
+    "ticketFailed": 0,
+    "brokeIt": [],
+    "alreadyBroken": [],
+    "unreliable": [
+      {
+        "file": "acceptance/health/health.spec.ts",
+        "test": "the page loads within a second",
+        "branch": {
+          "passed": 2,
+          "runs": 3
+        },
+        "base": {
+          "passed": 2,
+          "runs": 3
+        },
+        "fixTicket": null
+      }
+    ],
+    "setAside": 1
+  },
+  "decisions": [
+    {
+      "ts": "2026-11-30T12:10:00Z",
+      "phase": "plan",
+      "decision": "Kept the reason check in src/refunds.mjs next to parseAmount",
+      "why": "One module owns what a refund needs; no second caller yet",
+      "principle": "subtract-before-you-add",
+      "evidence": "src/refunds.mjs:7",
+      "result": "accepted"
+    }
+  ],
+  "review": {
+    "rounds": 2,
+    "fixed": [
+      {
+        "severity": "yellow",
+        "summary": "A reason of only spaces was accepted",
+        "principle": "prove-it-works"
+      }
+    ],
+    "notes": [
+      "The 200-character limit is in two places (API and page)"
+    ]
+  },
+  "risk": [
+    {
+      "risk": "Old refunds have no reason; the list shows them without one",
+      "confidence": 4,
+      "evidence": "Ran the list with a refund made before the change"
+    },
+    {
+      "risk": "Clients posting refunds without a reason now get 400",
+      "confidence": 2,
+      "evidence": "src/app.mjs:39"
+    }
+  ],
+  "howItWorks": {
+    "title": "How a refund's reason travels",
+    "steps": [
+      {
+        "caption": "The form sends the reason with the amount",
+        "image": "how/1-form.svg",
+        "text": ""
+      },
+      {
+        "caption": "The API checks it and the store keeps it",
+        "image": null,
+        "text": "parseReason refuses empty and over-long reasons before anything is stored."
+      }
+    ]
+  },
+  "followUps": [
+    {
+      "title": "Fix the flaky 'page loads within a second' check",
+      "kind": "fix",
+      "status": "draft",
+      "key": null,
+      "url": null
+    }
+  ]
+}
