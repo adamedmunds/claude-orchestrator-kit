@@ -483,7 +483,19 @@ describe("prove-tests: node_modules", () => {
     const elsewhere = runScript("prove-tests.mjs", ["--worktree", dir, "--base", "main", "--runner", "node-test"], dir, { TEMP: tmp, TMP: tmp, TMPDIR: tmp });
     assert.equal(elsewhere.status, 0, elsewhere.stderr);
     assert.ok(temporary().length === 1, "another machine's worktree was swept");
-    fs.writeFileSync(ownerFile, JSON.stringify(owner));
+    // Windows reuses process ids quickly; under a busy parallel run the killed
+    // run's id can already belong to another process, and the sweep then
+    // (rightly) leaves the worktree for that "still running" owner. Only in
+    // that case, name an id that can't be alive, so this test checks the
+    // clean-up rather than the machine's pid reuse.
+    let reused = false;
+    try {
+      process.kill(owner.pid, 0);
+      reused = true;
+    } catch (e) {
+      reused = e.code === "EPERM";
+    }
+    fs.writeFileSync(ownerFile, JSON.stringify(reused ? { ...owner, pid: 0 } : owner));
 
     const next = runScript("prove-tests.mjs", ["--worktree", dir, "--base", "main", "--runner", "node-test"], dir, { TEMP: tmp, TMP: tmp, TMPDIR: tmp });
     assert.equal(next.status, 0, next.stderr);
