@@ -27,12 +27,18 @@
 // the test's output folder (acceptance/.results/test-output/<test>/):
 //   { title, titlePath, file, tags, status, error?, retry, startedAt,
 //     videoStartedAt, video,          // video: relative to this file; null if there's no video file
+//     commit, dirty,                  // the repo's HEAD, and whether it had uncommitted changes
 //     steps: [{ label, startMs, endMs, status: "passed" | "failed" | "interrupted", error? }] }
+// `commit` and `dirty` pin the result to the code it checked: the kit's
+// evidence build only takes results run at the commit it covers, with
+// nothing uncommitted (acceptance/.results/ aside). Both are null outside a
+// git repo. They're read once per worker.
 // Times are from when the page was opened, which is when its video starts
 // (to within a few tens of ms).
 //
 // ACCEPTANCE_BANNER_MS (default 600) holds each banner on screen that long
 // before the step's actions, so even a quick step is readable on video.
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
@@ -167,6 +173,24 @@ async function banner(page: Page, text: string | null, failed: boolean): Promise
   } catch {}
 }
 
+// The commit the repo's checkout is at, and whether it has uncommitted
+// changes (the library's own output aside): { commit: null, dirty: null }
+// outside a git repo.
+let checkout: { commit: string | null; dirty: boolean | null } | undefined;
+function readCheckout(dir: string): { commit: string | null; dirty: boolean | null } {
+  if (checkout) return checkout;
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  try {
+    const top = git("rev-parse", "--show-toplevel");
+    const commit = git("-C", top, "rev-parse", "HEAD");
+    const status = git("-C", top, "status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude)acceptance/.results");
+    checkout = { commit, dirty: status !== "" };
+  } catch {
+    checkout = { commit: null, dirty: null };
+  }
+  return checkout;
+}
+
 const firstLine = (e: unknown): string =>
   String((e as { message?: unknown })?.message ?? e)
     .replace(/\u001b\[[0-9;]*m/g, "")
@@ -193,6 +217,7 @@ function writeResults(testInfo: TestInfo, record: Record): void {
     startedAt: new Date(record.startedAt).toISOString(),
     videoStartedAt: state ? new Date(state.videoStart).toISOString() : null,
     video: video ? posix(path.relative(dir, video)) : null,
+    ...readCheckout(testInfo.config.rootDir),
     steps: record.steps.map((s) => ({ ...s, status: s.status === "running" ? "interrupted" : s.status })),
   };
   fs.mkdirSync(dir, { recursive: true });

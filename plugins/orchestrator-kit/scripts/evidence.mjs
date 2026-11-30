@@ -145,7 +145,7 @@ function build(argv) {
     decisionsFile: o.decisions ?? null,
     existing,
   });
-  for (const n of plan.notes) console.log(`Note: ${n}`);
+  for (const n of plan.notes) console.error(`Note: ${n}`);
   if (plan.problems.length) {
     console.log(`Not written: ${plan.problems.length} problem${plan.problems.length === 1 ? "" : "s"} (paths like checklist[0].evidence[1] are in the built file, where each item's acceptance entries come first):`);
     for (const p of plan.problems) console.log(`  - ${p}`);

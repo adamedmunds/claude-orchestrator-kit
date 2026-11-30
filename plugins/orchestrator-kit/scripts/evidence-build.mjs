@@ -8,9 +8,19 @@
 //   writeBuild(plan, evidenceDir) -> copies the files in, then writes evidence.json whole
 //
 // planBuild reads but never writes. Its problems are everything that stops
-// the file being written (an uncommitted worktree, a draft the format can't
-// take, a step naming an item the draft doesn't have, a result that fails the
-// format's checks); its notes are worth saying but don't stop it.
+// the file being written: an uncommitted worktree; a draft the format can't
+// take; acceptance results not run at HEAD with nothing uncommitted, for a
+// spec not in HEAD, or whose test failed (on any attempt) under a PASS; a
+// step naming an item the draft doesn't have; a file to copy that isn't a
+// plain file of the right type where it should be (a video outside the
+// results folder, a link); a result that fails the format's checks. Its
+// notes are worth saying but don't stop it.
+//
+// Carried over from the evidence.json already there: the owner's word on an
+// item whose id, text and kind are unchanged; pr and pageUrl; reasons for
+// the same flagged change; and the takenAt of an entry that is the same
+// observation as before (same file, words or request), so a rebuild doesn't
+// pass an old screenshot off as taken at the new commit.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -37,6 +47,46 @@ const UNREPLAYABLE = ["request", "screenshot", "file", "manual"];
 
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const posix = (p) => p.split(path.sep).join("/");
+
+// Extensions allowed for copied files, by what they are.
+const VIDEO_EXTS = [".webm"];
+const IMAGE_EXTS = [".png", ".jpg", ".jpeg"];
+
+// What's wrong with `file` as a file to publish with the evidence, or null:
+// it must be a plain file (not a link), inside `inside` when that's given
+// (links resolved), and have one of `exts` when given. `what` names it in
+// the message.
+export function checkSource(file, { inside = null, exts = null, what = "the file" } = {}) {
+  let st;
+  try {
+    st = fs.lstatSync(file);
+  } catch {
+    return `${what} ${file} isn't there`;
+  }
+  if (st.isSymbolicLink()) return `${what} ${file} is a link; only plain files are copied into the evidence`;
+  if (!st.isFile()) return `${what} ${file} isn't a file`;
+  if (exts && !exts.includes(path.extname(file).toLowerCase())) return `${what} ${file} must be ${exts.join(", ")}`;
+  if (inside) {
+    let real, root;
+    try {
+      real = fs.realpathSync.native(file);
+      root = fs.realpathSync.native(inside);
+    } catch (e) {
+      return `can't resolve ${what} ${file}: ${e.code ?? e.message}`;
+    }
+    const rel = path.relative(root, real);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return `${what} ${file} is outside ${inside}`;
+  }
+  return null;
+}
+
+// Whether `p` is a safe path inside the evidence folder: relative, forward
+// slashes, no "..", no drive or scheme.
+const safeEvidencePath = (p) =>
+  typeof p === "string" && !!p && !p.includes("\\") && !p.includes(":") && !p.startsWith("/") && !p.split("/").some((x) => x === "" || x === "." || x === "..");
+
+// A test attempt that didn't pass: its status, or any step's.
+const attemptFailed = (r) => r.status !== "passed" || r.steps.some((st) => st.status !== "passed");
 
 function git(args, cwd) {
   const r = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -169,8 +219,12 @@ function checkDraft(draft, problems) {
 }
 
 // The acceptance entries the results files under `dir` give, by item id, and
-// the files to copy. Only the ticket's own tests (tagged @<ticket>) count.
-function acceptanceEntries({ dir, ticket, draftIds, problems, notes, copies }) {
+// the files to copy. Only the ticket's own tests (tagged @<ticket>) count, and
+// each must have run at `commit` with nothing uncommitted, from a spec that
+// is in that commit. Every attempt of a test is looked at: a retry that
+// passed doesn't hide one that failed. Each entry's test status is kept in
+// `testStatus`, so a PASS can't rest on a test that failed.
+function acceptanceEntries({ dir, ticket, commit, worktree, draftIds, problems, notes, copies, testStatus }) {
   const byItem = new Map();
   let files;
   try {
@@ -183,6 +237,11 @@ function acceptanceEntries({ dir, ticket, draftIds, problems, notes, copies }) {
   const tests = new Map();
   let others = 0;
   for (const file of files) {
+    const bad = checkSource(file, { inside: dir, exts: [".json"], what: "the results file" });
+    if (bad) {
+      problems.push(bad);
+      continue;
+    }
     let r;
     try {
       r = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -199,23 +258,40 @@ function acceptanceEntries({ dir, ticket, draftIds, problems, notes, copies }) {
       continue;
     }
     const key = JSON.stringify(r.titlePath);
-    const prev = tests.get(key);
-    if (prev && prev.r.retry === r.retry)
-      problems.push(`two results for the test ${r.titlePath.join(" > ")} (${path.dirname(prev.file)} and ${path.dirname(file)}): keep one run's results in the folder`);
-    else if (!prev || (r.retry ?? 0) > (prev.r.retry ?? 0)) tests.set(key, { r, file });
+    if (!tests.has(key)) tests.set(key, []);
+    tests.get(key).push({ r, file });
   }
   if (others) notes.push(`${others} results file${others === 1 ? "" : "s"} for tests not tagged @${ticket} left out`);
 
+  const short = (sha) => (typeof sha === "string" ? sha.slice(0, 7) : String(sha));
   const unmatched = [];
-  for (const { r, file } of tests.values()) {
+  for (const attempts of tests.values()) {
+    attempts.sort((a, b) => (a.r.retry ?? 0) - (b.r.retry ?? 0));
+    const { r, file } = attempts.at(-1);
+    const where = `"${r.titlePath.join(" > ")}" (${path.dirname(file)})`;
+    const retries = new Set(attempts.map((a) => a.r.retry ?? 0));
+    if (retries.size < attempts.length) {
+      problems.push(`there are two results for the test ${where}: keep one run's results in the folder`);
+      continue;
+    }
+    if (attempts.length > 1 && attempts.some((a) => attemptFailed(a.r)))
+      problems.push(`the test ${where} failed on an earlier attempt and was retried: a retry that passes doesn't undo a failure (the library runs with no retries); re-run it`);
+    // Pinned to the commit the evidence covers.
+    if (typeof r.commit !== "string") problems.push(`the results for ${where} don't say which commit they ran at (update acceptance/_kit/ac.ts from the kit, then re-run)`);
+    else if (r.commit !== commit) problems.push(`the results for ${where} ran at ${short(r.commit)}, not at HEAD (${short(commit)}): re-run the ticket's cases`);
+    if (r.dirty !== false && typeof r.commit === "string") problems.push(`the results for ${where} ran with uncommitted changes: commit, then re-run the ticket's cases`);
     const spec = `${SPEC_ROOT}/${r.file}`;
+    if (!safeEvidencePath(r.file) || !git(["cat-file", "-e", `HEAD:${spec}`], worktree).ok)
+      problems.push(`the results for ${where} are for ${spec}, which isn't in the commit at HEAD`);
+
     const name = stableName(spec, r.titlePath);
     let video = null;
     if (r.video) {
-      const from = path.resolve(path.dirname(file), r.video);
-      if (!fs.existsSync(from)) problems.push(`${file} names the video ${r.video}, which isn't there`);
+      const from = path.resolve(path.dirname(file), String(r.video));
+      const bad = checkSource(from, { inside: dir, exts: VIDEO_EXTS, what: `the video named by ${file},` });
+      if (bad) problems.push(bad);
       else {
-        video = `videos/${name}${path.extname(from) || ".webm"}`;
+        video = `videos/${name}.webm`;
         copies.push({ from, to: video });
       }
     }
@@ -233,7 +309,7 @@ function acceptanceEntries({ dir, ticket, draftIds, problems, notes, copies }) {
         continue;
       }
       if (!byItem.has(id)) byItem.set(id, []);
-      byItem.get(id).push({
+      const entry = {
         type: "acceptance",
         spec,
         test: r.title,
@@ -244,12 +320,32 @@ function acceptanceEntries({ dir, ticket, draftIds, problems, notes, copies }) {
         startMs: s.startMs,
         endMs: s.endMs ?? null,
         results,
-      });
+      };
+      testStatus.set(entry, r.status);
+      byItem.get(id).push(entry);
     }
   }
   if (unmatched.length) notes.push(`steps that name no checklist item (left out): ${unmatched.join(", ")}`);
   return byItem;
 }
+
+// What makes two draft entries the same observation, for keeping its
+// takenAt across builds: the file it points at, the words written, or the
+// request and what came back.
+const SAME_ENTRY = {
+  screenshot: ["path"],
+  file: ["path"],
+  manual: ["text"],
+  request: ["method", "url", "status", "request", "response"],
+};
+const sameEntry = (a, b) => a.type === b.type && SAME_ENTRY[a.type].every((k) => a[k] === b[k]);
+const sameBytes = (a, b) => {
+  try {
+    return fs.readFileSync(a).equals(fs.readFileSync(b));
+  } catch {
+    return false;
+  }
+};
 
 // Puts the draft's reasons (or, failing that, the reasons the last build
 // had for the very same change) on the changed-cases check's flagged list.
@@ -314,19 +410,40 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   const prev = isObj(existing) && existing.ticket === draft.ticket ? existing : null;
   if (isObj(existing) && !prev) notes.push(`the evidence.json already there is for ${existing.ticket}, not ${draft.ticket}: nothing carried over`);
 
-  const steps = acceptanceDir ? acceptanceEntries({ dir: acceptanceDir, ticket: draft.ticket, draftIds, problems, notes, copies }) : new Map();
+  const testStatus = new Map();
+  const steps = acceptanceDir
+    ? acceptanceEntries({ dir: acceptanceDir, ticket: draft.ticket, commit, worktree, draftIds, problems, notes, copies, testStatus })
+    : new Map();
 
   const checklist = items.map((d) => {
     const acc = steps.get(d.id) ?? [];
+    const old = prev?.checklist?.find?.((i) => i?.id === d.id);
+    const oldEntries = Array.isArray(old?.evidence) ? old.evidence.filter(isObj) : [];
     const own = (d.evidence ?? []).filter(isObj).map((e) => {
       const { from, ...entry } = e;
-      if (UNREPLAYABLE.includes(e.type) && !Object.hasOwn(e, "takenAt")) entry.takenAt = commit;
+      // A file copied in that differs from the one already there is new.
+      let fresh = false;
       if ((e.type === "screenshot" || e.type === "file") && typeof e.path === "string") {
-        if (from) {
-          if (!fs.existsSync(from)) problems.push(`${d.id}: the file to copy in, ${from}, isn't there`);
-          else copies.push({ from, to: e.path });
-        } else if (!fs.existsSync(path.join(evidenceDir, e.path)))
-          problems.push(`${d.id}: ${e.path} isn't in the evidence folder (put it there, or give its "from" path to copy it in)`);
+        const exts = e.type === "screenshot" ? IMAGE_EXTS : null;
+        const inPlace = path.join(evidenceDir, ...e.path.split("/"));
+        if (!safeEvidencePath(e.path)) problems.push(`${d.id}: ${JSON.stringify(e.path)} isn't a path inside the evidence folder`);
+        else if (from) {
+          const bad = checkSource(from, { exts, what: `${d.id}: the file to copy in,` });
+          if (bad) problems.push(bad);
+          else {
+            fresh = !sameBytes(from, inPlace);
+            copies.push({ from, to: e.path });
+          }
+        } else {
+          const bad = checkSource(inPlace, { inside: evidenceDir, exts, what: `${d.id}: the evidence file` });
+          if (bad) problems.push(`${bad} (put it in the evidence folder, or give its "from" path to copy it in)`);
+        }
+      }
+      if (UNREPLAYABLE.includes(e.type) && !Object.hasOwn(e, "takenAt")) {
+        // The same observation as last build keeps the commit it was made
+        // at; only a new one gets HEAD.
+        const was = fresh ? undefined : oldEntries.find((o) => sameEntry(o, entry) && typeof o.takenAt === "string");
+        entry.takenAt = was ? was.takenAt : commit;
       }
       return entry;
     });
@@ -336,12 +453,20 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
     if (Object.hasOwn(d, "owner")) item.owner = d.owner;
 
     // The owner's word carries over: the verifier's draft says OWNER CHECK,
-    // the owner confirmed it (or said it can wait) since.
-    const old = prev?.checklist?.find?.((i) => i?.id === d.id);
+    // the owner confirmed it (or said it can wait) since. Only for the item
+    // the owner saw: same id, text and kind.
     if (d.kind === "owner" && d.status === "OWNER CHECK" && !Object.hasOwn(d, "owner") && isObj(old?.owner)) {
-      if (old.status === "OWNER CONFIRMED") Object.assign(item, { status: "OWNER CONFIRMED", owner: old.owner });
+      if (old.text !== d.text || old.kind !== d.kind)
+        notes.push(`${d.id} changed since the owner ${old.status === "OWNER CONFIRMED" ? "confirmed" : "deferred"} it (its ${old.text !== d.text ? "text" : "kind"}): it's OWNER CHECK again, so ask the owner again`);
+      else if (old.status === "OWNER CONFIRMED") Object.assign(item, { status: "OWNER CONFIRMED", owner: old.owner });
       else if (old.status === "OWNER CHECK" && old.owner.deferred === true) item.owner = old.owner;
     }
+
+    // A PASS can't rest on a test that failed, even if its own step passed.
+    if (d.status === "PASS")
+      for (const e of acc)
+        if (testStatus.get(e) !== "passed")
+          problems.push(`${d.id} is marked PASS, but the test "${e.test}" (${e.spec}) that checks it ${testStatus.get(e) ?? "didn't finish"}: a later step or the test itself failed after "${e.step}"`);
 
     // A website or API item that passed is checked by an acceptance step
     // (or, for the website, by hand): one with neither wasn't checked here.
@@ -393,34 +518,37 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   // Only once the worktree gave a commit and branch: otherwise every
   // commit-shaped field would be reported again here.
   if (commit && branch.ok) for (const e of validateEvidence(data)) problems.push(`the built file wouldn't be valid: ${e}`);
-  for (const c of copies) if (path.isAbsolute(c.to) || c.to.split("/").includes("..")) problems.push(`can't copy to ${c.to}: outside the evidence folder`);
+  for (const c of copies) if (!safeEvidencePath(c.to)) problems.push(`can't copy to ${JSON.stringify(c.to)}: not a path inside the evidence folder`);
   return { data, copies, problems, notes };
 }
 
-// Copies `from` to `to` whole: a temporary file next to it, then a rename.
-function place(to, write) {
-  fs.mkdirSync(path.dirname(to), { recursive: true });
-  const tmp = `${to}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    write(tmp);
-    fs.renameSync(tmp, to);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
-}
-
 // Copies the plan's files into the evidence folder, then writes
-// evidence.json. A failure part way leaves the old evidence.json as it was.
+// evidence.json. Everything is copied into a staging folder first, so a
+// copy that fails leaves every file the old evidence.json points at as it
+// was; then each is renamed into place, evidence.json last.
 export function writeBuild({ data, copies }, evidenceDir) {
-  for (const c of copies) {
-    const to = path.join(evidenceDir, ...c.to.split("/"));
-    if (path.resolve(c.from) === path.resolve(to)) continue;
-    place(to, (tmp) => fs.copyFileSync(c.from, tmp));
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(evidenceDir, ".build-"));
+  const staged = [];
+  try {
+    for (const c of copies) {
+      const to = path.join(evidenceDir, ...c.to.split("/"));
+      if (path.resolve(c.from) === path.resolve(to)) continue;
+      const tmp = path.join(staging, String(staged.length));
+      fs.copyFileSync(c.from, tmp);
+      staged.push([tmp, to]);
+    }
+    const tmp = path.join(staging, EVIDENCE_FILE);
+    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+    staged.push([tmp, path.join(evidenceDir, EVIDENCE_FILE)]);
+    for (const [from, to] of staged) {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.renameSync(from, to);
+    }
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
   }
-  const file = path.join(evidenceDir, EVIDENCE_FILE);
-  place(file, (tmp) => fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`));
-  return file;
+  return path.join(evidenceDir, EVIDENCE_FILE);
 }
 
 // Statuses, for the summary line.

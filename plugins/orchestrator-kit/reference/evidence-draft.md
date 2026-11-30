@@ -8,8 +8,8 @@ Keep the draft next to the evidence, as `draft.json` in the ticket's evidence fo
 
 - `format`, `branch` (the worktree's branch), `commit` (the worktree's HEAD) and `generatedAt`.
 - `checkedAt` on every `PASS` and `FAIL` item: the worktree's HEAD.
-- `takenAt` on every `request`, `screenshot`, `file` and `manual` entry that doesn't have one: the worktree's HEAD. Give `takenAt` yourself only for an entry made at an earlier commit that still stands.
-- **Acceptance entries**, from the `acceptance-results.json` files under `--acceptance` (the library's `acceptance/.results` folder). Only tests tagged with the ticket (`@ABC-123`) are read. Each `ac()` step goes on the item its label names: the label's text before the first colon is the item id, so `AC 2: the refund shows as issued` goes on `AC2` (spaces, hyphens and case don't matter). A step whose label names no id (`Sign in: ...`, or no colon) is left out and listed. Each test's video and results file are copied into the evidence folder as `videos/<name>.webm` and `results/<name>.json`; an item's acceptance entries come before its other entries.
+- `takenAt` on every `request`, `screenshot`, `file` and `manual` entry that doesn't have one: the worktree's HEAD for a new entry. An entry that is the same observation as in the `evidence.json` already there (the same screenshot or file path, the same words, the same request and response) keeps the commit it was made at, so a rebuild never passes an old screenshot off as new; a file copied in with `from` that differs from the one there is new. Give `takenAt` yourself only for an entry made at an earlier commit that still stands.
+- **Acceptance entries**, from the `acceptance-results.json` files under `--acceptance` (the library's `acceptance/.results` folder). Only tests tagged with the ticket (`@ABC-123`) are read, and each must have run at the worktree's HEAD with nothing uncommitted (the acceptance helper records both in the results file): commit your `acceptance/` changes, then run the ticket's cases, then build. Each `ac()` step goes on the item its label names: the label's text before the first colon is the item id, so `AC 2: the refund shows as issued` goes on `AC2` (spaces, hyphens and case don't matter). A step whose label names no id (`Sign in: ...`, or no colon) is left out and listed. Each test's video (a `.webm` in the results folder) and results file are copied into the evidence folder as `videos/<name>.webm` and `results/<name>.json`; an item's acceptance entries come before its other entries.
 - `testsFailBefore`, `changedCases` and `library`, from the files `prove-tests`, `changed-cases` and `classify-library` wrote (`--tests-fail-before`, `--changed-cases`, `--library`). Left out, the section is `null`.
 - `decisions`, from the ticket's decision log (`--decisions`, the `decisions.tsv` that `orchestrator-kit-log-decision` writes).
 
@@ -33,9 +33,9 @@ Any other key is an error, so a typo can't hide a field.
 
 `{ "id", "text", "kind", "status", "note", "evidence", "owner" }`: as in the format, without `checkedAt` (the build sets it). `note`, `evidence` (default `[]`) and `owner` may be left out.
 
-- `status` is what you found: `PASS` or `FAIL` for `unit`, `web`, `api` and `db` items, `OWNER CHECK` for `owner` items. A `PASS` must agree with its evidence: an item whose acceptance step failed can't be `PASS` (the build refuses).
+- `status` is what you found: `PASS` or `FAIL` for `unit`, `web`, `api` and `db` items, `OWNER CHECK` for `owner` items. A `PASS` must agree with its evidence: an item whose acceptance step failed can't be `PASS`, and nor can one whose test failed later on, or failed on an earlier attempt (the build refuses).
 - A `web` or `api` item marked `PASS` needs an acceptance step named after it. A `web` item checked through the browser tools instead (the fallback) needs a `manual` entry saying what was done and seen.
-- Leave an owner item at `OWNER CHECK`, with no `owner`. When the `evidence.json` already there says the owner confirmed it, or said it can wait, the build keeps that. Give `owner` only to record the owner's word yourself.
+- Leave an owner item at `OWNER CHECK`, with no `owner`. When the `evidence.json` already there says the owner confirmed it, or said it can wait, the build keeps that, as long as the item's id, text and kind are unchanged; if the text or kind changed, it is `OWNER CHECK` again and the build says so. Give `owner` only to record the owner's word yourself.
 
 ### Evidence entries
 
@@ -49,7 +49,7 @@ Write only the entries a script can't make. Each is as in the format, without `t
 | `screenshot`, `file` | `path` (in the evidence folder, e.g. `screenshots/ac1-list.png`), `caption`, and optionally `from` |
 | `manual` | `text`: what was done by hand or through the browser tools, and what was seen |
 
-A `screenshot` or `file` must already be at `path` in the evidence folder, or have `from`, the absolute path of a file for the build to copy there (a screenshot under `acceptance/.results`, say). There are no `acceptance` entries in a draft: they come from the results files.
+A `screenshot` or `file` must already be at `path` in the evidence folder, or have `from`, the absolute path of a file for the build to copy there (a screenshot under `acceptance/.results`, say). Either way it must be a plain file, not a link, and a screenshot must be `.png`, `.jpg` or `.jpeg`. There are no `acceptance` entries in a draft: they come from the results files.
 
 ### Reasons for flagged changes
 
@@ -73,10 +73,12 @@ orchestrator-kit-evidence check '<evidence folder>/evidence.json'
 The build refuses, writing nothing and listing every problem, when:
 
 - the worktree has uncommitted changes (gitignored output, such as `acceptance/.results/`, doesn't count): commit your `acceptance/` changes first;
+- an acceptance result for the ticket didn't run at HEAD, ran with uncommitted changes, or is for a spec that isn't in HEAD: re-run the ticket's cases after committing;
+- a test behind a `PASS` failed (even after the step that names the item), or one of its attempts failed and a retry passed;
 - a step names an item id the draft doesn't have;
 - a `web` or `api` item is `PASS` with no step named after it (and, for `web`, no `manual` entry);
 - the draft has a key the draft format doesn't, or misses a required one;
-- a file to copy in isn't there;
+- a file to copy in isn't there, is a link, has the wrong type, or (a video) isn't inside the results folder;
 - the finished file wouldn't pass `orchestrator-kit-evidence check` (a `PASS` on a failed step, a `unit` item's `PASS` without a `test` entry, ...).
 
 ## A full example

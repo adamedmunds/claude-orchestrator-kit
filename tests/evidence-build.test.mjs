@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { parseDecisions, stepItemId } from "../plugins/orchestrator-kit/scripts/evidence-build.mjs";
+import { parseDecisions, planBuild, stepItemId, writeBuild } from "../plugins/orchestrator-kit/scripts/evidence-build.mjs";
 import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import { commitAll, fixtureRepo, git, plugin, runScript, tempDir } from "./setup-helpers.mjs";
 
@@ -18,6 +18,8 @@ const DRAFT = JSON.parse(/## A full example\s+```json\n([\s\S]*?)\n```/.exec(DOC
 const TICKET = DRAFT.ticket;
 const SPEC_REL = "refunds/refund-reason.spec.ts";
 const TITLE = "a refund records its reason";
+const API_SPEC = "refunds/refund-api.spec.ts";
+const API_TITLE = "the API asks for a reason";
 const VIDEO = Buffer.from("not really a webm, but the bytes must arrive intact");
 
 const tmp = tempDir("orch-kit-build-");
@@ -26,32 +28,34 @@ let n = 0;
 
 // The acceptance-results.json ac.ts writes for one test, with `steps` as
 // [label, status, startMs, endMs].
-function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps, retry = 0, video = "video.webm" }) {
+function results({ title = TITLE, file = SPEC_REL, tags = [`@${TICKET}`], steps, retry = 0, video = "video.webm", commit, dirty = false, status }) {
   const failed = steps.find((s) => s[1] !== "passed");
   return {
     title,
     titlePath: [file, title],
     file,
     tags,
-    status: failed ? "failed" : "passed",
+    status: status ?? (failed ? "failed" : "passed"),
     ...(failed ? { error: "Error: expect(locator).toHaveText(expected) failed" } : {}),
     retry,
     startedAt: "2026-11-30T14:00:01.120Z",
     videoStartedAt: "2026-11-30T14:00:01.500Z",
     video,
+    commit,
+    dirty,
     steps: steps.map(([label, status, startMs, endMs]) => ({ label, startMs, endMs, status, ...(status === "failed" ? { error: "Error: expect failed" } : {}) })),
   };
 }
 const GOOD_STEPS = [
   ["Sign in: as the test support user", "passed", 300, 1100],
   ["AC 1: the reason shows in the list of issued refunds", "passed", 1200, 4350],
-  ["AC 2: no reason answers 400", "passed", 4400, 4485],
 ];
+const API_STEPS = [["AC 2: no reason answers 400", "passed", 0, 85]];
 
 // A ticket worktree (a repo on the ticket branch, everything committed) with
 // a library run's results, the scripts' section files, a decision log and an
 // evidence folder holding the screenshot the draft cites.
-function scenario({ steps = GOOD_STEPS, extraResults = [] } = {}) {
+function scenario({ steps = GOOD_STEPS, apiSteps = API_STEPS, main = {}, extraResults = [] } = {}) {
   const dir = path.join(tmp, `s${++n}`);
   const wt = path.join(dir, "wt");
   fs.mkdirSync(wt, { recursive: true });
@@ -62,6 +66,7 @@ function scenario({ steps = GOOD_STEPS, extraResults = [] } = {}) {
   commitAll(wt, "sample app");
   git(wt, "checkout", "-q", "-b", "sample-12-refund-reason");
   fs.writeFileSync(path.join(wt, "acceptance", SPEC_REL), "// the ticket's acceptance case, now checking the reason\n");
+  fs.writeFileSync(path.join(wt, "acceptance", API_SPEC), "// the ticket's API case\n");
   commitAll(wt, "test(acceptance): the refund reason");
   const head = git(wt, "rev-parse", "HEAD");
   const base = git(wt, "rev-parse", "main");
@@ -71,12 +76,14 @@ function scenario({ steps = GOOD_STEPS, extraResults = [] } = {}) {
   const write = (folder, r) => {
     fs.mkdirSync(path.join(out, folder), { recursive: true });
     fs.writeFileSync(path.join(out, folder, "acceptance-results.json"), `${JSON.stringify(r, null, 2)}\n`);
-    if (r.video) fs.writeFileSync(path.join(out, folder, r.video), VIDEO);
+    // The runner's own video, next to the results (not one named elsewhere).
+    if (r.video && !path.isAbsolute(r.video) && !r.video.includes("..")) fs.writeFileSync(path.join(out, folder, r.video), VIDEO);
   };
-  write("refunds-refund-reason-a-refund-records-its-reason-chromium", results({ steps }));
+  write("refunds-refund-reason-a-refund-records-its-reason-chromium", results({ steps, commit: head, ...main }));
+  write("refunds-refund-api-the-api-asks-for-a-reason-chromium", results({ title: API_TITLE, file: API_SPEC, steps: apiSteps, video: null, commit: head }));
   // Another ticket's test, whose step also says "AC 1".
-  write("refunds-refund-a-refund-chromium", results({ title: "issue a refund", file: "refunds/refund.spec.ts", tags: ["@SAMPLE-3"], steps: [["AC 1: the refund shows", "failed", 10, 20]] }));
-  extraResults.forEach((r, i) => write(`extra-${i}`, r));
+  write("refunds-refund-a-refund-chromium", results({ title: "issue a refund", file: "refunds/refund.spec.ts", tags: ["@SAMPLE-3"], steps: [["AC 1: the refund shows", "failed", 10, 20]], commit: head }));
+  extraResults.forEach((r, i) => write(`extra-${i}`, results({ commit: head, ...r })));
   fs.writeFileSync(path.join(out, "..", "report.json"), "{}");
 
   const files = path.join(dir, "files");
@@ -124,6 +131,17 @@ function scenario({ steps = GOOD_STEPS, extraResults = [] } = {}) {
   const draftFile = path.join(evidence, "draft.json");
   fs.writeFileSync(draftFile, JSON.stringify(DRAFT, null, 2));
   return { dir, wt, head, base, evidence, draftFile, files, log, out, sections };
+}
+
+// The ticket's cases run again at the worktree's HEAD: every results file
+// now says it ran there.
+function rerunAtHead(s) {
+  const head = git(s.wt, "rev-parse", "HEAD");
+  for (const f of fs.readdirSync(s.out, { recursive: true }).filter((x) => String(x).endsWith("acceptance-results.json"))) {
+    const p = path.join(s.out, f);
+    fs.writeFileSync(p, JSON.stringify({ ...JSON.parse(fs.readFileSync(p, "utf8")), commit: head }));
+  }
+  return head;
 }
 
 function build(s, { draft, extra = [], without = [] } = {}) {
@@ -195,7 +213,9 @@ describe("a build from the example draft", () => {
     assert.equal(copied.title, TITLE);
     const ac2 = item(data, "AC2").evidence.find((x) => x.type === "acceptance");
     assert.equal(ac2.step, "AC 2: no reason answers 400");
-    assert.equal(ac2.video, e.video);
+    assert.equal(ac2.test, API_TITLE);
+    assert.equal(ac2.video, null); // an API test has no page, so no video
+    assert.ok(fs.existsSync(path.join(s.evidence, ac2.results)));
   });
   test("acceptance entries come first; the draft's entries follow, stamped with HEAD", () => {
     assert.deepEqual(item(data, "AC1").evidence.map((x) => x.type), ["acceptance", "screenshot"]);
@@ -205,8 +225,8 @@ describe("a build from the example draft", () => {
   });
   test("another ticket's results are left out, and a step naming no item is listed", () => {
     assert.ok(!data.checklist.some((i) => i.evidence.some((e) => e.test === "issue a refund")));
-    assert.match(r.stdout, /1 results file for tests not tagged @SAMPLE-12 left out/);
-    assert.match(r.stdout, /steps that name no checklist item.*"Sign in: as the test support user"/);
+    assert.match(r.stderr, /1 results file for tests not tagged @SAMPLE-12 left out/);
+    assert.match(r.stderr, /steps that name no checklist item.*"Sign in: as the test support user"/);
   });
   test("the scripts' sections are taken as written, with the draft's reasons on the flagged changes", () => {
     assert.deepEqual(data.testsFailBefore, s.sections.testsFailBefore);
@@ -236,10 +256,12 @@ describe("a build from the example draft", () => {
 });
 
 describe("a rebuild", () => {
-  let s, data, ready;
+  let s, data, ready, firstHead;
+  const manual = { type: "manual", text: "Checked the list by hand after the review fix." };
   before(() => {
     s = scenario();
     assert.equal(build(s).status, 0);
+    firstHead = s.head;
     // Since the first build: the owner confirmed AC5, the PR opened and the
     // page was published (the orchestrator records these in evidence.json).
     const first = evidenceOf(s);
@@ -253,12 +275,17 @@ describe("a rebuild", () => {
     // A new commit, and a draft that no longer repeats the reason.
     fs.writeFileSync(path.join(s.wt, "src", "greet.mjs"), `${fs.readFileSync(path.join(s.wt, "src", "greet.mjs"), "utf8")}// review fix\n`);
     commitAll(s.wt, "fix: review");
-    s.head = git(s.wt, "rev-parse", "HEAD");
+    s.head = rerunAtHead(s);
     for (const f of ["tests.json", "changed.json", "library.json"]) {
       const p = path.join(s.files, f);
       fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll(s.sections.library.commit, s.head));
     }
-    const r = build(s, { draft: draftWith((d) => delete d.reasons) });
+    const r = build(s, {
+      draft: draftWith((d) => {
+        delete d.reasons;
+        d.checklist[0].evidence.push(manual);
+      }),
+    });
     assert.equal(r.status, 0, r.stdout);
     data = evidenceOf(s);
     ready = runScript("evidence.mjs", ["ready", path.join(s.evidence, "evidence.json"), "--head", s.head], s.dir);
@@ -277,6 +304,13 @@ describe("a rebuild", () => {
     for (const i of data.checklist.filter((x) => x.status === "PASS")) assert.equal(i.checkedAt, s.head, i.id);
   });
   test("ready passes at HEAD", () => assert.equal(ready.status, 0, ready.stdout));
+  test("an entry that is the same observation as before keeps the commit it was made at; a new one gets HEAD", () => {
+    const taken = (id, type) => item(data, id).evidence.find((e) => e.type === type).takenAt;
+    assert.notEqual(firstHead, s.head);
+    assert.equal(taken("AC1", "screenshot"), firstHead);
+    assert.equal(taken("AC2", "request"), firstHead);
+    assert.equal(taken("AC1", "manual"), s.head);
+  });
   test("a draft that gives its own owner record, PR or page wins", () => {
     const r = build(s, {
       draft: draftWith((d) => {
@@ -291,6 +325,22 @@ describe("a rebuild", () => {
     assert.equal(again.pageUrl, null);
     assert.equal(item(again, "AC5").status, "OWNER CHECK");
     assert.equal(item(again, "AC5").owner.deferred, true);
+  });
+});
+
+describe("the owner's word, after the item changed", () => {
+  test("a confirmed item whose text changed is OWNER CHECK again, and the build says so", () => {
+    const s = scenario();
+    assert.equal(build(s).status, 0);
+    const first = evidenceOf(s);
+    Object.assign(item(first, "AC5"), { status: "OWNER CONFIRMED", owner: { note: "wording is fine", confirmedAt: s.head, confirmedOn: "2026-11-30T12:00:00Z" } });
+    fs.writeFileSync(path.join(s.evidence, "evidence.json"), JSON.stringify(first));
+    const r = build(s, { draft: draftWith((d) => (d.checklist[4].text = "Refunds over 1000 need a manager's approval")) });
+    assert.equal(r.status, 0, r.stdout);
+    const it = item(evidenceOf(s), "AC5");
+    assert.equal(it.status, "OWNER CHECK");
+    assert.ok(!("owner" in it));
+    assert.match(r.stderr, /AC5 changed since the owner confirmed it \(its text\): it's OWNER CHECK again/);
   });
 });
 
@@ -353,12 +403,89 @@ describe("refusals: exit 1, every problem listed, nothing written", () => {
     refused(scenario(), { draft: draftWith((d) => d.checklist[1].evidence.push({ type: "acceptance", spec: "x" })) }, /acceptance entries come from the library's results files/);
   });
   test("a cited file that isn't there", () =>
-    refused(scenario(), { draft: draftWith((d) => (d.checklist[0].evidence[0].path = "screenshots/missing.png")) }, /screenshots\/missing\.png isn't in the evidence folder/));
+    refused(scenario(), { draft: draftWith((d) => (d.checklist[0].evidence[0].path = "screenshots/missing.png")) }, /screenshots[\\/]missing\.png isn't there \(put it in the evidence folder/));
+  test("results from before HEAD (the code changed after the library ran)", () => {
+    const s = scenario();
+    assert.equal(build(s).status, 0);
+    fs.appendFileSync(path.join(s.wt, "src", "app.mjs"), "\nthrow new Error('the app is now broken');\n");
+    commitAll(s.wt, "break the app");
+    refused(s, {}, /the results for "refunds\/refund-reason\.spec\.ts > a refund records its reason" .* ran at [0-9a-f]{7}, not at HEAD/);
+  });
+  test("results that don't say which commit they ran at", () => refused(scenario({ main: { commit: undefined } }), {}, /don't say which commit they ran at/));
+  test("results run with uncommitted changes", () => refused(scenario({ main: { dirty: true } }), {}, /ran with uncommitted changes/));
+  test("results for a spec that isn't in HEAD", () =>
+    refused(
+      scenario({ extraResults: [{ title: "gone", file: "refunds/gone.spec.ts", steps: [["AC 1: from a spec never committed", "passed", 1, 2]] }] }),
+      {},
+      /acceptance\/refunds\/gone\.spec\.ts, which isn't in the commit at HEAD/,
+    ));
+  test("a PASS whose step passed but whose test failed afterwards", () =>
+    refused(scenario({ main: { status: "failed" } }), {}, /AC1 is marked PASS, but the test "a refund records its reason" .* failed/));
+  test("a test that failed and then passed on a retry", () =>
+    refused(
+      scenario({ main: { retry: 1 }, extraResults: [{ retry: 0, steps: [["AC 1: the reason shows in the list of issued refunds", "failed", 1200, 1900]] }] }),
+      {},
+      /failed on an earlier attempt and was retried/,
+    ));
+  test("a video outside the results folder, or not a .webm", () => {
+    const s = scenario({ main: { video: "../../../../outside.webm" } });
+    fs.writeFileSync(path.join(s.wt, "outside.webm"), "not from this run"); // four folders up from the test's results
+    refused(s, {}, /the video named by .* is outside/);
+    const secret = path.join(tmp, "outside-secret.txt");
+    fs.writeFileSync(secret, "TOP SECRET");
+    const t = scenario({ main: { video: secret.split(path.sep).join("/") } });
+    const r = refused(t, {}, /outside-secret\.txt must be \.webm/);
+    assert.doesNotMatch(r.stdout, /TOP SECRET/);
+  });
+  test("a link where a plain file should be (when this machine can make one)", (t) => {
+    const s = scenario();
+    const target = path.join(s.dir, "elsewhere.json");
+    fs.writeFileSync(target, "{}");
+    const link = path.join(s.out, "linked", "acceptance-results.json");
+    fs.mkdirSync(path.dirname(link));
+    try {
+      fs.symlinkSync(target, link, "file");
+    } catch (e) {
+      return t.skip(`can't make file links here (${e.code})`);
+    }
+    refused(s, {}, /the results file .*acceptance-results\.json is a link/);
+  });
+  test("a screenshot to copy in that isn't an image, or a path that leaves the evidence folder", () => {
+    const s = scenario();
+    const txt = path.join(s.dir, "notes.txt");
+    fs.writeFileSync(txt, "x");
+    refused(s, { draft: draftWith((d) => Object.assign(d.checklist[0].evidence[0], { path: "screenshots/new.png", from: txt })) }, /notes\.txt must be \.png, \.jpg, \.jpeg/);
+    const png = path.join(s.dir, "pic.png");
+    fs.writeFileSync(png, "png");
+    const escaping = ["shots", "..", "..", "escaped.png"].join(String.fromCharCode(92));
+    refused(s, { draft: draftWith((d) => Object.assign(d.checklist[0].evidence[0], { path: escaping, from: png })) }, /isn't a path inside the evidence folder/);
+    assert.ok(!fs.existsSync(path.join(s.dir, "escaped.png")));
+  });
   test("every problem at once, not just the first", () => {
     const s = scenario({ steps: [...GOOD_STEPS, ["AC 9: extra", "passed", 1, 2]] });
     fs.appendFileSync(path.join(s.wt, "README.md"), "dirty\n");
     const r = refused(s, { draft: draftWith((d) => (d.checklist[2].evidence = [])) }, /uncommitted/, /AC 9/, /a unit item's PASS needs a "test" entry/);
     assert.match(r.stdout, /^Not written: 4 problems/m);
+  });
+});
+
+describe("writing", () => {
+  test("a copy that fails leaves the old evidence.json and the files it points at as they were", () => {
+    const s = scenario();
+    assert.equal(build(s).status, 0);
+    const files = fs.readdirSync(s.evidence, { recursive: true }).filter((f) => fs.statSync(path.join(s.evidence, f)).isFile());
+    const before = Object.fromEntries(files.map((f) => [f, fs.readFileSync(path.join(s.evidence, f))]));
+    // A newer run's video, then one of the files to copy goes missing
+    // before the copy.
+    const video = fs.readdirSync(s.out, { recursive: true }).find((f) => String(f).endsWith(".webm"));
+    fs.writeFileSync(path.join(s.out, video), "a newer video");
+    const plan = planBuild({ draft: DRAFT, worktree: s.wt, evidenceDir: s.evidence, acceptanceDir: path.join(s.wt, "acceptance", ".results"), existing: evidenceOf(s) });
+    assert.deepEqual(plan.problems, []);
+    const last = plan.copies.at(-1);
+    fs.rmSync(last.from);
+    assert.throws(() => writeBuild(plan, s.evidence));
+    for (const [f, bytes] of Object.entries(before)) assert.ok(fs.readFileSync(path.join(s.evidence, f)).equals(bytes), `${f} changed`);
+    assert.deepEqual(fs.readdirSync(s.evidence).filter((f) => f.startsWith(".build-")), []);
   });
 });
 
