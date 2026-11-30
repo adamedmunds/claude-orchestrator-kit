@@ -13,7 +13,7 @@ This skill needs no orchestrator. A person runs it as `/refine`. The orchestrato
 ## Conversation rules
 
 - **Ask one question at a time.** Wait for the answer before the next one. Ask the question that changes the most first.
-- **Restate the goal in your own words** before the first question, and ask whether you have it right.
+- **Restate the goal in your own words** at the start, as a statement the owner can correct, then ask your first question. Restate it again whenever an answer changes it.
 - **Play back what you heard** after each answer, in one line, before the next question. For example: So a refund larger than the payment is refused, with the message "Amount is more than the payment".
 - **Never invent an answer.** You may offer options or a suggested answer, marked as yours, and the owner picks. When the owner doesn't know, the question stays open.
 - **Ask instead of picking a number.** "Should be fast", "a few", "large", "soon" or "handle errors" can't be checked without a value. Ask for it, and say how it would be measured: "Fast means what, from pressing **Search** to the results showing: under 1 second, under 3 seconds?"
@@ -121,7 +121,7 @@ The folder and the ticket's branch need a key that matches `ticketPattern`. An i
 
 Save the ticket to `<notesDir>/runs/<ticket>-<slug>/refined.md` in the main checkout, ready or not:
 
-- **`<ticket>`** is the key written as `ticketPattern` accepts it. The default pattern wants lower case, so `ABC-123` becomes `abc-123`. Branch names and `orchestrator-kit-wt add` use the same form.
+- **`<ticket>`** is the key written as `ticketPattern` accepts it. The default pattern wants lower case, so `ABC-123` becomes `abc-123`. `orchestrator-kit-wt add` uses the same form, and the ticket's branch will be `<branchPrefix><ticket>-<slug>`, such as `feat/abc-123-partial-refunds`.
 - **`<slug>`** is two to four lowercase words from the goal, joined by dashes, such as `partial-refunds`.
 - If a folder for the ticket already exists (`<ticket>-*`), use it. If it has a `brief.md`, the ticket is already being built: tell the owner that changed ACs change the brief. Keep the existing ids, add new ACs at the end and never reuse a dropped id.
 
