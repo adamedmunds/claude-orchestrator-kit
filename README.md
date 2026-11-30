@@ -71,7 +71,7 @@ Before the plugin, the kit was copied into each repo by an installer: `.claude/a
 4. offers to remove the old `CLAUDE.md` section, showing the exact diff, and removes it only on your yes;
 5. runs the doctor and, on your yes to the list of files, commits the migration's files, and only those, as one commit on a branch. The PR is yours to open.
 
-Old and new can run side by side: the plugin stays quiet in a repo without `.claude/orchestrator-kit.json`, so repos can move one at a time. To roll a migration back, `orchestrator-kit-migrate rollback` shows, then on your yes makes, a revert of its commit on a new branch, and removes the files git never had (in just-for-me mode, the config and the project file).
+Old and new can run side by side: the plugin stays quiet in a repo without `.claude/orchestrator-kit.json`, so repos can move one at a time. To roll a migration back, `orchestrator-kit-migrate rollback` shows, then on your yes makes, a revert of its commit on a new branch. In just-for-me mode it also deletes the config and the project file, which git never had, and undoes only its own edits to `settings.local.json` and `CLAUDE.local.md`, keeping later changes. It copies every file before changing or deleting it.
 
 ## What's in the plugin
 

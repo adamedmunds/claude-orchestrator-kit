@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { loadConfig } from "../plugins/orchestrator-kit/hooks/config.mjs";
-import { diffHunks, fillHeading, pluginHasChange, undoSteps } from "../plugins/orchestrator-kit/scripts/kit-migrate.mjs";
+import { diffHunks, fillHeading, pluginHasChange, reinsertSection, undoJson, undoSteps } from "../plugins/orchestrator-kit/scripts/kit-migrate.mjs";
 import { lineDiff } from "../plugins/orchestrator-kit/scripts/kit-lib.mjs";
 import { legacyKit, legacyPaths, textHash, versionsOf } from "../plugins/orchestrator-kit/scripts/legacy-kit.mjs";
 import { changes, commitAll, fixtureRepo, git, kit, plugin, runScript, snapshot, tempDir } from "./setup-helpers.mjs";
@@ -676,10 +676,11 @@ describe("migrate: commit, the doctor and rolling back", () => {
     const show = migrate(dir, ["rollback"]);
     ok(show);
     assert.match(show.stdout, /1\. create the branch kit-migrate-rollback from main, and revert the migration's commit [0-9a-f]{7} there/);
-    assert.match(show.stdout, /delete \.claude\/orchestrator-kit\.json \(this machine's; git never had it\)/);
-    assert.match(show.stdout, /delete \.claude\/orchestrator-kit\/project\.md/);
-    assert.match(show.stdout, /put back \.claude\/settings\.local\.json from its copy/);
-    assert.match(show.stdout, /put back CLAUDE\.local\.md from its copy/);
+    assert.match(show.stdout, /delete \.claude\/orchestrator-kit\.json: this machine's, never committed; as the migration left it/);
+    assert.match(show.stdout, /delete \.claude\/orchestrator-kit\/project\.md: this machine's, never committed; as the migration left it/);
+    assert.match(show.stdout, /rewrite \.claude\/settings\.local\.json: unchanged since the migration; put back as it was before it/);
+    assert.match(show.stdout, /rewrite CLAUDE\.local\.md: unchanged since the migration; the old workflow section is put back/);
+    assert.match(show.stdout, /a copy of it as it is now goes in .*orchestrator-kit-backups/);
     const id = /--apply --expect ([0-9a-f]{16})/.exec(show.stdout)[1];
     assert.ok(fs.existsSync(file(dir, ".claude/orchestrator-kit.json")), "the show changed nothing");
     for (const args of [["rollback", "--apply"], ["rollback", "--apply", "--expect", "0123456789abcdef"]]) {
@@ -693,6 +694,106 @@ describe("migrate: commit, the doctor and rolling back", () => {
     const now = snapshot(dir);
     for (const f of [...OLD_FILES, "CLAUDE.md", "CLAUDE.local.md", ".claude/settings.local.json", "package.json"]) assert.ok(now[f]?.equals(oldTree[f]), `${f} isn't back as it was`);
     assert.equal(pushToMain(dir), "allow"); // the plugin is quiet; the old kit's hooks are back
+  });
+  // A just-for-me migration, committed and merged, then weeks of use: new
+  // approvals in settings.local.json, a new section in CLAUDE.local.md, the
+  // project file filled in, a new blocked command in the config.
+  function usedForWeeks() {
+    const dir = oldRepo({ claude: false });
+    write(dir, ".gitignore", "CLAUDE.local.md\n.claude/settings.local.json\n");
+    commitAll(dir, "ignore this machine's files");
+    write(dir, ".claude/settings.local.json", `${JSON.stringify({ permissions: { allow: ["Bash(npm test)"] } }, null, 2)}\n`);
+    write(dir, "CLAUDE.local.md", `# Local\n\n${workflowSection(LATEST)}`);
+    migrated(dir, ["--mode", "just-me"]);
+    const cm = migrate(dir, ["claude-md"]);
+    ok(migrate(dir, ["claude-md", "--apply", "--expect", /--apply --expect ([0-9a-f]{16})/.exec(cm.stdout)[1]]));
+    commitIt(dir);
+    git(dir, "switch", "-q", "main");
+    git(dir, "merge", "-q", "--no-ff", "-m", "merge the migration", "kit-migrate");
+    const sl = json(dir, ".claude/settings.local.json");
+    sl.permissions.allow.push("Bash(gh pr view:*)");
+    write(dir, ".claude/settings.local.json", `${JSON.stringify(sl, null, 2)}\n`);
+    fs.appendFileSync(file(dir, "CLAUDE.local.md"), "\n## Added after the migration\n\nThe DB password rotates monthly.\n");
+    fs.appendFileSync(file(dir, ".claude/orchestrator-kit/project.md"), "\nOWNER: weeks of filled-in facts.\n");
+    const cfg = json(dir, ".claude/orchestrator-kit.json");
+    cfg.blockedCommands.push({ command: "npm", args: ["run", "db:drop"] });
+    write(dir, ".claude/orchestrator-kit.json", `${JSON.stringify(cfg, null, 2)}\n`);
+    return dir;
+  }
+  test("rollback keeps what changed since the migration: it undoes only the migration's own edits, says what is lost, and copies everything first", () => {
+    const dir = usedForWeeks();
+    const now = { sl: read(dir, ".claude/settings.local.json"), cl: read(dir, "CLAUDE.local.md"), pj: read(dir, ".claude/orchestrator-kit/project.md"), cfg: read(dir, ".claude/orchestrator-kit.json") };
+    const show = migrate(dir, ["rollback"]);
+    ok(show);
+    assert.match(show.stdout, /delete \.claude\/orchestrator-kit\.json: this machine's, never committed; CHANGED SINCE THE MIGRATION \(below\), and those changes go with it; a copy is kept\n[\s\S]*?\+\s+"db:drop"/);
+    assert.match(show.stdout, /delete \.claude\/orchestrator-kit\/project\.md: [^\n]*CHANGED SINCE THE MIGRATION[\s\S]*?\+ OWNER: weeks of filled-in facts\./);
+    assert.match(show.stdout, /rewrite \.claude\/settings\.local\.json: changed since the migration: only the migration's own edits are undone, and the later changes are kept\.\n[\s\S]*?-\s+"enabledPlugins": \{/);
+    assert.match(show.stdout, /rewrite CLAUDE\.local\.md: changed since the migration: the old workflow section is put back after the line it followed \("# Local"\), and the later changes are kept\n[\s\S]*?\+ ## Agent workflow/);
+    const id = /--apply --expect ([0-9a-f]{16})/.exec(show.stdout)[1];
+    const r = migrate(dir, ["rollback", "--apply", "--expect", id]);
+    ok(r);
+    // Later approvals kept, the migration's plugin switch gone.
+    assert.deepEqual(json(dir, ".claude/settings.local.json"), { permissions: { allow: ["Bash(npm test)", "Bash(gh pr view:*)"] } });
+    // The section is back where it was, and the later section is kept.
+    const cl = read(dir, "CLAUDE.local.md");
+    assert.match(cl, /^# Local\n\n## Agent workflow\n[\s\S]*- \*\*Deploys:\*\* Fridays only\n\n## Added after the migration\n\nThe DB password rotates monthly\.\n$/);
+    // A copy of each file as it was just before, named in the report.
+    for (const [rel, text] of [[".claude/settings.local.json", now.sl], ["CLAUDE.local.md", now.cl], [".claude/orchestrator-kit/project.md", now.pj], [".claude/orchestrator-kit.json", now.cfg]]) {
+      const m = new RegExp(`(?:deleted|rewrote) ${rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(copy of it as it was: (.+)\\)`).exec(r.stdout);
+      assert.ok(m, `${rel}: ${r.stdout}`);
+      assert.equal(fs.readFileSync(m[1], "utf8"), text, rel);
+    }
+    assert.ok(!fs.existsSync(file(dir, ".claude/orchestrator-kit.json")));
+  });
+  test("rollback's id covers the files' contents: a change after the preview is refused", () => {
+    const dir = usedForWeeks();
+    const id = /--apply --expect ([0-9a-f]{16})/.exec(migrate(dir, ["rollback"]).stdout)[1];
+    fs.appendFileSync(file(dir, ".claude/orchestrator-kit/project.md"), "one more fact\n");
+    const r = migrate(dir, ["rollback", "--apply", "--expect", id]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Refusing to roll back/);
+    assert.equal(git(dir, "branch", "--show-current"), "main");
+    assert.ok(fs.existsSync(file(dir, ".claude/orchestrator-kit.json")));
+  });
+  test("whole repo: rollback leaves alone an untracked file the migration never changed", () => {
+    const dir = oldRepo();
+    write(dir, ".claude/settings.local.json", `${JSON.stringify({ permissions: { allow: ["Bash(npm test)"] } }, null, 2)}\n`);
+    migrated(dir);
+    assert.deepEqual(json(dir, ".claude/settings.local.json"), { permissions: { allow: ["Bash(npm test)"] } });
+    commitIt(dir);
+    git(dir, "switch", "-q", "main");
+    git(dir, "merge", "-q", "--no-ff", "-m", "merge", "kit-migrate");
+    const later = `${JSON.stringify({ permissions: { allow: ["Bash(npm test)", "Bash(gh pr view:*)"] }, env: { X: "1" } }, null, 2)}\n`;
+    write(dir, ".claude/settings.local.json", later);
+    const show = migrate(dir, ["rollback"]);
+    assert.doesNotMatch(show.stdout, /settings\.local\.json/);
+    ok(migrate(dir, ["rollback", "--apply", "--expect", /--apply --expect ([0-9a-f]{16})/.exec(show.stdout)[1]]));
+    assert.equal(read(dir, ".claude/settings.local.json"), later);
+  });
+  test("with .claude/ ignored and the old kit force-added, the settings change goes in with the removal", () => {
+    const dir = oldRepo();
+    write(dir, ".gitignore", ".claude/\ndocs/agents/\n");
+    git(dir, "add", ".gitignore");
+    git(dir, "commit", "-q", "-m", "ignore .claude/");
+    migrated(dir, ["--mode", "just-me"]);
+    const { show } = commitIt(dir);
+    assert.match(show.stdout, /^ {2}change {2}\.claude\/settings\.json$/m);
+    assert.doesNotMatch(git(dir, "show", "HEAD:.claude/settings.json"), /\.claude\/hooks\//);
+    assert.match(git(dir, "show", "--name-status", "--format=", "HEAD"), /D\t\.claude\/hooks\/command-guard\.mjs/);
+  });
+  test("commit refuses to remove a hook the committed settings.json still runs", () => {
+    const dir = oldRepo();
+    const wiring = json(dir, ".claude/settings.json").hooks;
+    migrated(dir);
+    // Something puts the old wiring back after --apply.
+    const s = json(dir, ".claude/settings.json");
+    write(dir, ".claude/settings.json", JSON.stringify({ ...s, hooks: wiring }, null, 2));
+    const show = migrate(dir, ["commit"]);
+    assert.match(show.stdout, /the commit removes [^\n]*\.claude\/hooks\/command-guard\.mjs[^\n]*, but the \.claude\/settings\.json it commits still runs them/);
+    const r = migrate(dir, ["commit", "--apply", "--expect", /--apply --expect ([0-9a-f]{16})/.exec(show.stdout)[1]]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Refusing to commit: the commit removes/);
+    assert.equal(git(dir, "rev-list", "--count", "main..kit-migrate"), "0");
   });
   test("commit refuses off the migration's branch, or with no migration", () => {
     const dir = oldRepo();
@@ -763,6 +864,55 @@ describe("pluginHasChange", () => {
     assert.equal(diffHunks(d).length, 2);
     assert.equal(pluginHasChange("b\nc\nX\nd\ne\n", d), false);
     assert.equal(pluginHasChange("b\nc\nX\nd\ne\nf\ng\nh\nY\ni\nj\n", d), true);
+  });
+});
+
+describe("pluginHasChange at the edges", () => {
+  const kitText = "a1\nb1\nc1\nd1\ne1\nf1\ng1\nh1\n";
+  test("a hunk at the file's start must be at the plugin's start", () => {
+    const d = lineDiff(kitText, "b1\nc1\nd1\ne1\nf1\ng1\nh1\n", 2);
+    assert.equal(pluginHasChange("b1\nc1\nd1\nz\n", d), true);
+    assert.equal(pluginHasChange("z\nb1\nc1\nd1\n", d), false);
+  });
+  test("a hunk at the file's end must be at the plugin's end", () => {
+    const d = lineDiff(kitText, "a1\nb1\nc1\nd1\ne1\nf1\ng1\n", 2);
+    assert.equal(pluginHasChange("z\nf1\ng1\n", d), true);
+    assert.equal(pluginHasChange("f1\ng1\nz\n", d), false);
+  });
+  test("context of only brackets or blank lines on a side isn't enough", () => {
+    const kit = "a\nb\nc\n}\n\nx\n}\n\nd\ne\nf\n";
+    const d = lineDiff(kit, "a\nb\nc\n}\n\n}\n\nd\ne\nf\n", 2);
+    assert.equal(pluginHasChange("q\n}\n\n}\n\nr\n", d), false);
+  });
+});
+
+describe("undoJson", () => {
+  test("undoes the migration's own edits and keeps later ones", () => {
+    const before = { permissions: { allow: ["a"] }, hooks: { Stop: [1] } };
+    const after = { permissions: { allow: ["a"] }, enabledPlugins: { p: false } };
+    const now = { permissions: { allow: ["a", "b"] }, enabledPlugins: { p: false }, env: { X: "1" } };
+    const r = undoJson(before, after, now);
+    assert.deepEqual(r.value, { permissions: { allow: ["a", "b"] }, env: { X: "1" }, hooks: { Stop: [1] } });
+    assert.deepEqual(r.conflicts, []);
+  });
+  test("a value changed by both is kept as it is now, and named", () => {
+    const r = undoJson({ k: 1 }, { k: 2 }, { k: 3 });
+    assert.deepEqual(r.value, { k: 3 });
+    assert.deepEqual(r.conflicts, ["k"]);
+  });
+});
+
+describe("reinsertSection", () => {
+  const cs = { lines: ["## Agent workflow", "", "facts"], anchor: "intro" };
+  test("after the line it followed, a blank line each side", () => {
+    assert.equal(reinsertSection("# T\n\nintro\n\n## Later\n", cs).text, "# T\n\nintro\n\n## Agent workflow\n\nfacts\n\n## Later\n");
+    assert.equal(reinsertSection("# T\n\nintro\n## Later", cs).text, "# T\n\nintro\n\n## Agent workflow\n\nfacts\n\n## Later");
+  });
+  test("at the end when that line is gone; not at all when the section is back", () => {
+    const r = reinsertSection("# T\n\nother\n", cs);
+    assert.equal(r.text, "# T\n\nother\n\n## Agent workflow\n\nfacts\n");
+    assert.match(r.where, /at the end/);
+    assert.equal(reinsertSection("# T\n\n## Agent workflow\n", cs), null);
   });
 });
 

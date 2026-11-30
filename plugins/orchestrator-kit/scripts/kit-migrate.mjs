@@ -223,20 +223,33 @@ export function oldCopy(root) {
   return { files: present, best, missing };
 }
 
-// A lineDiff's hunks: [{ before: [lines], after: [lines] }], each with its
-// context lines, in order ("  ..." separates hunks).
+// A lineDiff's hunks: [{ before, after, lead, trail, atStart, atEnd }]:
+// the hunk's lines as the kit had them and as the repo has them, each with
+// its context lines; the context before the first change and after the
+// last; and whether it starts at the file's first line or ends at its last
+// ("  ..." marks the lines left out between and around hunks).
 export function diffHunks(d) {
   const hunks = [];
   let cur = null;
-  for (const line of d.split("\n")) {
+  const rows = d.split("\n");
+  rows.forEach((line, i) => {
     if (line === "  ...") {
+      if (cur) cur.atEnd = false;
       cur = null;
-      continue;
+      return;
     }
-    if (!cur) hunks.push((cur = { before: [], after: [] }));
+    if (!cur) hunks.push((cur = { before: [], after: [], ops: [], atStart: i === 0, atEnd: true }));
     const [op, text] = [line.slice(0, 1), line.slice(2)];
+    cur.ops.push([op, text]);
     if (op !== "+") cur.before.push(text);
     if (op !== "-") cur.after.push(text);
+  });
+  for (const h of hunks) {
+    const first = h.ops.findIndex(([op]) => op !== " ");
+    const last = h.ops.length - 1 - [...h.ops].reverse().findIndex(([op]) => op !== " ");
+    h.lead = h.ops.slice(0, Math.max(first, 0)).map(([, t]) => t);
+    h.trail = h.ops.slice(last + 1).map(([, t]) => t);
+    delete h.ops;
   }
   return hunks.filter((h) => h.before.join("\n") !== h.after.join("\n"));
 }
@@ -264,11 +277,24 @@ export function codeRecommendation(f) {
   return { rec: "decide", why: `The plugin's ${counterpart} doesn't have this change as it is here` };
 }
 // Whether `pluginText` has every hunk of `diff` (a lineDiff) as changed, its
-// lines together and in order, and none of them as it was before.
+// lines together and in order, and none of them as it was before. A hunk at
+// the file's start or end must be at the same edge of the plugin's file,
+// and each side of it that isn't at an edge needs a context line with
+// something in it besides brackets and punctuation (a lone "}" matches
+// anywhere).
+const TRIVIAL = /^[\s{}()[\];,]*$/;
 export function pluginHasChange(pluginText, diff) {
-  const pluginLines = normalize(pluginText).split("\n");
+  const pluginLines = normalize(pluginText).replace(/\n$/, "").split("\n");
   const hunks = diffHunks(diff);
-  return hunks.length > 0 && hunks.every((h) => hasRun(pluginLines, h.after) && !hasRun(pluginLines, h.before));
+  const at = (lines, i) => lines.every((l, k) => pluginLines[i + k]?.trimEnd() === l.trimEnd());
+  const placed = (h) => {
+    if (h.atStart && h.atEnd) return h.after.length === pluginLines.length && at(h.after, 0);
+    if (h.atStart) return at(h.after, 0);
+    if (h.atEnd) return at(h.after, pluginLines.length - h.after.length);
+    return hasRun(pluginLines, h.after);
+  };
+  const anchored = (h) => (h.atStart || h.lead.some((l) => !TRIVIAL.test(l))) && (h.atEnd || h.trail.some((l) => !TRIVIAL.test(l)));
+  return hunks.length > 0 && hunks.every((h) => anchored(h) && placed(h) && !hasRun(pluginLines, h.before));
 }
 
 // --- the old CLAUDE.md section -----------------------------------------------------
@@ -994,7 +1020,34 @@ function backupMaker(root, commonDir) {
     made[rel] = to;
     return to;
   };
-  return { backup, made };
+  // A copy of `rel` as it is now, under `label` in the same run folder,
+  // whatever git knows of it. Returns its path, or null if there's no file.
+  const keep = (rel, label) => {
+    if (!exists(root, rel)) return null;
+    if (!run) {
+      const base = path.join(commonDir, "orchestrator-kit-backups", timestamp());
+      run = base;
+      for (let i = 2; fs.existsSync(run); i++) run = `${base}-${i}`;
+    }
+    const to = path.join(run, label, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(abs(root, rel), to);
+    return to;
+  };
+  return { backup, made, keep, dir: () => run };
+}
+
+// What the migration left in the untracked files it changed or made that
+// rollback may change again (the config, the project file, and files it
+// edited): { rel: { hash, copy } }, so rollback can tell later edits apart.
+function leftByMigration(root, applied, keep) {
+  const out = {};
+  const kitOwn = (rel) => rel === CONFIG_REL || rel.startsWith(`${path.posix.dirname(PROJECT_REL)}/`);
+  for (const rel of [...(applied.changedUntracked ?? []), ...(applied.created ?? []).filter(kitOwn)]) {
+    const copy = keep(rel, "after-migration");
+    if (copy) out[rel] = { hash: sha(fs.readFileSync(copy)), copy };
+  }
+  return out;
 }
 
 // --- apply -------------------------------------------------------------------------
@@ -1004,7 +1057,7 @@ function apply(repo, g, opts) {
   const { report, plan } = g;
   const before = untrackedFiles(root);
   if (!before) return fail("git ls-files failed here. Nothing was written.");
-  const { backup, made: backups } = backupMaker(root, commonDir);
+  const { backup, made: backups, keep } = backupMaker(root, commonDir);
   // Untracked files kit-init may rewrite get a copy too.
   for (const rel of [LOCAL_SETTINGS]) if (rel in before) backup(rel);
   const done = [];
@@ -1088,15 +1141,18 @@ function apply(repo, g, opts) {
 
   // The state, for claude-md, commit and rollback: what this run changed,
   // and the untracked files that were there before it (the owner's).
+  const applied = changesSince(root, plan.head, before);
   writeState(gitDir, {
     branch: plan.branch,
     start: plan.head,
     startBranch: report.startBranch,
     mode: opts.mode,
     before,
-    applied: changesSince(root, plan.head, before),
+    applied,
     backups,
+    left: leftByMigration(root, applied, keep),
     claudeMd: null,
+    claudeSection: null,
     commit: null,
   });
 
@@ -1144,7 +1200,15 @@ function claudeMd(repo, args) {
   // The one place the kit writes CLAUDE.md: the owner approved this exact change.
   safeWrite(abs(root, section.rel), after, { stopAt: root });
   state.claudeMd = section.rel;
-  if (saved) state.backups = { ...state.backups, [section.rel]: saved };
+  if (saved) {
+    state.backups = { ...state.backups, [section.rel]: saved };
+    // What rollback needs to put the section back into a file that has
+    // changed since: the section, and the line it came after.
+    const removed = section.lines.slice(section.start, section.end);
+    while (removed.length && removed.at(-1).trim() === "") removed.pop();
+    const anchor = section.lines.slice(0, section.start).filter((l) => l.trim()).at(-1) ?? null;
+    state.claudeSection = { rel: section.rel, lines: removed, anchor, afterHash: sha(fs.readFileSync(abs(root, section.rel))) };
+  }
   writeState(gitDir, state);
   console.log(
     `Removed the old workflow section from ${section.rel}. ${tracked ? "The migration's commit includes it." : `git doesn't track ${section.rel}, so it isn't committed. A copy of it as it was is in ${saved}; rollback puts it back.`}`,
@@ -1172,15 +1236,29 @@ function commitPlan(root, state) {
   const add = [];
   const rm = [];
   const left = [];
-  for (const rel of [...c.created, ...c.changed]) {
+  // Untracked files the migration made: this machine's stay out, and ignored
+  // ones go in only where the kit means them to be committed.
+  for (const rel of c.created) {
     if (machineOnly(rel)) continue;
-    const ok = !machineOnly(rel) && (applied.has(rel) || followUp(rel)) && (!ignored(rel) || forced(rel));
-    (ok ? add : left).push(rel);
+    ((applied.has(rel) || followUp(rel)) && (!ignored(rel) || forced(rel)) ? add : left).push(rel);
   }
-  for (const rel of c.deleted) (!machineOnly(rel) && (applied.has(rel) || followUp(rel)) ? rm : left).push(rel);
+  // Tracked files the migration changed or removed always go in, ignored or
+  // not: with .claude/ ignored (the old kit force-added), the settings change
+  // that unwires the removed hooks must go in with the removal.
+  for (const rel of c.changed) (applied.has(rel) || followUp(rel) ? add : left).push(rel);
+  for (const rel of c.deleted) (applied.has(rel) || followUp(rel) ? rm : left).push(rel);
   const mine = Object.keys(state.before).filter((rel) => exists(root, rel));
-  return { add: add.sort(), rm: rm.sort(), left: left.sort(), mine };
+  // Removed files that the settings.json being committed still runs.
+  let settingsText = "";
+  if (add.includes(SETTINGS)) settingsText = readTextFile(abs(root, SETTINGS)).text ?? "";
+  else if (!rm.includes(SETTINGS)) settingsText = git(["show", `HEAD:${SETTINGS}`], root) ?? "";
+  const pattern = (rel) => new RegExp(rel.split("/").map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]+"));
+  const dangling = rm.filter((rel) => pattern(rel).test(settingsText));
+  return { add: add.sort(), rm: rm.sort(), left: left.sort(), mine, dangling };
 }
+
+const danglingWords = (list) =>
+  `the commit removes ${list.join(", ")}, but the ${SETTINGS} it commits still runs ${list.length > 1 ? "them" : "it"}: teammates' hooks would fail on every tool call. ${SETTINGS} must lose that wiring in the same commit; check it (git diff -- ${SETTINGS}).`;
 
 function commit(repo, args) {
   const { root, gitDir } = repo;
@@ -1214,11 +1292,13 @@ function commit(repo, args) {
     const lw = leftWords();
     if (lw.length) console.log(`\nNot in the commit:\n  ${lw.join("\n  ")}`);
     if (foreign.length) console.log(`\nStaged, and not the migration's (unstage them before committing):\n${foreign.map((rel) => `    ${rel}`).join("\n")}`);
+    if (p.dangling.length) console.log(`\n${danglingWords(p.dangling)}`);
     console.log(`\nCommit: ${id}\nTo make exactly this commit: orchestrator-kit-migrate commit --apply --expect ${id}`);
     return 0;
   }
   if (args.expect !== id)
     return fail(`Refusing to commit: the files changed since the list was shown, or the id is wrong (id ${id}, expected ${args.expect ?? "none"}). Show it again (orchestrator-kit-migrate commit) and ask again. Nothing was committed.`);
+  if (p.dangling.length) return fail(`Refusing to commit: ${danglingWords(p.dangling)} Nothing was committed.`);
   if (foreign.length)
     return fail(`Refusing to commit: these are staged and aren't the migration's:\n${foreign.map((rel) => `  ${rel}`).join("\n")}\nUnstage them (git restore --staged -- <file>) and run this again. Nothing was committed.`);
   if (!paths.length && !amend) return fail("Nothing to commit.");
@@ -1256,12 +1336,163 @@ function commit(repo, args) {
 
 // --- rollback -------------------------------------------------------------------------
 
+// A JSON value with the migration's own change (`before` to `after`) undone
+// in `now`, keeping everything changed since: where `now` still has the
+// migration's value, it goes back to `before` (undefined: the key goes);
+// where `now` differs, objects are undone key by key, and anything else is
+// kept as it is and named in `conflicts`.
+export function undoJson(before, after, now, at = "", conflicts = []) {
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  if (same(after, now)) return { value: structuredClone(before), conflicts };
+  if (same(before, after)) return { value: now, conflicts };
+  if ((before === undefined || isObject(before)) && (after === undefined || isObject(after)) && isObject(now)) {
+    const out = {};
+    for (const k of new Set([...Object.keys(now), ...Object.keys(before ?? {}), ...Object.keys(after ?? {})])) {
+      const r = undoJson(before?.[k], after?.[k], now[k], at ? `${at}.${k}` : k, conflicts);
+      if (r.value !== undefined) out[k] = r.value;
+    }
+    return { value: out, conflicts };
+  }
+  conflicts.push(at || "the whole file");
+  return { value: now, conflicts };
+}
+
+// `text` with the removed workflow section (claudeSection: its lines and the
+// line it came after) put back after that line, or at the end when that
+// line is gone. { text, where }, or null when the file has the section again.
+export function reinsertSection(text, cs) {
+  const bom = text.startsWith("﻿");
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = (bom ? text.slice(1) : text).split(/\r?\n/);
+  if (lines.some((l) => /^##\s+Agent workflow\s*$/.test(l))) return null;
+  let where;
+  let at;
+  if (cs.anchor === null) {
+    at = 0;
+    where = "at the top, where it was";
+  } else {
+    const i = lines.lastIndexOf(cs.anchor);
+    if (i >= 0) {
+      at = i + 1;
+      where = `after the line it followed ("${cs.anchor.slice(0, 60)}")`;
+    } else {
+      at = lines.length && lines.at(-1) === "" ? lines.length - 1 : lines.length;
+      where = "at the end (the line it followed is gone)";
+    }
+  }
+  // A blank line on each side where the neighbouring line has text.
+  const insert = [...(at > 0 && lines[at - 1].trim() !== "" ? [""] : []), ...cs.lines, ...(at < lines.length && lines[at].trim() !== "" ? [""] : [])];
+  lines.splice(at, 0, ...insert);
+  return { text: `${bom ? "﻿" : ""}${lines.join(eol)}`, where };
+}
+
+// What rollback does to the files git never had, after the revert:
+// [{ rel, kind: "delete" | "write" | "leave", text, note, diff }].
+function rollbackActions(root, state, inCommit) {
+  const actions = [];
+  const tracked = (rel) => git(["ls-files", "--error-unmatch", "--", rel], root) !== null;
+  const readNow = (rel) => (exists(root, rel) ? fs.readFileSync(abs(root, rel), "utf8") : null);
+  const left = state.left ?? {};
+  const kitOwn = (rel) => rel === CONFIG_REL || rel.startsWith(`${path.posix.dirname(PROJECT_REL)}/`);
+  const handled = new Set();
+
+  // The config and the project file: this machine's, never committed. Gone,
+  // the plugin goes quiet. Changed since the migration: shown, and copied.
+  for (const rel of Object.keys(left).filter(kitOwn)) {
+    const now = readNow(rel);
+    if (now === null || inCommit.has(rel) || tracked(rel)) continue;
+    handled.add(rel);
+    const changed = sha(Buffer.from(now)) !== left[rel].hash;
+    actions.push({
+      rel,
+      kind: "delete",
+      note: changed ? "this machine's, never committed; CHANGED SINCE THE MIGRATION (below), and those changes go with it; a copy is kept" : "this machine's, never committed; as the migration left it",
+      diff: changed ? lineDiff(fs.readFileSync(left[rel].copy, "utf8"), now) : null,
+    });
+  }
+
+  // Untracked files the migration changed: back as they were before it
+  // when unchanged since; otherwise only its own edits undone.
+  for (const rel of state.applied?.changedUntracked ?? []) {
+    if (handled.has(rel) || tracked(rel)) continue;
+    handled.add(rel);
+    const beforeCopy = state.backups?.[rel];
+    const now = readNow(rel);
+    if (!beforeCopy || !fs.existsSync(beforeCopy)) {
+      actions.push({ rel, kind: "leave", note: "the migration changed it, but no copy from before was kept; left as it is" });
+      continue;
+    }
+    const before = fs.readFileSync(beforeCopy, "utf8");
+    if (now === null) {
+      actions.push({ rel, kind: "write", text: before, note: "gone now; put back as it was before the migration" });
+      continue;
+    }
+    if (sha(Buffer.from(now)) === left[rel]?.hash) {
+      actions.push({ rel, kind: "write", text: before, note: "unchanged since the migration; put back as it was before it", diff: lineDiff(now, before) });
+      continue;
+    }
+    const afterText = left[rel]?.copy && fs.existsSync(left[rel].copy) ? fs.readFileSync(left[rel].copy, "utf8") : null;
+    if (rel.endsWith(".json") && afterText !== null) {
+      try {
+        const parse = (t) => JSON.parse(t.replace(/^﻿/, ""));
+        const r = undoJson(parse(before), parse(afterText), parse(now));
+        const text = formatJson(r.value, readJsonFile(abs(root, rel)));
+        const kept = r.conflicts.length ? ` Changed by both, so left as they are now: ${r.conflicts.join(", ")}.` : "";
+        if (text === now) actions.push({ rel, kind: "leave", note: `changed since the migration, and nothing of the migration's own edits is left to undo.${kept}` });
+        else
+          actions.push({
+            rel,
+            kind: "write",
+            text,
+            note: `changed since the migration: only the migration's own edits are undone, and the later changes are kept.${kept}`,
+            diff: lineDiff(now, text),
+          });
+        continue;
+      } catch {}
+    }
+    actions.push({ rel, kind: "leave", note: `changed since the migration; left as it is. Its copy from before the migration: ${beforeCopy}` });
+  }
+
+  // Untracked files the migration removed (the old installer's side file).
+  for (const rel of state.applied?.deletedUntracked ?? []) {
+    if (handled.has(rel)) continue;
+    handled.add(rel);
+    const beforeCopy = state.backups?.[rel];
+    if (exists(root, rel)) actions.push({ rel, kind: "leave", note: "the migration removed it, and there's a new one now; left as it is" });
+    else if (beforeCopy && fs.existsSync(beforeCopy)) actions.push({ rel, kind: "write", text: fs.readFileSync(beforeCopy, "utf8"), note: "the migration removed it; put back" });
+  }
+
+  // The old workflow section, removed from a file git doesn't track.
+  const cs = state.claudeSection;
+  if (cs && !handled.has(cs.rel) && !tracked(cs.rel)) {
+    const now = readNow(cs.rel);
+    const beforeCopy = state.backups?.[cs.rel];
+    if (now === null) {
+      if (beforeCopy && fs.existsSync(beforeCopy)) actions.push({ rel: cs.rel, kind: "write", text: fs.readFileSync(beforeCopy, "utf8"), note: "gone now; put back as it was before the migration" });
+    } else if (sha(Buffer.from(now)) === cs.afterHash && beforeCopy && fs.existsSync(beforeCopy)) {
+      const before = fs.readFileSync(beforeCopy, "utf8");
+      actions.push({ rel: cs.rel, kind: "write", text: before, note: "unchanged since the migration; the old workflow section is put back", diff: lineDiff(now, before) });
+    } else {
+      const r = reinsertSection(now, cs);
+      if (!r) actions.push({ rel: cs.rel, kind: "leave", note: "it has an \"## Agent workflow\" section again; left as it is" });
+      else
+        actions.push({
+          rel: cs.rel,
+          kind: "write",
+          text: r.text,
+          note: `changed since the migration: the old workflow section is put back ${r.where}, and the later changes are kept`,
+          diff: lineDiff(now, r.text),
+        });
+    }
+  }
+  return actions;
+}
+
 // Undoing a migration whose commit is in HEAD's history: a revert of that
-// commit on a new branch, then this machine's files it left (the config and
-// project file in just-for-me mode, which git never had) removed, and the
-// untracked files it changed put back from their copies.
+// commit on a new branch, then the files git never had dealt with (see
+// rollbackActions). Every file it changes or deletes is copied first.
 function rollback(repo, args) {
-  const { root, gitDir } = repo;
+  const { root, gitDir, commonDir } = repo;
   const state = readState(gitDir);
   if (!state?.commit) return fail("No committed migration recorded here (orchestrator-kit-migrate commit). Revert the migration's commit by hand.");
   if (spawnSync("git", ["merge-base", "--is-ancestor", state.commit, "HEAD"], { cwd: root }).status !== 0)
@@ -1271,21 +1502,27 @@ function rollback(repo, args) {
   const branch = `${state.branch}-rollback`;
   if (git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], root) !== null) return fail(`The branch ${branch} already exists. Delete it first. Nothing was changed.`);
   const inCommit = new Set((git(["show", "--name-only", "--format=", "-z", state.commit], root) ?? "").split("\0").filter(Boolean));
-  const tracked = (rel) => git(["ls-files", "--error-unmatch", "--", rel], root) !== null;
-  // What the migration made that git doesn't have, and won't remove.
-  const created = (state.applied?.created ?? []).filter((rel) => exists(root, rel) && !inCommit.has(rel) && !tracked(rel));
-  const kitOwn = created.filter((rel) => rel === CONFIG_REL || rel.startsWith(`${path.posix.dirname(PROJECT_REL)}/`));
-  const restore = Object.entries(state.backups ?? {}).filter(([rel, copy]) => !tracked(rel) && fs.existsSync(copy));
-  const id = sha(JSON.stringify({ head: git(["rev-parse", "HEAD"], root), commit: state.commit, kitOwn, restore }));
-  const steps = [
-    `create the branch ${branch} from ${git(["branch", "--show-current"], root) || "HEAD"}, and revert the migration's commit ${state.commit.slice(0, 7)} there (the old kit's files come back${state.mode === "whole-repo" ? ", the kit config goes" : ""})`,
-    ...kitOwn.map((rel) => `delete ${rel} (this machine's; git never had it)`),
-    ...restore.map(([rel, copy]) => `put back ${rel} from its copy, ${copy}`),
-  ];
+  const actions = rollbackActions(root, state, inCommit);
+  const current = (rel) => (exists(root, rel) ? sha(fs.readFileSync(abs(root, rel))) : null);
+  // The id covers what each file is now and what it becomes.
+  const id = sha(
+    JSON.stringify({
+      head: git(["rev-parse", "HEAD"], root),
+      commit: state.commit,
+      actions: actions.map((a) => [a.rel, a.kind, current(a.rel), a.text === undefined ? null : sha(a.text)]),
+    }),
+  );
+  const from = git(["branch", "--show-current"], root) || "HEAD";
+  const changes = actions.filter((a) => a.kind !== "leave");
+  const describe = (a) => `${a.kind === "delete" ? "delete" : "rewrite"} ${a.rel}: ${a.note}${a.diff ? `\n${indent(a.diff, "        ")}` : ""}`;
+
   if (!args.apply) {
-    console.log(`Rolling back the migration would:\n${steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n")}`);
-    const others = created.filter((rel) => !kitOwn.includes(rel));
-    if (others.length) console.log(`\nLeft as they are (made during the migration, not committed):\n${others.map((rel) => `  ${rel}`).join("\n")}`);
+    console.log(`Rolling back the migration would:`);
+    console.log(`  1. create the branch ${branch} from ${from}, and revert the migration's commit ${state.commit.slice(0, 7)} there (the old kit's files come back${state.mode === "whole-repo" ? ", the kit config goes" : ""})`);
+    changes.forEach((a, i) => console.log(`  ${i + 2}. ${describe(a)}`));
+    const leave = actions.filter((a) => a.kind === "leave");
+    if (leave.length) console.log(`\nLeft as they are:\n${leave.map((a) => `  ${a.rel}: ${a.note}`).join("\n")}`);
+    if (changes.length) console.log(`\nBefore any of these files is changed or deleted, a copy of it as it is now goes in ${path.join(commonDir, "orchestrator-kit-backups")}, in a folder for this run.`);
     console.log(`\nWithout ${CONFIG_REL}, the plugin's hooks do nothing in this repo, and the old kit's hooks run again.\nRollback: ${id}\nTo do exactly this: orchestrator-kit-migrate rollback --apply --expect ${id}`);
     return 0;
   }
@@ -1299,15 +1536,24 @@ function rollback(repo, args) {
     run(["revert", "--abort"]);
     return fail(`git revert of ${state.commit.slice(0, 7)} failed (${firstLine(r.stderr) || firstLine(r.stdout)}), and was aborted. You're on ${branch}; nothing else was changed. Revert it by hand, resolving the conflicts.`);
   }
-  for (const rel of kitOwn) fs.rmSync(abs(root, rel), { force: true });
+  // Copies first, all of them, before anything is changed.
+  const { keep } = backupMaker(root, commonDir);
+  const copies = {};
+  for (const a of changes) copies[a.rel] = keep(a.rel, "before-rollback");
+  const done = [];
+  try {
+    for (const a of changes) {
+      if (a.kind === "delete") fs.rmSync(abs(root, a.rel), { force: true });
+      else safeWrite(abs(root, a.rel), a.text, { stopAt: root });
+      done.push(`${a.kind === "delete" ? "deleted" : "rewrote"} ${a.rel}${copies[a.rel] ? ` (copy of it as it was: ${copies[a.rel]})` : ""}`);
+    }
+  } catch (e) {
+    return fail(`Rolled back part way (${e.message}). Done:\n${done.map((d) => `  ${d}`).join("\n") || "  only the revert"}\nCopies of each file as it was: ${Object.values(copies).filter(Boolean).join(", ") || "none"}`);
+  }
   try {
     fs.rmdirSync(abs(root, path.posix.dirname(PROJECT_REL)));
   } catch {}
-  for (const [rel, copy] of restore) {
-    fs.mkdirSync(path.dirname(abs(root, rel)), { recursive: true });
-    fs.copyFileSync(copy, abs(root, rel));
-  }
-  console.log(`Rolled back, on ${branch}:\n${steps.map((s) => `  ${s}`).join("\n")}\n\nThe PR is the owner's to open: git push -u origin ${branch}, then gh pr create.`);
+  console.log(`Rolled back, on ${branch}:\n  reverted the migration's commit ${state.commit.slice(0, 7)}${done.length ? `\n${done.map((d) => `  ${d}`).join("\n")}` : ""}\n\nThe PR is the owner's to open: git push -u origin ${branch}, then gh pr create.`);
   return 0;
 }
 
