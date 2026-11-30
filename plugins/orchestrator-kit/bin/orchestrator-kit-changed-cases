@@ -1,0 +1,7 @@
+#!/bin/sh
+# Changes to existing acceptance cases (scripts/changed-cases.mjs): which are
+# changes to agreed behaviour, and which are maintenance.
+#   orchestrator-kit-changed-cases --worktree <dir> --base <ref> [--evidence <evidence.json>] [--out <file>]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-changed-cases.cmd instead.
+exec node "$(dirname "$0")/../scripts/changed-cases.mjs" "$@"
