@@ -9,27 +9,25 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { prReadiness, validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
+import { appProblem, headMovedAt, listenersOn, processStart } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import {
   acceptanceFailures,
-  appProblem,
   checklistDrift,
   descendants,
   draftForBuild,
   draftProblems,
   failNote,
   findShell,
-  headMovedAt,
   judge,
   keepForVerifier,
   killTree,
-  listenersOn,
   parseArgs,
-  processStart,
   queryFailure,
   runQuery,
   runTree,
@@ -316,9 +314,9 @@ describe("the app, and stopping what runs too long", () => {
   test("it started in the same second or earlier: refused, naming the process and its pid", () => {
     assert.equal(
       appProblem({ url, found: one(at(1000), "com.docker.backend.exe", 77), moved: 1000 }),
-      "the app at http://127.0.0.1:3100 (com.docker.backend.exe, pid 77) was started before the latest commit; restart it from the worktree, then re-verify",
+      "the app at http://127.0.0.1:3100 (com.docker.backend.exe, pid 77) was started before HEAD's log was last written (a commit, or git housekeeping such as gc); restart it from the worktree, then re-verify",
     );
-    assert.match(appProblem({ url, found: one(at(900)), moved: 1000 }), /was started before the latest commit/);
+    assert.match(appProblem({ url, found: one(at(900)), moved: 1000 }), /was started before HEAD's log was last written/);
   });
   test("nothing listening, more than one process, a start time or HEAD move that can't be read, a lookup that failed: refused", () => {
     assert.match(appProblem({ url, found: { listeners: [] }, moved: 1000 }), /^nothing is listening on port 3100 \(http:\/\/127\.0\.0\.1:3100\)/);
@@ -494,6 +492,19 @@ describe("arguments", () => {
     assert.match(parseArgs([...base, "--runner", "node-test", "--page-url", "http://x"]).error, /https URL/);
     assert.match(parseArgs([...base, "--runner", "node-test", "--bogus", "1"]).error, /Unknown argument/);
   });
+  test("--app-url may be given once for each app; the first is the one the acceptance cases run against", () => {
+    const { opts } = parseArgs([...base, "--app-url", "http://127.0.0.1:4000", "--runner", "node-test"]);
+    assert.deepEqual(opts.appUrls, ["http://127.0.0.1:3100", "http://127.0.0.1:4000"]);
+    assert.equal(opts.appUrl, "http://127.0.0.1:3100");
+    assert.match(parseArgs([...base, "--app-url", "nope", "--runner", "node-test"]).error, /--app-url must be an http\(s\) URL, not "nope"/);
+    assert.match(parseArgs([...base, "--runner", "node-test", "--pr", "1", "--pr", "2"]).error, /--pr is given twice/);
+  });
+  test("--service-url may be given once for each shared service, but never on an --app-url's port", () => {
+    const { opts } = parseArgs([...base, "--service-url", "http://127.0.0.1:54321", "--service-url", "ws://localhost:9099", "--runner", "node-test"]);
+    assert.deepEqual(opts.serviceUrls, ["http://127.0.0.1:54321", "ws://localhost:9099"]);
+    assert.match(parseArgs([...base, "--service-url", "http://localhost:3100/auth", "--runner", "node-test"]).error, /--app-url http:\/\/127\.0\.0\.1:3100 and --service-url http:\/\/localhost:3100\/auth name the same port/);
+    assert.match(parseArgs([...base, "--service-url", "nope", "--runner", "node-test"]).error, /--service-url must be an http\(s\) or ws\(s\) URL, not "nope"/);
+  });
   test("the tag pattern picks the ticket's tag and not a longer one", () => {
     const re = new RegExp(tagPattern("ABC-1"), "i");
     assert.match("refunds @ABC-1", re);
@@ -526,6 +537,13 @@ test("the API refuses over 1000", { tag: "@${TICKET}" }, async ({ page, request 
     expect(res.status()).toBe(400);
     expect((await res.json()).error).toBe("Refunds over 1000.00 need a manager's approval");
   });
+});
+`;
+// A case that reaches a shared local service when SERVICE_URL is set.
+const SERVICE_SPEC = `import { test } from "../_kit/ac";
+
+test("the shared service, when there is one", { tag: "@${TICKET}" }, async ({ request }) => {
+  if (process.env.SERVICE_URL) await request.get(process.env.SERVICE_URL);
 });
 `;
 // An existing case on main, which the ticket changes (a flagged change).
@@ -650,8 +668,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     commitAll(wt, message);
     return git(wt, "rev-parse", "HEAD");
   };
-  const reverify = (more = [], { url = app.url, dir = evidence } = {}) =>
-    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--runner", "node-test", ...more], wt, env);
+  const reverify = (more = [], { url = app.url, dir = evidence, extraEnv = {} } = {}) =>
+    runScript("reverify.mjs", ["--worktree", wt, "--evidence-dir", dir, "--app-url", url, "--runner", "node-test", ...more], wt, { ...env, ...extraEnv });
   // A copy of the evidence folder, for a run that mustn't touch the real one.
   const copyEvidence = (name) => {
     const dir = path.join(tmp, name);
@@ -688,6 +706,7 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
       "db/refunds.json": JSON.stringify([{ id: 1, reason: "Damaged item" }]),
       "acceptance/refunds/reason.spec.ts": WEB_SPEC,
       "acceptance/refunds/list.spec.ts": LIST_SPEC("Refunds issued"),
+      "acceptance/refunds/service.spec.ts": SERVICE_SPEC,
     });
     await restartApp();
 
@@ -724,7 +743,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
       const r = runScript(name, args, wt);
       assert.equal(r.status, 0, `${name}: ${r.stderr}`);
     }
-    const library = { commit: sha.A, baseCommit: null, ranAt: "2026-11-30T14:00:00Z", total: 3, passed: 3, failed: 0, ticketFailed: 0, brokeIt: [], alreadyBroken: [], unreliable: [], setAside: 0 };
+    // The library ran at A against this app (so after it started).
+    const library = { commit: sha.A, baseCommit: null, ranAt: new Date().toISOString(), total: 3, passed: 3, failed: 0, ticketFailed: 0, brokeIt: [], alreadyBroken: [], unreliable: [], setAside: 0 };
     fs.writeFileSync(path.join(files, "library.json"), JSON.stringify(library));
     const build = runScript(
       "evidence.mjs",
@@ -736,6 +756,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
         wt,
         "--evidence-dir",
         evidence,
+        "--app-url",
+        app.url,
         "--acceptance",
         path.join(wt, "acceptance", ".results"),
         "--tests-fail-before",
@@ -800,7 +822,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
       "db/refunds.json": JSON.stringify([{ id: 1, reason: "Damaged item" }, { id: 2, reason: "Wrong size" }]),
     });
     await restartApp();
-    fs.writeFileSync(path.join(files, "library-d.json"), JSON.stringify({ ...library, commit: sha.D }));
+    await sleep(1100); // a run that starts in a later second than the app (ps gives whole seconds on macOS and Linux)
+    fs.writeFileSync(path.join(files, "library-d.json"), JSON.stringify({ ...library, commit: sha.D, ranAt: new Date().toISOString() }));
     runs.D = reverify(["--library", path.join(files, "library-d.json")]);
     runs.dataD = read();
 
@@ -886,6 +909,35 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     await restartApp();
     runs.E = reverify();
     runs.dataE = read();
+
+    // A second --app-url whose app (this test process) started before every
+    // commit: refused before anything runs.
+    const second = net.createServer().listen(0, "127.0.0.1");
+    await new Promise((r) => second.once("listening", r));
+    try {
+      runs.secondPort = second.address().port;
+      runs.beforeSecond = snapshot(evidence);
+      runs.secondStale = reverify(["--app-url", `http://127.0.0.1:${runs.secondPort}`]);
+      runs.afterSecond = snapshot(evidence);
+    } finally {
+      second.close();
+    }
+
+    // The ticket's cases reach a shared local service (this test process,
+    // started before every commit): refused without --service-url, rebuilt
+    // with it.
+    const service = http.createServer((req, res) => res.end("ok")).listen(0, "127.0.0.1");
+    await new Promise((r) => service.once("listening", r));
+    try {
+      const serviceUrl = `http://127.0.0.1:${service.address().port}/`;
+      runs.servicePort = service.address().port;
+      runs.beforeService = snapshot(evidence);
+      runs.serviceNotGiven = reverify([], { extraEnv: { SERVICE_URL: serviceUrl } });
+      runs.afterServiceNotGiven = snapshot(evidence);
+      runs.serviceGiven = reverify(["--service-url", serviceUrl], { extraEnv: { SERVICE_URL: serviceUrl } });
+    } finally {
+      service.close();
+    }
   });
   after(async () => {
     try {
@@ -1026,10 +1078,18 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.equal(runs.staleApp.status, 1, runs.staleApp.stdout + runs.staleApp.stderr);
     assert.match(
       runs.staleApp.stderr,
-      new RegExp(`Not re-verified, nothing written: the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.stalePid}\\) was started before the latest commit; restart it from the worktree, then re-verify`),
+      new RegExp(`Not re-verified, nothing written: the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.stalePid}\\) was started before HEAD's log was last written \\(a commit, or git housekeeping such as gc\\); restart it from the worktree, then re-verify`),
     );
     assert.deepEqual(runs.afterStale, runs.beforeStale);
     assert.ok(runs.reportAfterStale.equals(runs.reportBeforeStale), "the acceptance cases ran");
+  });
+  test("a second --app-url whose app started before the latest commit: refused before anything runs, naming it", () => {
+    assert.equal(runs.secondStale.status, 1, runs.secondStale.stdout + runs.secondStale.stderr);
+    assert.match(
+      runs.secondStale.stderr,
+      new RegExp(`Not re-verified, nothing written: the app at http://127\\.0\\.0\\.1:${runs.secondPort} \\(node(\\.exe)?, pid ${process.pid}\\) was started before HEAD's log was last written`),
+    );
+    assert.deepEqual(runs.afterSecond, runs.beforeSecond);
   });
   test("an app URL that isn't this machine's: refused", () => {
     assert.equal(runs.notLocal.status, 1, runs.notLocal.stderr);
@@ -1063,5 +1123,11 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.match(runs.E.stderr, new RegExp(`The tests-fail-before check didn't run at ${sha.E.slice(0, 7)}, so the evidence keeps the one from ${sha.D.slice(0, 7)}`));
     assert.ok(prReadiness(runs.dataE, sha.E).some((m) => m.startsWith(`the new tests were run without the change as they were at commit ${sha.D.slice(0, 7)}`)));
   });
+  test("the ticket's cases reached a shared service not given with --service-url: refused, nothing written", () => {
+    assert.equal(runs.serviceNotGiven.status, 1, runs.serviceNotGiven.stdout + runs.serviceNotGiven.stderr);
+    assert.match(runs.serviceNotGiven.stderr, new RegExp(`port ${runs.servicePort} isn't any --app-url's or --service-url's`));
+    assert.deepEqual(runs.afterServiceNotGiven, runs.beforeService);
+  });
+  test("...and given with --service-url, it rebuilds", () => assert.equal(runs.serviceGiven.status, 0, runs.serviceGiven.stdout + runs.serviceGiven.stderr));
   test("the worktree is left clean", () => assert.equal(git(wt, "status", "--porcelain"), ""));
 });

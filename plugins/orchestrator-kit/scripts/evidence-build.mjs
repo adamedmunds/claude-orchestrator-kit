@@ -13,8 +13,72 @@
 // spec not in HEAD, or whose test failed (on any attempt) under a PASS; a
 // step naming an item the draft doesn't have; a file to copy that isn't a
 // plain file of the right type where it should be (a video outside the
-// results folder, a link); a result that fails the format's checks. Its
-// notes are worth saying but don't stop it.
+// results folder, a link); a result that fails the format's checks; and an
+// app that can't be trusted with the results (below). Its notes are worth
+// saying but don't stop it.
+//
+// The app. The acceptance helper stamps each result with the worktree's
+// HEAD, not with the code the app was running: an app started before the
+// latest commit runs the old code, and its passes would be recorded as
+// passes at HEAD. So the build is given the apps' URLs (appUrl: one for each
+// app process the verification guide starts, a backend on another port,
+// say), and the results must have been made against apps that run HEAD's
+// code. What the files on disk let it check:
+//   - each result ran at HEAD with nothing uncommitted (the helper's stamp);
+//   - each app passes app-check.mjs: on this machine, exactly one process
+//     listening on its port, started in a later second than HEAD last moved
+//     in the worktree (the reflog, and when git last wrote the reflog and
+//     branch files: git housekeeping such as gc counts too);
+//   - no file git tracks, outside acceptance/ (which the verifier writes
+//     while the app runs), was written after the first app started: a file
+//     put back with git's own restore or checkout gets a new time but doesn't
+//     move HEAD, and the app may have loaded what was there before. An app
+//     that writes a tracked file itself as it runs (Next.js's next-env.d.ts)
+//     is refused too, and so is a re-verify whose unit tests rewrite a
+//     tracked file (a golden file); the message says that's for the repo's
+//     verification guide;
+//   - each result (every attempt) started after the last app did (the
+//     helper's startedAt);
+//   - each result records the apps it checked (the helper's `app`): its
+//     base URL is one of appUrl's origins, and every server on this machine
+//     that answered it, from any origin (pages, WebSockets, the request
+//     fixture), names the process that listened on its port when the test
+//     ran (pid and start time). That port must be one of appUrl's, and that
+//     process the one listening there now, or one of serviceUrl's. So a
+//     result from an old app (on another port, on another address of the
+//     same port, reached by a redirect, or before a restart) is refused, even
+//     when the old app has stopped since;
+//   - serviceUrl: the services of a shared local stack (a Supabase gateway,
+//     an emulator, Keycloak, MinIO) that run no code of the ticket's and
+//     can't be restarted for every commit without disrupting other tickets.
+//     Their ports are allowed in the records, and that's all: no start time
+//     or process is checked for them, and they're left out of the files
+//     check. A --service-url is trusted, so giving the ticket's own app as
+//     one defeats the check: the verification guide lists the shared stack's
+//     URLs, and the verifier takes them from there. A port given as both an
+//     app and a service is refused;
+//   - when the library section ran at HEAD, its run started (ranAt) after
+//     the last app did too.
+// What it can't prove:
+//   - that the process runs this worktree's code: it may have been started
+//     from another checkout or from a build made before HEAD moved, or be a
+//     proxy in front of an older app (the messages name the process, so a
+//     person can tell);
+//   - code changed without git: only git's own restore and checkout give a
+//     file a new time. A file copied or moved back with its old time kept,
+//     and an untracked file the app loaded and that was deleted afterwards,
+//     aren't seen;
+//   - requests made with page.request or context.request (the helper sees
+//     the request fixture's, the pages' and their WebSockets'), and servers
+//     not on this machine;
+//   - anything a service of the shared stack (serviceUrl) did;
+//   - what the results and the library section say about themselves (times,
+//     processes), which the kit's scripts write and a hand-edited file can
+//     change.
+// Request, screenshot and manual entries carry only what the verifier
+// writes (no start time to compare), so aren't checked against the app.
+// appUrl "none" is for a build with no app checks: it is refused when the
+// ticket has any results under acceptanceDir, or the library ran at HEAD.
 //
 // Carried over from the evidence.json already there: the owner's word on an
 // item whose id, text and kind are unchanged; pr and pageUrl; reasons for
@@ -25,6 +89,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { BUILD_WORDS, checkApp, earliestStart, latestStart, named, portOf } from "./app-check.mjs";
 import { FORMAT, STATUSES, validateEvidence } from "./evidence-format.mjs";
 
 export const EVIDENCE_FILE = "evidence.json";
@@ -223,8 +288,9 @@ export function checkDraft(draft, problems) {
 // each must have run at `commit` with nothing uncommitted, from a spec that
 // is in that commit. Every attempt of a test is looked at: a retry that
 // passed doesn't hide one that failed. Each entry's test status is kept in
-// `testStatus`, so a PASS can't rest on a test that failed.
-function acceptanceEntries({ dir, ticket, commit, worktree, draftIds, problems, notes, copies, testStatus }) {
+// `testStatus`, so a PASS can't rest on a test that failed. Every attempt of
+// the ticket's tests goes on `ran` ({ where, startedAt }), for the app check.
+function acceptanceEntries({ dir, ticket, commit, worktree, draftIds, problems, notes, copies, testStatus, ran }) {
   const byItem = new Map();
   let files;
   try {
@@ -269,6 +335,7 @@ function acceptanceEntries({ dir, ticket, commit, worktree, draftIds, problems, 
     attempts.sort((a, b) => (a.r.retry ?? 0) - (b.r.retry ?? 0));
     const { r, file } = attempts.at(-1);
     const where = `"${r.titlePath.join(" > ")}" (${path.dirname(file)})`;
+    for (const a of attempts) ran.push({ where: `"${a.r.titlePath.join(" > ")}" (${path.dirname(a.file)})`, startedAt: a.r.startedAt, app: a.r.app });
     const retries = new Set(attempts.map((a) => a.r.retry ?? 0));
     if (retries.size < attempts.length) {
       problems.push(`there are two results for the test ${where}: keep one run's results in the folder`);
@@ -369,6 +436,173 @@ function mergeReasons(changedCases, reasons, previous, notes) {
   return { ...changedCases, flagged };
 }
 
+// The files git tracks in `worktree` that were last written at or after
+// `since` (ms), but those under acceptance/ (the verifier writes there while
+// the app runs): { late } or { error }.
+function writtenSince(worktree, since) {
+  const r = spawnSync("git", ["ls-files", "-z"], { cwd: worktree, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  if (r.status !== 0) return { error: `${r.stderr ?? ""}${r.error ? r.error.message : ""}`.trim() || `exit ${r.status}` };
+  const late = [];
+  for (const f of r.stdout.split("\0")) {
+    if (!f || f.startsWith(`${SPEC_ROOT}/`)) continue;
+    try {
+      if (fs.lstatSync(path.join(worktree, ...f.split("/"))).mtimeMs >= since) late.push(f);
+    } catch {}
+  }
+  return { late };
+}
+
+// "127.0.0.1:3000", "[::1]:3000".
+const hostPort = (address, port) => (String(address).includes(":") ? `[${String(address).replace(/^\[|\]$/g, "")}]:${port}` : `${address}:${port}`);
+const originOf = (url) => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+};
+// A recorded process, for messages: "node.exe, pid 12, started at ...".
+const recorded = (p) => `${p?.name ?? "(unknown)"}, pid ${p?.pid}${p?.started ? `, started at ${p.started}` : ""}`;
+
+// What stops the build trusting the apps the results ran against (see "The
+// app" at the top), added to `problems`. `appUrl` is the URL of an app the
+// results ran against, a list of them (one for each app process the
+// verification guide starts: a backend on another port, say), or "none".
+// `ran` is every attempt of the ticket's tests: [{ where, startedAt, app }];
+// `library` the library section (or null); `dirty` whether the worktree has
+// uncommitted changes (already a problem, so its files aren't looked at
+// again).
+function appProblems({ appUrl, serviceUrl, words, worktree, commit, dirty, ran, library, ticket, acceptanceDir, problems }) {
+  const urls = (Array.isArray(appUrl) ? appUrl : [appUrl]).filter((u) => typeof u === "string" && u);
+  // The shared local stack's services, by port (see "The app" at the top).
+  const services = new Map();
+  for (const u of (Array.isArray(serviceUrl) ? serviceUrl : [serviceUrl]).filter((x) => typeof x === "string" && x)) {
+    let parsed;
+    try {
+      parsed = new URL(u);
+    } catch {
+      problems.push(`--service-url ${u} isn't a URL`);
+      continue;
+    }
+    services.set(portOf(parsed), u);
+  }
+  for (const u of urls) {
+    let port;
+    try {
+      port = portOf(new URL(u));
+    } catch {
+      continue;
+    }
+    if (services.has(port)) problems.push(`port ${port} is given as both --app-url ${u} and --service-url ${services.get(port)}: a service of the shared stack isn't the ticket's app`);
+  }
+  if (!urls.length) {
+    problems.push(
+      "no app given: pass --app-url with the URL of the ticket's app the acceptance results ran against (the build checks it started after the latest commit), or --app-url none for a ticket with no acceptance results",
+    );
+    return;
+  }
+  const libraryAtHead = !!commit && isObj(library) && library.commit === commit;
+  if (urls.includes("none")) {
+    if (urls.length > 1) {
+      problems.push("--app-url none can't be given with another --app-url");
+      return;
+    }
+    if (ran.length)
+      problems.push(
+        `--app-url none is only for a ticket with no acceptance results, but ${acceptanceDir} has ${ran.length} for ${ticket}: pass --app-url with the URL of the app they ran against`,
+      );
+    if (libraryAtHead)
+      problems.push("--app-url none is only for a build with no app checks, but the whole library ran at HEAD, against an app: pass --app-url with the URL of the app it ran against");
+    return;
+  }
+  // Without a commit there is no HEAD to compare with (already a problem).
+  if (!commit) return;
+
+  // Each app passes the shared check. By port: { url, app }.
+  const apps = new Map();
+  let failed = false;
+  for (const url of urls) {
+    const { problem, app } = checkApp(url, worktree, words);
+    if (problem) {
+      problems.push(problem);
+      failed = true;
+    } else if (!apps.has(portOf(new URL(url)))) apps.set(portOf(new URL(url)), { url, app });
+  }
+  if (failed) return;
+  const all = [...apps.values()];
+  const describe = ({ url, app }) => `the app at ${url} (${named(app)}) started at ${app.started.toISOString()}`;
+  // The app that started first (for the files) and last (for the results).
+  const first = all.reduce((x, y) => (earliestStart(y.app.started) < earliestStart(x.app.started) ? y : x));
+  const last = all.reduce((x, y) => (latestStart(y.app.started) > latestStart(x.app.started) ? y : x));
+
+  // Code put back without moving HEAD (git restore, checkout -- <file>, a
+  // stash) after an app started: it may run what was there before.
+  if (!dirty) {
+    const w = writtenSince(worktree, earliestStart(first.app.started));
+    if (w.error) problems.push(`can't list the files git tracks in ${worktree} (${w.error}), so can't tell whether the app runs what HEAD has`);
+    else if (w.late.length)
+      problems.push(
+        `files git tracks were written after ${describe(first)}, so it may not run what HEAD has (putting a file back with git restore or checkout doesn't move HEAD): ${w.late.slice(0, 10).join(", ")}${
+          w.late.length > 10 ? ` and ${w.late.length - 10} more` : ""
+        }. Restart it from the worktree, then ${words.next}. If the app itself writes one of these as it runs (Next.js writes next-env.d.ts, say), that's for the repo's verification guide: the build can't tell that from a change to the code`,
+      );
+  }
+
+  const origins = urls.map(originOf);
+  const given = [...urls.map((u) => `--app-url ${u}`), ...[...services.values()].map((u) => `--service-url ${u}`)].join(", ");
+  for (const r of ran) {
+    const t = typeof r.startedAt === "string" ? Date.parse(r.startedAt) : NaN;
+    if (Number.isNaN(t)) problems.push(`the results for ${r.where} don't say when the test started (update the repo's acceptance/_kit/ from the kit, then re-run)`);
+    else if (t <= latestStart(last.app.started))
+      problems.push(`the results for ${r.where} started at ${r.startedAt}, before ${describe(last)}: they ran against an app that has been restarted or replaced since: ${words.next}`);
+    const rec = r.app;
+    if (!isObj(rec) || !Array.isArray(rec.servers) || !rec.servers.length || !rec.servers.every(isObj)) {
+      problems.push(`the results for ${r.where} don't record which app they ran against (update the repo's acceptance/_kit/ from the kit, then re-run)`);
+      continue;
+    }
+    if (!origins.includes(originOf(rec.baseURL))) problems.push(`the results for ${r.where} ran against ${rec.baseURL}, not ${given}: build with the URL they ran against`);
+    // Servers on this machine (a record without `local` counts as one).
+    const local = rec.servers.filter((s) => s.local !== false);
+    if (!local.length)
+      problems.push(`none of the servers that answered the results for ${r.where} is on this machine (${rec.servers.map((s) => `${s.host}:${s.port}`).join(", ")}), so they didn't check the app`);
+    for (const s of local) {
+      const port = Number(s.port);
+      const at = s.address ? hostPort(s.address, port) : `${s.host}:${port}`;
+      const a = apps.get(port);
+      // A service of the shared stack: trusted, whoever answered.
+      if (!a && services.has(port)) continue;
+      if (Array.isArray(s.processes))
+        problems.push(
+          `the results for ${r.where} were answered at ${at}, where more than one process listened when the test ran (${s.processes.map(recorded).join("; ")}), so it isn't clear which answered: stop the others, restart the app from the worktree, then ${words.next}`,
+        );
+      else if (!isObj(s.process) || !Number.isInteger(s.process.pid))
+        problems.push(
+          s.error
+            ? `can't tell which process answered the results for ${r.where} at ${at} (${s.error}): ${words.next}`
+            : `the results for ${r.where} don't record which process answered them at ${at} (update the repo's acceptance/_kit/ from the kit, then re-run)`,
+        );
+      else if (!a)
+        problems.push(
+          `the results for ${r.where} were answered at ${at} by ${recorded(s.process)}, and port ${port} isn't any --app-url's or --service-url's (${given}): if the verification guide starts that app too, restart it from the worktree and pass its URL with another --app-url (then ${words.next}); if it's a service of the shared local stack the guide lists, pass its URL with --service-url`,
+        );
+      else if (s.process.pid !== a.app.pid || Date.parse(s.process.started) !== a.app.started.getTime())
+        problems.push(
+          `the results for ${r.where} were answered at ${at} by ${recorded(s.process)}, but the process listening on port ${port} now is ${named(a.app)}, started at ${a.app.started.toISOString()}: they ran against an app that has been restarted or replaced since: ${words.next}`,
+        );
+    }
+  }
+
+  // The whole library run at HEAD must have started after the apps did too.
+  if (libraryAtHead) {
+    const t = typeof library.ranAt === "string" ? Date.parse(library.ranAt) : NaN;
+    if (Number.isNaN(t)) problems.push("the library section doesn't say when the library ran (ranAt): classify the run again with the kit's classify-library");
+    else if (t <= latestStart(last.app.started))
+      problems.push(
+        `the whole library ran at HEAD from ${library.ranAt}, before ${describe(last)}: it ran against an app that has been restarted or replaced since: run the whole library against it again and classify it, then build again`,
+      );
+  }
+}
+
 // Everything the build would write, and what stops it. Options:
 //   draft          the parsed draft
 //   worktree       the ticket worktree (its HEAD is the commit covered)
@@ -377,8 +611,17 @@ function mergeReasons(changedCases, reasons, previous, notes) {
 //   sections       { testsFailBefore, changedCases, library }: file paths or null
 //   decisionsFile  the decision log, or null
 //   existing       the evidence.json already in the folder (parsed), or null
+//   appUrl         the URL of the ticket's app the acceptance results ran
+//                  against, a list of them (one for each app process the
+//                  verification guide starts), or "none" for a build with
+//                  no app checks; required (see "The app" above)
+//   serviceUrl     the URLs of the shared local stack's services the
+//                  results may have reached (a list, or one; trusted, see
+//                  "The app" above)
+//   appWords       what the app's messages say (app-check.mjs's BUILD_WORDS,
+//                  or REVERIFY_WORDS from the re-verify step)
 //   now            the time to stamp (a Date)
-export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, now = new Date() }) {
+export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, appUrl, serviceUrl = [], appWords = BUILD_WORDS, now = new Date() }) {
   const problems = [];
   const notes = [];
   const copies = [];
@@ -388,9 +631,11 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   if (!head.ok) problems.push(`${worktree} isn't a git worktree with a commit: ${head.err}`);
   const branch = git(["symbolic-ref", "--short", "-q", "HEAD"], worktree);
   if (head.ok && !branch.ok) problems.push(`${worktree} isn't on a branch (detached HEAD)`);
+  let dirtyWorktree = false;
   if (head.ok) {
     const status = git(["status", "--porcelain=v1", "--untracked-files=all"], worktree);
     const dirty = status.out ? status.out.split("\n") : [];
+    dirtyWorktree = !status.ok || dirty.length > 0;
     if (!status.ok) problems.push(`can't read git status in ${worktree}: ${status.err}`);
     else if (dirty.length)
       problems.push(
@@ -411,8 +656,9 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   if (isObj(existing) && !prev) notes.push(`the evidence.json already there is for ${existing.ticket}, not ${draft.ticket}: nothing carried over`);
 
   const testStatus = new Map();
+  const ran = [];
   const steps = acceptanceDir
-    ? acceptanceEntries({ dir: acceptanceDir, ticket: draft.ticket, commit, worktree, draftIds, problems, notes, copies, testStatus })
+    ? acceptanceEntries({ dir: acceptanceDir, ticket: draft.ticket, commit, worktree, draftIds, problems, notes, copies, testStatus, ran })
     : new Map();
 
   const checklist = items.map((d) => {
@@ -491,6 +737,7 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
       notes.push(`the library ran at ${sha}, ${n} commit${n === 1 ? "" : "s"} before HEAD`);
     }
   }
+  appProblems({ appUrl, serviceUrl, words: appWords, worktree, commit, dirty: dirtyWorktree, ran, library, ticket: draft.ticket, acceptanceDir, problems });
   let changedCases = section("changedCases");
   if (changedCases) changedCases = mergeReasons(changedCases, Array.isArray(draft.reasons) ? draft.reasons.filter(isObj) : [], prev?.changedCases?.flagged, notes);
   else if (Array.isArray(draft.reasons) && draft.reasons.length) notes.push("the draft has reasons, but no changed-cases file was given");

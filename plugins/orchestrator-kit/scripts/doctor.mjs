@@ -414,7 +414,7 @@ const unreadableText = unreadable.map((l) => `${l.file} ${l.error}`).join("; ");
 
 {
   const label = "Agent names";
-  const MIGRATE = "run the migration (coming in a later phase) or remove them";
+  const MIGRATE = "run /kit-migrate (orchestrator-kit-migrate), or remove them";
   const clash = [
     ...kitNamedAgents(path.join(root, ".claude", "agents")).map((f) => path.relative(root, f).split(path.sep).join("/")),
     ...kitNamedAgents(path.join(userConfigDir(), "agents")),
@@ -432,7 +432,7 @@ const unreadableText = unreadable.map((l) => `${l.file} ${l.error}`).join("; ");
         for (const h of Array.isArray(g?.hooks) ? g.hooks : [])
           if (typeof h?.command === "string" && OLD_HOOK.test(h.command)) oldWiring.push(`${path.basename(l.file)}: ${OLD_HOOK.exec(h.command)[0]}`);
   if (oldWiring.length)
-    failed("Old hook wiring", `the old kit's hooks are still wired: ${oldWiring.join("; ")}`, "run the migration (coming in a later phase) or remove them");
+    failed("Old hook wiring", `the old kit's hooks are still wired: ${oldWiring.join("; ")}`, "run /kit-migrate (orchestrator-kit-migrate), or remove them");
   else pass("Old hook wiring", "none in .claude/settings.json or settings.local.json");
 }
 

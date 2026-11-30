@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
+import { latestText } from "../plugins/orchestrator-kit/scripts/legacy-kit.mjs";
 import { commitAll, fixtureRepo, git, kit, plugin, runScript, tempDir } from "./setup-helpers.mjs";
 
 const tmp = tempDir("orch-kit-doctor-test-");
@@ -270,7 +271,7 @@ describe("doctor: the environment", () => {
     fs.writeFileSync(file(dir, ".claude/agents/lead.md"), "---\nname: orchestrator\ndescription: x\n---\n");
     const r = doctor(dir);
     only(r, { "Agent names": "FAIL" });
-    assert.match(r.out, /\.claude\/agents\/lead\.md use a kit agent's name[\s\S]*fix: run the migration \(coming in a later phase\) or remove them/);
+    assert.match(r.out, /\.claude\/agents\/lead\.md use a kit agent's name[\s\S]*fix: run \/kit-migrate \(orchestrator-kit-migrate\), or remove them/);
   });
 
   test("a project agent file called implementer.md with its own name is fine", () => {
@@ -289,7 +290,7 @@ describe("doctor: the environment", () => {
 
   test("old hook wiring fails", () => {
     const dir = setUp();
-    fs.copyFileSync(path.join(kit, "template", ".claude", "settings.json"), file(dir, ".claude/settings.json"));
+    fs.writeFileSync(file(dir, ".claude/settings.json"), latestText(".claude/settings.json")); // the old per-repo kit's
     const r = doctor(dir);
     only(r, { "Old hook wiring": "FAIL" });
     assert.match(r.out, /orchestrator-guard\.mjs/);

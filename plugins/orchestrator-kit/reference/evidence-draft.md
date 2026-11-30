@@ -12,7 +12,7 @@ Keep the draft next to the evidence, as `draft.json` in the ticket's evidence fo
 - **Acceptance entries**, from the `acceptance-results.json` files under `--acceptance` (the library's `acceptance/.results` folder). Only tests tagged with the ticket (`@ABC-123`) are read, and each must have run at the worktree's HEAD with nothing uncommitted (the acceptance helper records both in the results file). Each `ac()` step goes on the item its label names: the label's text before the first colon is the item id, so `AC 2: the refund shows as issued` goes on `AC2` (spaces, hyphens and case don't matter). One step covers one item: a step whose label names no id (`Sign in: ...`, `AC 1 and AC 2: ...`, or no colon) is left out and listed on stderr. Each test's video (a `.webm` in the results folder) and results file are copied into the evidence folder as `videos/<name>.webm` and `results/<name>.json`; an item's acceptance entries come before its other entries.
 - `testsFailBefore`, `changedCases` and `library`, from the files `prove-tests`, `changed-cases` and `classify-library` wrote (`--tests-fail-before`, `--changed-cases`, `--library`). Left out, the section is `null`.
 
-**The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the evidence folder (`orchestrator-kit-classify-library ... --out '<evidence folder>/library.json'`; it refuses a report that isn't the whole library as committed); (4) build, with `--acceptance` pointing at the same run's results. If you change `acceptance/` after step 3, commit, re-run just the ticket's cases (`-- --grep '@ABC-123'`), and build again with the `library.json` you already have.
+**The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes, then restart the ticket's app from the worktree; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the evidence folder (`orchestrator-kit-classify-library ... --out '<evidence folder>/library.json'`; it refuses a report that isn't the whole library as committed); (4) build, with `--acceptance` pointing at the same run's results and `--app-url` at the app it ran against, still running. If you change `acceptance/` after step 3 (tagging cases `@flaky`, say), the library no longer ran at the tip, and the PR gate needs it there: commit the change, restart the app, run the whole library and classify it again, then build. Do that at most once more; if it still needs changes, say so in your report.
 - `decisions`, from the ticket's decision log (`--decisions`, the `decisions.tsv` that `orchestrator-kit-log-decision` writes).
 
 ## The draft's keys
@@ -67,14 +67,40 @@ From the Bash tool, each argument in single quotes:
 
 ```sh
 orchestrator-kit-evidence build --draft '<evidence folder>/draft.json' --worktree '<ticket worktree>' \
-  --evidence-dir '<evidence folder>' --acceptance '<ticket worktree>/acceptance/.results' \
+  --evidence-dir '<evidence folder>' --app-url '<the ticket's app URL>' --service-url '<a shared service's URL, if any>' \
+  --acceptance '<ticket worktree>/acceptance/.results' \
   --tests-fail-before '<file>' --changed-cases '<file>' --library '<evidence folder>/library.json' --decisions '<decision log>'
 orchestrator-kit-evidence check '<evidence folder>/evidence.json'
 ```
 
+`--app-url` is required. It is the URL of the ticket's app that the acceptance cases ran against, or `none` for a build with no app checks (no acceptance results for the ticket, and no library run at HEAD). When the verification guide starts more than one app process (a backend on another port, say), give `--app-url` once for each, the one the cases use as their base URL included. Give `--service-url` once for each service of a shared local stack the guide lists that the pages reach (a Supabase gateway, an emulator, Keycloak, MinIO): services that run none of the ticket's code and stay up across tickets. The acceptance helper stamps each result with the worktree's HEAD, not with the code the app was running, so the build checks the apps themselves:
+
+- each URL is on this machine (`localhost`, `127.0.0.1` or `[::1]`);
+- exactly one process is listening on its port;
+- that process started after HEAD last moved in the worktree: a commit, checkout or merge there, the branch moved from another checkout, or git housekeeping (such as `gc`) that rewrites HEAD's log;
+- no file git tracks, outside `acceptance/`, was written after the first app started. Putting a file back with `git restore` or `git checkout -- <file>` doesn't move HEAD, and the app may still run what was there before;
+- every one of the ticket's results started after the last app did;
+- every result records the apps it checked (the helper writes this when the test runs): its base URL is one of the `--app-url`s, and every server on this machine that answered it, from any origin (pages, their WebSockets, the `request` fixture), names the process that was listening on its port then. That port must be an `--app-url`'s, with that process the one listening there now, or a `--service-url`'s. So results from an old app (on another port, reached by a redirect or an absolute URL, on another address of the same port, or from before a restart) are refused, even when the old app has stopped since. Results from an older helper are refused: update the repo's `acceptance/_kit/` from the kit;
+- when `library.json` ran at HEAD, its run started after the last app did too.
+
+So after every commit (your own commits of `acceptance/` too): restart the apps from the worktree, run the ticket's cases against them (or the whole library, and classify it again, when the build includes `--library`), then build. Restarting after the cases ran isn't enough: their results came from the apps before the restart.
+
+A `--service-url` is trusted: its port is allowed in the results, and nothing else about it is checked (when it started, which process answered, the files). So never give the ticket's own app as one: that defeats the check. Take the services' URLs from the verification guide, which lists the shared stack. One port given as both `--app-url` and `--service-url` is refused.
+
+What the build can't check:
+
+- that the process runs this worktree's code rather than another checkout's or an old build's. The message names the process and its pid, so a proxy in front of the app (Docker's, say) is recognisable;
+- code changed without git. Only git's own restore and checkout give a file a new time: a file copied or moved back with its old time kept isn't seen, and nor is an untracked file the app loaded and that was deleted afterwards;
+- requests made with `page.request` or `context.request` (the helper sees the pages', their WebSockets' and the `request` fixture's), and servers that aren't on this machine;
+- anything a `--service-url`'s service did;
+- what the results and `library.json` say about themselves, which a hand-edited file could change.
+
+An app whose dev server writes a tracked file as it runs (Next.js writes `next-env.d.ts`) is refused by the files check, and the message names the file: that's for the repo's verification guide to sort out. Requests, screenshots and checks by hand carry only what you write, with no start time to compare, so they aren't checked against the apps.
+
 The build refuses, writing nothing and listing every problem, when:
 
 - the worktree has uncommitted changes (gitignored output, such as `acceptance/.results/`, doesn't count): commit your `acceptance/` changes first;
+- `--app-url` is missing; an app's URL isn't on this machine; nothing, or more than one process, is listening on its port; that process started before HEAD last moved, before a tracked file outside `acceptance/` was last written, before one of the ticket's results started, or before a library run at HEAD started; a result doesn't record its apps, ran against another base URL, or was answered on a port no `--app-url` or `--service-url` names, by another process than the one listening there now, or where more than one process listened; or it is `none` while the ticket has acceptance results or the library ran at HEAD;
 - an acceptance result for the ticket didn't run at HEAD, ran with uncommitted changes, or is for a spec that isn't in HEAD: re-run the ticket's cases after committing;
 - a test behind a `PASS` failed (even after the step that names the item), or one of its attempts failed and a retry passed;
 - a step names an item id the draft doesn't have;
