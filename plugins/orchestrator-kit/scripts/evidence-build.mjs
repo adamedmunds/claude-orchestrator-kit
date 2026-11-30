@@ -41,12 +41,22 @@
 //     helper's startedAt);
 //   - each result records the apps it checked (the helper's `app`): its
 //     base URL is one of appUrl's origins, and every server on this machine
-//     that answered it, from any origin, names the process that listened on
-//     its port when the test ran (pid and start time). That port must be one
-//     of appUrl's, and that process the one listening there now. So a result
-//     from an old app (on another port, on another address of the same port,
-//     reached by a redirect, or before a restart) is refused, even when the
-//     old app has stopped since;
+//     that answered it, from any origin (pages, WebSockets, the request
+//     fixture), names the process that listened on its port when the test
+//     ran (pid and start time). That port must be one of appUrl's, and that
+//     process the one listening there now, or one of serviceUrl's. So a
+//     result from an old app (on another port, on another address of the
+//     same port, reached by a redirect, or before a restart) is refused, even
+//     when the old app has stopped since;
+//   - serviceUrl: the services of a shared local stack (a Supabase gateway,
+//     an emulator, Keycloak, MinIO) that run no code of the ticket's and
+//     can't be restarted for every commit without disrupting other tickets.
+//     Their ports are allowed in the records, and that's all: no start time
+//     or process is checked for them, and they're left out of the files
+//     check. A --service-url is trusted, so giving the ticket's own app as
+//     one defeats the check: the verification guide lists the shared stack's
+//     URLs, and the verifier takes them from there. A port given as both an
+//     app and a service is refused;
 //   - when the library section ran at HEAD, its run started (ranAt) after
 //     the last app did too.
 // What it can't prove:
@@ -59,7 +69,9 @@
 //     and an untracked file the app loaded and that was deleted afterwards,
 //     aren't seen;
 //   - requests made with page.request or context.request (the helper sees
-//     the request fixture's and the pages'), and servers not on this machine;
+//     the request fixture's, the pages' and their WebSockets'), and servers
+//     not on this machine;
+//   - anything a service of the shared stack (serviceUrl) did;
 //   - what the results and the library section say about themselves (times,
 //     processes), which the kit's scripts write and a hand-edited file can
 //     change.
@@ -460,8 +472,29 @@ const recorded = (p) => `${p?.name ?? "(unknown)"}, pid ${p?.pid}${p?.started ? 
 // `library` the library section (or null); `dirty` whether the worktree has
 // uncommitted changes (already a problem, so its files aren't looked at
 // again).
-function appProblems({ appUrl, words, worktree, commit, dirty, ran, library, ticket, acceptanceDir, problems }) {
+function appProblems({ appUrl, serviceUrl, words, worktree, commit, dirty, ran, library, ticket, acceptanceDir, problems }) {
   const urls = (Array.isArray(appUrl) ? appUrl : [appUrl]).filter((u) => typeof u === "string" && u);
+  // The shared local stack's services, by port (see "The app" at the top).
+  const services = new Map();
+  for (const u of (Array.isArray(serviceUrl) ? serviceUrl : [serviceUrl]).filter((x) => typeof x === "string" && x)) {
+    let parsed;
+    try {
+      parsed = new URL(u);
+    } catch {
+      problems.push(`--service-url ${u} isn't a URL`);
+      continue;
+    }
+    services.set(portOf(parsed), u);
+  }
+  for (const u of urls) {
+    let port;
+    try {
+      port = portOf(new URL(u));
+    } catch {
+      continue;
+    }
+    if (services.has(port)) problems.push(`port ${port} is given as both --app-url ${u} and --service-url ${services.get(port)}: a service of the shared stack isn't the ticket's app`);
+  }
   if (!urls.length) {
     problems.push(
       "no app given: pass --app-url with the URL of the ticket's app the acceptance results ran against (the build checks it started after the latest commit), or --app-url none for a ticket with no acceptance results",
@@ -516,7 +549,7 @@ function appProblems({ appUrl, words, worktree, commit, dirty, ran, library, tic
   }
 
   const origins = urls.map(originOf);
-  const given = urls.map((u) => `--app-url ${u}`).join(", ");
+  const given = [...urls.map((u) => `--app-url ${u}`), ...[...services.values()].map((u) => `--service-url ${u}`)].join(", ");
   for (const r of ran) {
     const t = typeof r.startedAt === "string" ? Date.parse(r.startedAt) : NaN;
     if (Number.isNaN(t)) problems.push(`the results for ${r.where} don't say when the test started (update the repo's acceptance/_kit/ from the kit, then re-run)`);
@@ -536,6 +569,8 @@ function appProblems({ appUrl, words, worktree, commit, dirty, ran, library, tic
       const port = Number(s.port);
       const at = s.address ? hostPort(s.address, port) : `${s.host}:${port}`;
       const a = apps.get(port);
+      // A service of the shared stack: trusted, whoever answered.
+      if (!a && services.has(port)) continue;
       if (Array.isArray(s.processes))
         problems.push(
           `the results for ${r.where} were answered at ${at}, where more than one process listened when the test ran (${s.processes.map(recorded).join("; ")}), so it isn't clear which answered: stop the others, restart the app from the worktree, then ${words.next}`,
@@ -548,7 +583,7 @@ function appProblems({ appUrl, words, worktree, commit, dirty, ran, library, tic
         );
       else if (!a)
         problems.push(
-          `the results for ${r.where} were answered at ${at} by ${recorded(s.process)}, and port ${port} isn't any --app-url's (${given}): if the verification guide starts that app too, restart it from the worktree and pass its URL with another --app-url; then ${words.next}`,
+          `the results for ${r.where} were answered at ${at} by ${recorded(s.process)}, and port ${port} isn't any --app-url's or --service-url's (${given}): if the verification guide starts that app too, restart it from the worktree and pass its URL with another --app-url (then ${words.next}); if it's a service of the shared local stack the guide lists, pass its URL with --service-url`,
         );
       else if (s.process.pid !== a.app.pid || Date.parse(s.process.started) !== a.app.started.getTime())
         problems.push(
@@ -580,10 +615,13 @@ function appProblems({ appUrl, words, worktree, commit, dirty, ran, library, tic
 //                  against, a list of them (one for each app process the
 //                  verification guide starts), or "none" for a build with
 //                  no app checks; required (see "The app" above)
+//   serviceUrl     the URLs of the shared local stack's services the
+//                  results may have reached (a list, or one; trusted, see
+//                  "The app" above)
 //   appWords       what the app's messages say (app-check.mjs's BUILD_WORDS,
 //                  or REVERIFY_WORDS from the re-verify step)
 //   now            the time to stamp (a Date)
-export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, appUrl, appWords = BUILD_WORDS, now = new Date() }) {
+export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, sections = {}, decisionsFile = null, existing = null, appUrl, serviceUrl = [], appWords = BUILD_WORDS, now = new Date() }) {
   const problems = [];
   const notes = [];
   const copies = [];
@@ -699,7 +737,7 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
       notes.push(`the library ran at ${sha}, ${n} commit${n === 1 ? "" : "s"} before HEAD`);
     }
   }
-  appProblems({ appUrl, words: appWords, worktree, commit, dirty: dirtyWorktree, ran, library, ticket: draft.ticket, acceptanceDir, problems });
+  appProblems({ appUrl, serviceUrl, words: appWords, worktree, commit, dirty: dirtyWorktree, ran, library, ticket: draft.ticket, acceptanceDir, problems });
   let changedCases = section("changedCases");
   if (changedCases) changedCases = mergeReasons(changedCases, Array.isArray(draft.reasons) ? draft.reasons.filter(isObj) : [], prev?.changedCases?.flagged, notes);
   else if (Array.isArray(draft.reasons) && draft.reasons.length) notes.push("the draft has reasons, but no changed-cases file was given");

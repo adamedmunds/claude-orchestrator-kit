@@ -41,12 +41,21 @@
 //   - seen "request": a request made with the `request` fixture (its URL, and
 //     the URL it ended at after redirects), with the host and port it named
 //     (Playwright doesn't say which address it connected to: address null);
+//   - seen "websocket": a WebSocket any page of the context opened, the same
+//     way (its URL's host and port; address null);
 //   - seen "connection": only when the test had neither, one connection to
 //     the base URL's host and port, made when the test ends.
 // A server on this machine (`local`: a loopback address or one of this
 // machine's, or a host name that resolves to one) is tied to the process
-// listening on its port, looked up once per worker and port, the way the
-// kit's scripts/app-check.mjs looks it up: `process` { pid, name, started }.
+// listening on its port, the way the kit's scripts/app-check.mjs looks it
+// up: `process` { pid, name, started }. A port is looked up once per worker,
+// and again whenever the answer can't be trusted to still hold: the server's
+// address isn't one a listener there is bound to exactly (a wildcard such as
+// :: isn't exact; an unknown address, as for a request, isn't either), or a
+// listener there is on a wildcard (another process may since have bound the
+// port on one exact address, and would take its connections). Each lookup
+// is stopped after LOOKUP_MS, so a hung lookup is an `error`, not a failed
+// test.
 // When several processes listen on the port, the one listening on the exact
 // address wins over one listening on a wildcard (::, 0.0.0.0, *); when that
 // still leaves more than one (or the address isn't known), all of them are
@@ -72,7 +81,7 @@ import { test as base, expect, type APIRequestContext, type Page, type TestInfo 
 export { expect };
 
 type Step = { label: string; startMs: number; endMs: number | null; status: string; error?: string };
-type Seen = { address: string | null; host: string; port: number; seen: "page" | "request" | "connection" };
+type Seen = { address: string | null; host: string; port: number; seen: "page" | "request" | "websocket" | "connection" };
 type Proc = { pid: number; name: string; started: string | null };
 type Server = Seen & { local: boolean; process?: Proc; processes?: Proc[]; error?: string };
 type Record = { steps: Step[]; firstPage: Page | null; startedAt: number; seen: Promise<Seen | null>[] };
@@ -101,7 +110,14 @@ export const test = base.extend<{ acResults: Record }>({
   ],
   // Every response to every page of the test's browser context: the server
   // it came from is asked for at once, while the page is open.
-  context: async ({ context, acResults }, use) => {
+  context: async ({ context, acResults }, use, testInfo) => {
+    const baseURL = testInfo.project.use.baseURL;
+    context.on("page", (page) =>
+      page.on("websocket", (ws) => {
+        const s = urlSeen(ws.url(), baseURL, "websocket");
+        if (s) acResults.seen.push(Promise.resolve(s));
+      }),
+    );
     context.on("response", (response) => {
       acResults.seen.push(
         response
@@ -152,11 +168,12 @@ function hostOf(url: string): string {
   }
 }
 // What a request to `url` (relative to `baseURL`) names: its host and port.
-function urlSeen(url: string | undefined, baseURL: string | undefined): Seen | null {
+function urlSeen(url: string | undefined, baseURL: string | undefined, seen: "request" | "websocket" = "request"): Seen | null {
   try {
     const u = new URL(String(url), baseURL);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-    return { address: null, host: u.hostname.replace(/^\[|\]$/g, ""), port: Number(u.port || (u.protocol === "https:" ? 443 : 80)), seen: "request" };
+    if (!["http:", "https:", "ws:", "wss:"].includes(u.protocol)) return null;
+    const secure = u.protocol === "https:" || u.protocol === "wss:";
+    return { address: null, host: u.hostname.replace(/^\[|\]$/g, ""), port: Number(u.port || (secure ? 443 : 80)), seen };
   } catch {
     return null;
   }
@@ -195,6 +212,9 @@ async function isLocal(s: Seen): Promise<boolean> {
 // listenersOn finds them: { listeners: [{ pid, name, started, addresses }] }
 // (started: an ISO time or null) or { error }.
 export type Listener = { pid: number; name: string; started: string | null; addresses: string[] };
+// How long one lookup may take: well under Playwright's 30 s test timeout.
+// ACCEPTANCE_LOOKUP_MS overrides it (the kit's tests use it).
+const LOOKUP_MS = Math.max(1, Number(process.env.ACCEPTANCE_LOOKUP_MS ?? 8000) || 8000);
 export function listenersOn(port: number): { listeners: Listener[] } | { error: string } {
   const iso = (t: string) => {
     const ms = Date.parse(t);
@@ -202,8 +222,8 @@ export function listenersOn(port: number): { listeners: Listener[] } | { error: 
   };
   if (process.platform === "win32") {
     const cmd = `$c = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort=${port} AND State=2' -ErrorAction Stop; if ($c) { foreach ($g in @($c | Group-Object -Property OwningProcess)) { $id = $g.Name; $a = (@($g.Group | ForEach-Object { [string]$_.LocalAddress }) | Sort-Object -Unique) -join ','; $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$id + [char]9 + $n + [char]9 + $t + [char]9 + $a } }`;
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: 60000 });
-    if (r.status !== 0) return { error: `listing the listening TCP connections (MSFT_NetTCPConnection) failed: ${String(r.stderr ?? "").trim().split(/\r?\n/)[0] || r.error?.message || `exit ${r.status}`}` };
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: LOOKUP_MS });
+    if (r.status !== 0) return { error: `listing the listening TCP connections (MSFT_NetTCPConnection) failed: ${r.error?.code === "ETIMEDOUT" ? `it took over ${LOOKUP_MS / 1000} seconds` : ""}${String(r.stderr ?? "").trim().split(/\r?\n/)[0] || r.error?.message || `exit ${r.status}`}` };
     return {
       listeners: String(r.stdout)
         .split(/\r?\n/)
@@ -220,7 +240,7 @@ export function listenersOn(port: number): { listeners: Listener[] } | { error: 
     if (address) byPid.get(pid)!.add(normalAddress(address));
   };
   const hostPart = (local: string) => local.replace(/:\d+$/, "");
-  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpn"], { encoding: "utf8", timeout: 60000 });
+  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpn"], { encoding: "utf8", timeout: LOOKUP_MS });
   if (!lsof.error && (lsof.status === 0 || (lsof.status === 1 && !String(lsof.stdout).trim() && !String(lsof.stderr).trim()))) {
     let pid: number | null = null;
     for (const line of String(lsof.stdout).split(/\r?\n/)) {
@@ -228,7 +248,7 @@ export function listenersOn(port: number): { listeners: Listener[] } | { error: 
       else if (line.startsWith("n") && pid !== null) add(pid, hostPart(line.slice(1)));
     }
   } else {
-    const ss = spawnSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8", timeout: 60000 });
+    const ss = spawnSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8", timeout: LOOKUP_MS });
     if (ss.error || ss.status !== 0) return { error: "neither lsof nor ss could list the processes listening on it" };
     for (const line of String(ss.stdout).split(/\r?\n/).filter((l) => l.trim())) {
       const local = line.trim().split(/\s+/)[3] ?? "";
@@ -237,8 +257,8 @@ export function listenersOn(port: number): { listeners: Listener[] } | { error: 
   }
   return {
     listeners: [...byPid].map(([pid, addresses]) => {
-      const comm = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 30000 });
-      const start = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 30000, env: { ...process.env, LC_ALL: "C" } });
+      const comm = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: LOOKUP_MS });
+      const start = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: LOOKUP_MS, env: { ...process.env, LC_ALL: "C" } });
       return {
         pid,
         name: comm.status === 0 && String(comm.stdout).trim() ? path.basename(String(comm.stdout).trim()) : "(unknown)",
@@ -249,12 +269,20 @@ export function listenersOn(port: number): { listeners: Listener[] } | { error: 
   };
 }
 
-// The listeners on each port, looked up once per worker.
+// The listeners on each port, as last looked up in this worker.
 const listening = new Map<number, ReturnType<typeof listenersOn>>();
+const WILDCARDS = ["*", "::", "0.0.0.0"];
+// Whether the last lookup of a port still answers who listens at `address`:
+// one listener there is bound to it exactly, and none is on a wildcard.
+function stillHolds(found: ReturnType<typeof listenersOn> | undefined, address: string | null): boolean {
+  if (!found || "error" in found || !address) return false;
+  if (found.listeners.some((l) => l.addresses.some((a) => WILDCARDS.includes(a)))) return false;
+  return found.listeners.some((l) => l.addresses.includes(normalAddress(address)));
+}
 // The process that answered on `port` at `address` (null: not known), as
 // { process }, { processes } (more than one could have) or { error }.
 function whoAnswered(port: number, address: string | null, host: string): Pick<Server, "process" | "processes" | "error"> {
-  if (!listening.has(port)) listening.set(port, listenersOn(port));
+  if (!stillHolds(listening.get(port), address)) listening.set(port, listenersOn(port));
   const found = listening.get(port)!;
   if ("error" in found) return { error: `can't list the processes listening on port ${port}: ${found.error}` };
   const proc = (l: Listener): Proc => ({ pid: l.pid, name: l.name, started: l.started });

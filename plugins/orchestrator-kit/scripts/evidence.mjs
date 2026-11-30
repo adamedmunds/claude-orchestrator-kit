@@ -13,6 +13,7 @@
 //       prints the draft's format (reference/evidence-draft.md)
 //   orchestrator-kit-evidence build --draft <draft.json> --worktree <dir>
 //       --evidence-dir <dir> --app-url <url | none> [--app-url <url> ...]
+//       [--service-url <url> ...]
 //       [--acceptance <acceptance/.results dir>]
 //       [--tests-fail-before <file>] [--changed-cases <file>] [--library <file>]
 //       [--decisions <decisions.tsv>]
@@ -27,7 +28,10 @@
 //       every result (and a library run at HEAD) must have started after
 //       them and been answered only by them ("The app" in
 //       scripts/evidence-build.mjs). "none" is for a build with no app
-//       checks; without --app-url the build is refused. Exit 0 when
+//       checks; without --app-url the build is refused. --service-url is a
+//       service of the shared local stack the verification guide lists (a
+//       Supabase gateway, say): results may reach its port, and nothing
+//       else is checked about it, so it must never be the ticket's own app. Exit 0 when
 //       written; exit 1, writing nothing, when it can't be (every problem
 //       is listed).
 //
@@ -46,6 +50,7 @@ const USAGE = `Usage: orchestrator-kit-evidence format
        orchestrator-kit-evidence draft-format
        orchestrator-kit-evidence build --draft <draft.json> --worktree <dir> --evidence-dir <dir>
            --app-url <the ticket's app URL, or none> [--app-url <another app's URL> ...]
+           [--service-url <a shared local stack service's URL> ...]
            [--acceptance <acceptance/.results dir>] [--tests-fail-before <file>]
            [--changed-cases <file>] [--library <file>] [--decisions <decisions.tsv>]`;
 
@@ -122,15 +127,31 @@ function build(argv) {
     "--decisions": "decisions",
   };
   const o = {};
-  // --app-url may be given more than once: one for each app process.
+  // --app-url and --service-url may be given more than once: one for each
+  // app process, and one for each service of the shared local stack.
   const appUrls = [];
+  const serviceUrls = [];
   for (let i = 0; i < argv.length; i++) {
-    const k = argv[i] === "--app-url" ? "appUrl" : flags[argv[i]];
+    const k = argv[i] === "--app-url" ? "appUrl" : argv[i] === "--service-url" ? "serviceUrl" : flags[argv[i]];
     if (!k) usage(`build doesn't take "${argv[i]}".`);
-    if (k !== "appUrl" && o[k] !== undefined) usage(`${argv[i]} is given twice.`);
+    if (k !== "appUrl" && k !== "serviceUrl" && o[k] !== undefined) usage(`${argv[i]} is given twice.`);
     if (i + 1 >= argv.length || !argv[i + 1]) usage(`${argv[i]} needs a value.`);
     if (k === "appUrl") appUrls.push(argv[++i]);
+    else if (k === "serviceUrl") serviceUrls.push(argv[++i]);
     else o[k] = argv[++i];
+  }
+  const portOfUrl = (u) => {
+    try {
+      const p = new URL(u);
+      return ["http:", "https:", "ws:", "wss:"].includes(p.protocol) ? Number(p.port || (p.protocol === "https:" || p.protocol === "wss:" ? 443 : 80)) : null;
+    } catch {
+      return null;
+    }
+  };
+  for (const u of serviceUrls) if (portOfUrl(u) === null) usage(`--service-url must be an http(s) or ws(s) URL, not "${u}".`);
+  for (const u of appUrls) {
+    const clash = serviceUrls.find((s) => u !== "none" && portOfUrl(s) === portOfUrl(u));
+    if (clash) usage(`--app-url ${u} and --service-url ${clash} name the same port: a service of the shared stack isn't the ticket's app.`);
   }
   for (const k of ["draft", "worktree", "evidenceDir"]) if (!o[k]) usage(`build needs --${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}.`);
   // A missing --app-url isn't a usage error: the build lists it with every
@@ -172,6 +193,7 @@ function build(argv) {
     decisionsFile: o.decisions ?? null,
     existing,
     appUrl: appUrls.length ? appUrls : undefined,
+    serviceUrl: serviceUrls,
   });
   for (const n of plan.notes) console.error(`Note: ${n}`);
   if (plan.problems.length) {

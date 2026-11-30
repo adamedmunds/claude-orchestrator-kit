@@ -67,28 +67,32 @@ From the Bash tool, each argument in single quotes:
 
 ```sh
 orchestrator-kit-evidence build --draft '<evidence folder>/draft.json' --worktree '<ticket worktree>' \
-  --evidence-dir '<evidence folder>' --app-url '<the ticket's app URL>' --acceptance '<ticket worktree>/acceptance/.results' \
+  --evidence-dir '<evidence folder>' --app-url '<the ticket's app URL>' --service-url '<a shared service's URL, if any>' \
+  --acceptance '<ticket worktree>/acceptance/.results' \
   --tests-fail-before '<file>' --changed-cases '<file>' --library '<evidence folder>/library.json' --decisions '<decision log>'
 orchestrator-kit-evidence check '<evidence folder>/evidence.json'
 ```
 
-`--app-url` is required. It is the URL of the ticket's app that the acceptance cases ran against, or `none` for a build with no app checks (no acceptance results for the ticket, and no library run at HEAD). When the verification guide starts more than one app process (a backend on another port, say), give `--app-url` once for each, the one the cases use as their base URL included. The acceptance helper stamps each result with the worktree's HEAD, not with the code the app was running, so the build checks the apps themselves:
+`--app-url` is required. It is the URL of the ticket's app that the acceptance cases ran against, or `none` for a build with no app checks (no acceptance results for the ticket, and no library run at HEAD). When the verification guide starts more than one app process (a backend on another port, say), give `--app-url` once for each, the one the cases use as their base URL included. Give `--service-url` once for each service of a shared local stack the guide lists that the pages reach (a Supabase gateway, an emulator, Keycloak, MinIO): services that run none of the ticket's code and stay up across tickets. The acceptance helper stamps each result with the worktree's HEAD, not with the code the app was running, so the build checks the apps themselves:
 
 - each URL is on this machine (`localhost`, `127.0.0.1` or `[::1]`);
 - exactly one process is listening on its port;
 - that process started after HEAD last moved in the worktree: a commit, checkout or merge there, the branch moved from another checkout, or git housekeeping (such as `gc`) that rewrites HEAD's log;
 - no file git tracks, outside `acceptance/`, was written after the first app started. Putting a file back with `git restore` or `git checkout -- <file>` doesn't move HEAD, and the app may still run what was there before;
 - every one of the ticket's results started after the last app did;
-- every result records the apps it checked (the helper writes this when the test runs): its base URL is one of the `--app-url`s, and every server on this machine that answered it, from any origin, names the process that was listening on its port then. That port must be an `--app-url`'s, and that process the one listening there now. So results from an old app (on another port, reached by a redirect or an absolute URL, on another address of the same port, or from before a restart) are refused, even when the old app has stopped since. Results from an older helper are refused: update the repo's `acceptance/_kit/` from the kit;
+- every result records the apps it checked (the helper writes this when the test runs): its base URL is one of the `--app-url`s, and every server on this machine that answered it, from any origin (pages, their WebSockets, the `request` fixture), names the process that was listening on its port then. That port must be an `--app-url`'s, with that process the one listening there now, or a `--service-url`'s. So results from an old app (on another port, reached by a redirect or an absolute URL, on another address of the same port, or from before a restart) are refused, even when the old app has stopped since. Results from an older helper are refused: update the repo's `acceptance/_kit/` from the kit;
 - when `library.json` ran at HEAD, its run started after the last app did too.
 
 So after every commit (your own commits of `acceptance/` too): restart the apps from the worktree, run the ticket's cases against them (or the whole library, and classify it again, when the build includes `--library`), then build. Restarting after the cases ran isn't enough: their results came from the apps before the restart.
+
+A `--service-url` is trusted: its port is allowed in the results, and nothing else about it is checked (when it started, which process answered, the files). So never give the ticket's own app as one: that defeats the check. Take the services' URLs from the verification guide, which lists the shared stack. One port given as both `--app-url` and `--service-url` is refused.
 
 What the build can't check:
 
 - that the process runs this worktree's code rather than another checkout's or an old build's. The message names the process and its pid, so a proxy in front of the app (Docker's, say) is recognisable;
 - code changed without git. Only git's own restore and checkout give a file a new time: a file copied or moved back with its old time kept isn't seen, and nor is an untracked file the app loaded and that was deleted afterwards;
-- requests made with `page.request` or `context.request` (the helper sees the pages' and the `request` fixture's), and servers that aren't on this machine;
+- requests made with `page.request` or `context.request` (the helper sees the pages', their WebSockets' and the `request` fixture's), and servers that aren't on this machine;
+- anything a `--service-url`'s service did;
 - what the results and `library.json` say about themselves, which a hand-edited file could change.
 
 An app whose dev server writes a tracked file as it runs (Next.js writes `next-env.d.ts`) is refused by the files check, and the message names the file: that's for the repo's verification guide to sort out. Requests, screenshots and checks by hand carry only what you write, with no start time to compare, so they aren't checked against the apps.
@@ -96,7 +100,7 @@ An app whose dev server writes a tracked file as it runs (Next.js writes `next-e
 The build refuses, writing nothing and listing every problem, when:
 
 - the worktree has uncommitted changes (gitignored output, such as `acceptance/.results/`, doesn't count): commit your `acceptance/` changes first;
-- `--app-url` is missing; an app's URL isn't on this machine; nothing, or more than one process, is listening on its port; that process started before HEAD last moved, before a tracked file outside `acceptance/` was last written, before one of the ticket's results started, or before a library run at HEAD started; a result doesn't record its apps, ran against another base URL, or was answered on a port no `--app-url` names, by another process than the one listening there now, or where more than one process listened; or it is `none` while the ticket has acceptance results or the library ran at HEAD;
+- `--app-url` is missing; an app's URL isn't on this machine; nothing, or more than one process, is listening on its port; that process started before HEAD last moved, before a tracked file outside `acceptance/` was last written, before one of the ticket's results started, or before a library run at HEAD started; a result doesn't record its apps, ran against another base URL, or was answered on a port no `--app-url` or `--service-url` names, by another process than the one listening there now, or where more than one process listened; or it is `none` while the ticket has acceptance results or the library ran at HEAD;
 - an acceptance result for the ticket didn't run at HEAD, ran with uncommitted changes, or is for a spec that isn't in HEAD: re-run the ticket's cases after committing;
 - a test behind a `PASS` failed (even after the step that names the item), or one of its attempts failed and a retry passed;
 - a step names an item id the draft doesn't have;

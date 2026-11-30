@@ -6,6 +6,7 @@
 // without sending the verifier back for what doesn't need it.
 //
 //   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <url> ...]
+//       [--service-url <url> ...]
 //       (--runner node-test | --command '<template>')
 //       [--library <library.json>] [--decisions <decisions.tsv>]
 //       [--pr <number>] [--page-url <url>] [--query-timeout <seconds>]
@@ -34,7 +35,9 @@
 //     (app-check.mjs, which the evidence build shares, says how both are
 //     found). The message names the process and its pid, so a proxy in
 //     front of the app (Docker's, say) is recognisable. Then each app must
-//     answer HTTP at its URL;
+//     answer HTTP at its URL. --service-url names a service of the shared
+//     local stack (as the build takes it: trusted, never the ticket's app);
+//     it's passed to the build, and a port given as both is refused;
 //   - Playwright isn't installed, or there's no shell for the queries.
 // It also stops with nothing written when none of the ticket's acceptance
 // cases ran at all, when changed-cases can't run or prove-tests can't start,
@@ -116,6 +119,7 @@ import { excerptOf, readReport, ReportError, resultsForFile } from "./test-repor
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <another app's URL> ...]
+           [--service-url <a shared local stack service's URL> ...]
            (--runner node-test | --command '<template with {file} and {report}>')
            [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]
            [--query-timeout <seconds>]`;
@@ -609,14 +613,16 @@ export function parseArgs(argv) {
     "--page-url": "pageUrl",
     "--query-timeout": "queryTimeout",
   };
-  const opts = { appUrls: [] };
+  const opts = { appUrls: [], serviceUrls: [] };
   for (let i = 0; i < argv.length; i++) {
-    const k = valued[argv[i]];
+    const k = argv[i] === "--service-url" ? "serviceUrl" : valued[argv[i]];
     if (!k) return { error: `Unknown argument "${argv[i]}".` };
-    // --app-url may be given more than once: one for each app process.
-    if (k !== "appUrl" && opts[k] !== undefined) return { error: `${argv[i]} is given twice.` };
+    // --app-url and --service-url may be given more than once: one for each
+    // app process, and one for each service of the shared local stack.
+    if (k !== "appUrl" && k !== "serviceUrl" && opts[k] !== undefined) return { error: `${argv[i]} is given twice.` };
     if (i + 1 >= argv.length || !argv[i + 1]) return { error: `${argv[i]} needs a value.` };
     if (k === "appUrl") opts.appUrls.push(argv[++i]);
+    else if (k === "serviceUrl") opts.serviceUrls.push(argv[++i]);
     else opts[k] = argv[++i];
   }
   // The first --app-url is the one the acceptance cases run against.
@@ -630,6 +636,15 @@ export function parseArgs(argv) {
     }
   };
   for (const u of opts.appUrls) if (!isUrl(u, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${u}".` };
+  for (const u of opts.serviceUrls) if (!isUrl(u, ["http:", "https:", "ws:", "wss:"])) return { error: `--service-url must be an http(s) or ws(s) URL, not "${u}".` };
+  const portOfUrl = (u) => {
+    const p = new URL(u);
+    return Number(p.port || (p.protocol === "https:" || p.protocol === "wss:" ? 443 : 80));
+  };
+  for (const u of opts.appUrls) {
+    const clash = opts.serviceUrls.find((s) => portOfUrl(s) === portOfUrl(u));
+    if (clash) return { error: `--app-url ${u} and --service-url ${clash} name the same port: a service of the shared stack isn't the ticket's app.` };
+  }
   if (!!opts.runner === !!opts.command) return { error: "Give one of --runner node-test or --command '<template>'." };
   if (opts.runner && opts.runner !== "node-test") return { error: `--runner must be node-test, not "${opts.runner}" (use --command for vitest or jest).` };
   // prove-tests's rules for the template, so both runs take the same one.
@@ -805,6 +820,7 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
       // The build checks the app again, and that every result it takes ran
       // after the app started.
       appUrl: appUrls,
+      serviceUrl: opts.serviceUrls ?? [],
       appWords: REVERIFY_WORDS,
     });
     for (const n of plan.notes) if (!/^the library ran at /.test(n)) say(`Note: ${n}`);

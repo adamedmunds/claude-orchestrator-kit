@@ -174,7 +174,7 @@ function ticket(tmp, runs) {
   // undefined; a list gives it once for each); `acceptance: false` leaves
   // --acceptance out; `library` adds --library; `env` is added to the
   // environment.
-  const build = (url, { draft = draftFile, dir = evidence, acceptance = true, library, env } = {}) =>
+  const build = (url, { draft = draftFile, dir = evidence, acceptance = true, library, env, services = [] } = {}) =>
     runScript(
       "evidence.mjs",
       [
@@ -186,6 +186,7 @@ function ticket(tmp, runs) {
         "--evidence-dir",
         dir,
         ...(url === undefined ? [] : [url].flat().flatMap((u) => ["--app-url", u])),
+        ...services.flatMap((u) => ["--service-url", u]),
         ...(acceptance ? ["--acceptance", resultsDir] : []),
         ...(library ? ["--library", library] : []),
       ],
@@ -201,7 +202,7 @@ function ticket(tmp, runs) {
     const now = snapshot(dir);
     runs[`${name}Same`] = JSON.stringify(Object.keys(now)) === JSON.stringify(Object.keys(before)) && Object.entries(before).every(([f, b]) => now[f].equals(b));
   };
-  return { wt, resultsDir, evidence, draftFile, ownerDraft, runCases, build, refusedBuild };
+  return { wt, resultsDir, evidence, draftFile, ownerDraft, runCases, build, refusedBuild, tmp };
 }
 
 // Refused for that one reason alone (or `n` reasons), with nothing written.
@@ -598,6 +599,68 @@ describe("an app on another port", () => {
     refused(runs, "beforeSecond", new RegExp(`started at .*, before the app at http://127\\.0\\.0\\.1:${runs.oldBackendPort} `)));
   test("a tracked file written after the first app started, before the second: refused, naming the first", () =>
     refused(runs, "fileBetween", new RegExp(`files git tracks were written after the app at http://127\\.0\\.0\\.1:${runs.appPort} .*src/app\\.mjs`)));
+});
+
+// A service of a shared local stack (a Supabase gateway, say), started long
+// before the ticket's commits and never restarted for them.
+describe("a service of the shared local stack (--service-url)", () => {
+  const tmp = tempDir("orch-kit-build-app-service-");
+  const started = [];
+  const apps = [];
+  const runs = {};
+  cleanup(tmp, started, apps);
+
+  before(async () => {
+    const t = ticket(tmp, runs);
+    await sleep(1100);
+    const service = await startApp(t.wt, started);
+    apps.push(service);
+    runs.servicePort = service.port;
+    await sleep(1100);
+    fs.writeFileSync(path.join(t.wt, "src", "reason.mjs"), "export const reason = (r) => r.trim().slice(0, 200);\n");
+    commitAll(t.wt, "fix: keep the reason short");
+    await sleep(1100);
+    const app = await startApp(t.wt, started);
+    apps.push(app);
+    await sleep(1100);
+    // The app's page fetches from the service.
+    t.runCases({ app, apps: [app, service] });
+    t.refusedBuild("notGiven", app.url);
+    runs.given = t.build(app.url, { services: [service.url] });
+    // Whoever answered on the service's port, it isn't checked: several
+    // processes recorded there still build.
+    const answered = [answeredAt(app), answeredAt(service)];
+    const { process: svc, ...where } = answered[1];
+    t.runCases({ app, record: { baseURL: app.url, servers: [answered[0], { ...where, processes: [svc, { pid: 4, name: "System", started: null }] }] } });
+    runs.serviceUnclear = t.build(app.url, { services: [service.url] });
+    // The ticket's app given as a service: a usage error.
+    runs.clash = t.build(app.url, { services: [`http://localhost:${app.port}/rest/v1`] });
+    runs.badService = t.build(app.url, { services: ["not a url"] });
+    // The build itself refuses one port given as both (reverify passes them
+    // through it).
+    t.runCases({ app, apps: [app, service] });
+    const { planBuild } = await import("../plugins/orchestrator-kit/scripts/evidence-build.mjs");
+    runs.planClash = planBuild({
+      draft: JSON.parse(fs.readFileSync(t.draftFile, "utf8")),
+      worktree: t.wt,
+      evidenceDir: t.evidence,
+      acceptanceDir: t.resultsDir,
+      appUrl: [app.url],
+      serviceUrl: [app.url],
+    }).problems;
+  });
+
+  test("results that reached a service not given: refused, saying to pass it with --service-url", () =>
+    refused(runs, "notGiven", new RegExp(`port ${runs.servicePort} isn't any --app-url's or --service-url's .*pass its URL with --service-url`)));
+  test("given with --service-url: it builds, though the service started before the commit and before files were written", () => built(runs.given));
+  test("the process on a service's port isn't checked", () => built(runs.serviceUnclear));
+  test("one port as both --app-url and --service-url, or a --service-url that isn't a URL: a usage error", () => {
+    assert.equal(runs.clash.status, 2, runs.clash.stdout + runs.clash.stderr);
+    assert.match(runs.clash.stderr, /--app-url http:\/\/127\.0\.0\.1:\d+ and --service-url http:\/\/localhost:\d+\/rest\/v1 name the same port: a service of the shared stack isn't the ticket's app/);
+    assert.equal(runs.badService.status, 2);
+    assert.match(runs.badService.stderr, /--service-url must be an http\(s\) or ws\(s\) URL, not "not a url"/);
+  });
+  test("...and the build refuses it too", () => assert.ok(runs.planClash.some((p) => /is given as both --app-url .* and --service-url/.test(p)), runs.planClash.join("\n")));
 });
 
 describe("the whole library, run at HEAD", () => {

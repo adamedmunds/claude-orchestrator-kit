@@ -10,6 +10,7 @@
 // and `npx playwright install chromium`); otherwise it's skipped, saying so.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -77,6 +78,28 @@ test("listeners", async () => {
   fs.writeFileSync(process.env.LISTENERS_OUT, JSON.stringify(listenersOn(Number(process.env.LISTENERS_PORT))));
 });
 
+test("websocket", async ({ page }) => {
+  await page.goto("/");
+  const got = await page.evaluate(
+    (url) =>
+      new Promise((resolve) => {
+        const ws = new WebSocket(url);
+        ws.onmessage = (e) => resolve(e.data);
+      }),
+    process.env.WS_URL,
+  );
+  expect(got).toBe("hello");
+});
+
+test("cache a", { tag: "@CACHE" }, async ({ page }) => {
+  await page.goto(process.env.CACHE_URL);
+});
+
+test("cache b", { tag: "@CACHE" }, async ({ page }) => {
+  for (let i = 0; i < 300 && !fs.existsSync(process.env.CACHE_FLAG); i++) await new Promise((r) => setTimeout(r, 100));
+  await page.goto(process.env.CACHE_URL);
+});
+
 test("two listeners", { tag: "@WILD" }, async ({ page, request }) => {
   await page.goto(process.env.WILD_URL);
   await request.get(process.env.WILD_URL);
@@ -85,8 +108,33 @@ test("two listeners", { tag: "@WILD" }, async ({ page, request }) => {
 
 describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, () => {
   const tmp = tempDir("orch-kit-acc-");
-  let server, other, wildExact, wildChild;
+  let server, other, wildExact, wildChild, cacheChild, cacheExact;
   const wild = {};
+  const cache = {};
+  const slow = {};
+  const sockets = [];
+  // The results file of the test titled `title` under `dir`, or null.
+  const resultIn = (dir, title) => {
+    for (const f of fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }) : []) {
+      if (!String(f).endsWith("acceptance-results.json")) continue;
+      try {
+        const r = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+        if (r.title === title) return r;
+      } catch {}
+    }
+    return null;
+  };
+  // A child process listening on :: (every address) on `port` (0: a free
+  // one): { child, said, port }.
+  const listenEverywhere = async (port) => {
+    const child = spawn(
+      process.execPath,
+      ["-e", `const s = require("node:http").createServer((q, r) => r.end("wild")).listen(${port}, "::", () => console.log("up " + s.address().port)).on("error", (e) => { console.log(e.code); process.exit(0); })`],
+      { windowsHide: true },
+    );
+    const said = await new Promise((r) => child.stdout.once("data", (c) => r(String(c).trim())));
+    return { child, said: said.split(" ")[0], port: Number(said.split(" ")[1]) };
+  };
   const results = {};
   let run, head, dirtyRun;
   const listenersFile = path.join(tmp, "listeners.json");
@@ -94,6 +142,14 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     // An app on another port, which a test reaches by an absolute URL or a
     // redirect.
     other = http.createServer((req, res) => res.end("another app"));
+    // ...which also answers a WebSocket with one message, "hello".
+    other.on("upgrade", (req, sock) => {
+      const accept = crypto.createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      sock.write(Buffer.concat([Buffer.from([0x81, 5]), Buffer.from("hello")]));
+      sock.on("error", () => {});
+      sockets.push(sock);
+    });
     await new Promise((r) => other.listen(0, "127.0.0.1", r));
     server = http.createServer((req, res) => {
       if (req.url === "/to-other") {
@@ -128,6 +184,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
             OTHER_URL: `http://127.0.0.1:${other.address().port}/`,
             LISTENERS_PORT: String(server.address().port),
             LISTENERS_OUT: listenersFile,
+            WS_URL: `ws://127.0.0.1:${other.address().port}/`,
             ...more,
           },
         });
@@ -136,7 +193,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
         child.stderr.on("data", (c) => (out += c));
         child.on("close", (code) => resolve({ code, out }));
       });
-    run = await playwright(["--grep-invert", "@WILD"]);
+    run = await playwright(["--grep-invert", "@WILD|@CACHE"]);
 
     // A port with two listeners: this process on 127.0.0.1, a child on ::
     // (every address).
@@ -157,6 +214,35 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
       wild.port = wp;
     }
 
+    // One worker, two tests on a port where a child listens on :: (every
+    // address). After the first test, this process binds 127.0.0.1 on the
+    // same port, and takes the second test's connections: the second must
+    // record this process, not the first lookup's child.
+    const c = await listenEverywhere(0);
+    cacheChild = c.child;
+    cache.said = c.said;
+    if (c.said === "up") {
+      const cacheOut = path.join(tmp, "cache-output");
+      const flag = path.join(tmp, "cache-flag");
+      const running = playwright(["--grep", "@CACHE", "--workers", "1", "--output", cacheOut], { CACHE_URL: `http://127.0.0.1:${c.port}/`, CACHE_FLAG: flag });
+      for (let i = 0; i < 600 && !resultIn(cacheOut, "cache a"); i++) await new Promise((r) => setTimeout(r, 100));
+      cacheExact = http.createServer((req, res) => res.end("exact"));
+      cache.bound = await new Promise((r) => {
+        cacheExact.once("error", (e) => r(e.code));
+        cacheExact.listen(c.port, "127.0.0.1", () => r("up"));
+      });
+      fs.writeFileSync(flag, "go");
+      cache.run = await running;
+      cache.a = resultIn(cacheOut, "cache a");
+      cache.b = resultIn(cacheOut, "cache b");
+    }
+
+    // A lookup that takes longer than ACCEPTANCE_LOOKUP_MS (1 ms) records an
+    // error, and the test still passes.
+    const slowOut = path.join(tmp, "slow-output");
+    slow.run = await playwright(["--grep", "request only", "--output", slowOut], { ACCEPTANCE_LOOKUP_MS: "1" });
+    slow.result = resultIn(slowOut, "request only");
+
     // Again, with an uncommitted change, into a folder of its own.
     fs.appendFileSync(path.join(proj, "package.json"), "\n");
     const dirtyOut = path.join(tmp, "dirty-output");
@@ -173,12 +259,14 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     }
   });
   after(async () => {
+    for (const s of sockets) s.destroy();
     server?.close();
     other?.close();
     wildExact?.close();
-    if (wildChild && wildChild.exitCode === null && wildChild.signalCode === null) {
-      const gone = new Promise((r) => wildChild.once("exit", r));
-      wildChild.kill();
+    cacheExact?.close();
+    for (const child of [wildChild, cacheChild]) if (child && child.exitCode === null && child.signalCode === null) {
+      const gone = new Promise((r) => child.once("exit", r));
+      child.kill();
       await gone;
     }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
@@ -197,7 +285,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   });
   test("the run ends failed (two tests fail on purpose) and writes a results file per test", () => {
     assert.equal(run.code, 1, run.out);
-    assert.deepEqual(Object.keys(results).sort(), ["failing", "listeners", "nothing asked", "other origin", "passing", "request only", "request redirected", "soft"], run.out);
+    assert.deepEqual(Object.keys(results).sort(), ["failing", "listeners", "nothing asked", "other origin", "passing", "request only", "request redirected", "soft", "websocket"], run.out);
   });
   // The process listening on `port` (this test process), as app-check.mjs names it.
   const me = (port) => {
@@ -231,6 +319,24 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
       { address: null, host: "127.0.0.1", port, seen: "request", local: true, process: me(port) },
       { address: null, host: "127.0.0.1", port: otherPort, seen: "request", local: true, process: me(otherPort) },
     ]);
+  });
+  test("a WebSocket to another port is recorded, with the process listening there", () => {
+    const otherPort = other.address().port;
+    assert.equal(results.websocket.status, "passed", run.out);
+    const ws = results.websocket.app.servers.filter((s) => s.seen === "websocket");
+    assert.deepEqual(ws, [{ address: null, host: "127.0.0.1", port: otherPort, seen: "websocket", local: true, process: me(otherPort) }]);
+  });
+  test("one worker: a process that binds the port on 127.0.0.1 after the first test's lookup (which found a listener on ::) is recorded for the second test", (t) => {
+    if (cache.said !== "up" || cache.bound !== "up") return t.skip(`can't listen on :: and then 127.0.0.1 on one port here (${cache.said}, ${cache.bound})`);
+    assert.ok(cache.a && cache.b, cache.run?.out);
+    assert.equal(cache.a.app.servers[0].process?.pid, cacheChild.pid, JSON.stringify(cache.a.app));
+    assert.equal(cache.b.app.servers[0].process?.pid, process.pid, JSON.stringify(cache.b.app));
+  });
+  test("a lookup that takes too long records an error (which the build refuses) instead of failing the test", () => {
+    assert.ok(slow.result, slow.run.out);
+    assert.equal(slow.result.status, "passed", slow.run.out);
+    assert.match(slow.result.app.servers[0].error, /took over 0\.001 seconds|timed out|ETIMEDOUT|neither lsof nor ss/, JSON.stringify(slow.result.app));
+    assert.equal(slow.result.app.servers[0].process, undefined);
   });
   test("a test that asked nothing records the server one connection to the base URL reaches", () => {
     const port = server.address().port;

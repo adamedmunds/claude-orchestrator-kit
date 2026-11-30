@@ -498,6 +498,12 @@ describe("arguments", () => {
     assert.match(parseArgs([...base, "--app-url", "nope", "--runner", "node-test"]).error, /--app-url must be an http\(s\) URL, not "nope"/);
     assert.match(parseArgs([...base, "--runner", "node-test", "--pr", "1", "--pr", "2"]).error, /--pr is given twice/);
   });
+  test("--service-url may be given once for each shared service, but never on an --app-url's port", () => {
+    const { opts } = parseArgs([...base, "--service-url", "http://127.0.0.1:54321", "--service-url", "ws://localhost:9099", "--runner", "node-test"]);
+    assert.deepEqual(opts.serviceUrls, ["http://127.0.0.1:54321", "ws://localhost:9099"]);
+    assert.match(parseArgs([...base, "--service-url", "http://localhost:3100/auth", "--runner", "node-test"]).error, /--app-url http:\/\/127\.0\.0\.1:3100 and --service-url http:\/\/localhost:3100\/auth name the same port/);
+    assert.match(parseArgs([...base, "--service-url", "nope", "--runner", "node-test"]).error, /--service-url must be an http\(s\) or ws\(s\) URL, not "nope"/);
+  });
   test("the tag pattern picks the ticket's tag and not a longer one", () => {
     const re = new RegExp(tagPattern("ABC-1"), "i");
     assert.match("refunds @ABC-1", re);
