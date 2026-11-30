@@ -201,7 +201,8 @@ describe("video and chapters", () => {
   test("one player per video file, with controls, preload=metadata and playsinline", () => {
     const players = render(full()).match(/<video [^>]*>/g);
     assert.equal(players.length, 1);
-    assert.match(players[0], /id="video-1" src="videos\/refund-reason\.webm" controls preload="metadata" playsinline/);
+    // #t=0.1 makes browsers show the first frame instead of a black box.
+    assert.match(players[0], /id="video-1" src="videos\/refund-reason\.webm#t=0\.1" controls preload="metadata" playsinline/);
   });
   test("chapters point at their video at each step's start, sorted, labelled with the step and its result", () => {
     const d = full();
@@ -217,7 +218,7 @@ describe("video and chapters", () => {
       ["✅", "video-1", "9.00", "0:09", "AC 1: the reason shows in the list of issued refunds"],
       ["✅", "video-2", "61.50", "1:01", "AC 3: no reason answers 400"],
     ]);
-    assert.match(video, /<video id="video-2" src="videos\/api\.webm"/);
+    assert.match(video, /<video id="video-2" src="videos\/api\.webm#t=0\.1"/);
   });
   test("a failed step's chapter is marked ❌", () => {
     const d = full();
@@ -363,7 +364,7 @@ describe("orchestrator-kit-proof-page", () => {
     assert.match(r.stderr, /warning: the image how\/1-form\.svg is missing/);
     assert.doesNotMatch(r.stderr, /ac1-list|refund-reason\.webm/);
     const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
-    assert.match(html, /<video id="video-1" src="videos\/refund-reason\.webm"/);
+    assert.match(html, /<video id="video-1" src="videos\/refund-reason\.webm#t=0\.1"/);
     assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp")), []);
   });
   test("a file over 15 MB is warned about and left out of the files to publish", () => {

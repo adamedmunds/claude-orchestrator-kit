@@ -248,7 +248,7 @@ ${f.reason && f.reason.trim() ? `<p class="reason"><strong>Why.</strong> ${esc(f
     else if (item.owner?.deferred)
       owner = `<p class="owner-note"><strong>The owner said it can wait.</strong> ${esc(item.owner.note)} <span class="muted">(${esc(when(item.owner.deferredOn))})</span></p>`;
     return `<article class="item ${cls}" id="item-${i + 1}">
-<p class="st">${sw.mark ? `${sw.mark} ` : ""}${esc(sw.words)} <span class="kind">${esc(KIND_WORDS[item.kind])}</span></p>
+<p class="st">${sw.mark ? `${sw.mark} ` : ""}${esc(sw.words)}${item.kind === "owner" ? "" : ` <span class="kind">${esc(KIND_WORDS[item.kind])}</span>`}</p>
 <h3><span class="id">${esc(item.id)}</span> ${esc(item.text)}</h3>
 ${stale ? note("warn", esc(stale.charAt(0).toUpperCase() + stale.slice(1)) + ".") : ""}
 ${item.note ? `<p class="note">${esc(item.note)}</p>` : ""}${owner}
@@ -268,7 +268,7 @@ ${item.evidence.length ? `<ul class="evidence">${item.evidence.map((e) => entryH
             const m = media(v.path);
             const player = !m.exists
               ? `<div id="${v.id}">${missingNote(v.path, "video")}</div>`
-              : `<video id="${v.id}" src="${href(v.path)}" controls preload="metadata" playsinline></video>${
+              : `<video id="${v.id}" src="${href(v.path)}#t=0.1" controls preload="metadata" playsinline></video>${
                   m.size > PUBLISH_LIMIT ? note("warn", `This video is ${esc(mb(m.size))}, more than a published page can carry. If it doesn't play here, it is in the ticket's evidence folder as <code>${esc(v.path)}</code>.`) : ""
                 }`;
             const chapters = v.chapters
@@ -310,7 +310,10 @@ ${item.evidence.length ? `<ul class="evidence">${item.evidence.map((e) => entryH
       ["could-not-run-on-base", "Couldn't run without the change: the code they test is new, which proves less"],
       ["passed-on-base", "Pass without the change: these don't prove the change"],
     ].map(([b, title]) => ({ b, title, tests: tf.tests.filter((x) => x.bucket === b) }));
-    const sum = tf.tests.length ? groups.map((g) => `${g.tests.length} ${["prove it", "couldn't run", "don't prove it"][groups.indexOf(g)]}`).join(", ") : "no new or changed tests";
+    const [proves, couldnt, doesnt] = groups.map((g) => g.tests.length);
+    const sum = tf.tests.length
+      ? `${proves} ${proves === 1 ? "proves" : "prove"} it, ${couldnt} couldn't run, ${doesnt} ${doesnt === 1 ? "doesn't" : "don't"} prove it`
+      : "no new or changed tests";
     let body = `<p>The tests this ticket adds or changes, run against <code>${esc(data.base)}</code> (commit <code>${esc(short(tf.baseCommit))}</code>) without the change.</p>`;
     if (tf.commit !== data.commit) body += note("warn", `These tests came from commit ${esc(short(tf.commit))}, not ${esc(short(data.commit))}.`);
     if (!tf.tests.length) body += "<p>This ticket adds or changes no unit or integration tests.</p>";
