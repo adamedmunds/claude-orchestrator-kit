@@ -320,7 +320,7 @@ describe("the command, without running Playwright", () => {
     assert.match(line, /--report '<worktree>\/acceptance\/\.results\/report\.json'/);
     assert.match(line, /--out '<evidence folder>\/library\.json'/);
     assert.match(prompt, /--library '<evidence folder>\/library\.json'/);
-    assert.match(prompt, /--base-url 'none'.*blocks the PR; say so in your report/);
+    assert.match(prompt, /--base-url 'none'.*blocks the PR\. Whenever the sort says it couldn't compare against the base .*list in your report each such failure/);
     assert.doesNotMatch(prompt, /run folder/);
   });
   test("--help prints the usage on stdout and exits 0", () => {
