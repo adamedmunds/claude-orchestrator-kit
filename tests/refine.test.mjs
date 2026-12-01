@@ -172,6 +172,18 @@ describe("the rest of the skill", () => {
     }
     assert.ok(skill.includes("You carry the **Product and UX** group"));
   });
+  // ref-1's end-to-end run: two ACs started from "no refunds issued" in an
+  // app that can't delete one, so whichever check ran second failed.
+  test("an AC's starting point must be one the checks can reach, and the ready-ticket rules check it", () => {
+    const rules = section(skill, "Checkable ACs");
+    assert.ok(rules, "no ## Checkable ACs section");
+    assert.ok(rules.includes("The starting point has to be one the checks can reach. They all run against one running app, in any order"));
+    assert.ok(rules.includes("sets up its own starting state through the app, the way a user would"));
+    assert.ok(rules.includes('worded relative to what\'s there: "refunding 12.50 makes the total go up by 12.50"'));
+    assert.ok(rules.includes('"With no refunds issued" works only if the app can get back to that state, or the verification guide gives each check a fresh one.'));
+    assert.ok(rules.includes("When it can't, word the AC relatively, or ask the owner."));
+    assert.ok(section(skill, "The ready-ticket rules").includes(`- Every AC's starting point is one the checks can reach (see "Checkable ACs").`));
+  });
   test("keeps the conversation rules", () => {
     for (const rule of ["Ask one question at a time.", "Restate the goal in your own words", "Never invent an answer.", "Ask instead of picking a number."])
       assert.ok(skill.includes(rule), rule);

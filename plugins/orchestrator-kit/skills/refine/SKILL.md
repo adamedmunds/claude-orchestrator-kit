@@ -77,6 +77,8 @@ A checkable AC gives a clear yes or no with no judgment call. It has three parts
 
 "Handle partial refunds" becomes "On the payment page of a £50 payment, refunding £20 shows "Refundable: £30.00"". "Show an error for a bad amount" becomes "Entering -5 and pressing **Refund** shows "Amount must be more than 0" and issues no refund". If you can't fill in a part without guessing, ask.
 
+The starting point has to be one the checks can reach. They all run against one running app, in any order, so one AC's check can't count on a state another one changes. Either the AC's check sets up its own starting state through the app, the way a user would (a new £50 payment), or the AC is worded relative to what's there: "refunding 12.50 makes the total go up by 12.50". "With no refunds issued" works only if the app can get back to that state, or the verification guide gives each check a fresh one. When it can't, word the AC relatively, or ask the owner.
+
 Tag each AC with how it's checked, one of five:
 
 | Tag | Use it when the result is | Checked by |
@@ -98,6 +100,7 @@ Check the draft against every rule before you show it. A ticket is **ready** onl
 
 - The goal says who gets what. The why says what it's for.
 - Every AC has a starting point, an action and a seeable or measurable result, on one line, in plain words.
+- Every AC's starting point is one the checks can reach (see "Checkable ACs").
 - No AC contains "should", "fast", "properly", "correctly", "user-friendly", "etc." or a result left to judgment.
 - No AC fixes how it's built: storage, schema, internal endpoints or libraries.
 - Every AC has exactly one tag: `unit`, `web`, `api`, `db` or `owner`.
