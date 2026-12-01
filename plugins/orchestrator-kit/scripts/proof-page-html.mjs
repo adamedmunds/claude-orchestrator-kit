@@ -198,7 +198,7 @@ export function renderProofPage(data, { media = () => ({ exists: true, size: 0 }
             .map(
               (f) => `<article class="change">
 <p class="what"><strong>${esc(changeWords(f.change))}</strong> in <code>${esc(f.file)}</code>${f.test ? `, check "${esc(f.test)}"` : ""}</p>
-<div class="was"><p class="lbl">Before</p>${f.old === null ? "<p>(nothing)</p>" : code(f.old)}</div>
+<div class="was"><p class="lbl">Before</p>${f.old === null ? "<p>Nothing: this was added.</p>" : code(f.old)}</div>
 <div class="now"><p class="lbl">Now</p>${f.new === null ? "<p>Removed.</p>" : code(f.new)}</div>
 ${f.reason && f.reason.trim() ? `<p class="reason"><strong>Why.</strong> ${esc(f.reason)}</p>` : note("bad", "❌ <strong>No reason given.</strong> A pull request can't open until the reason for this change is written.")}
 </article>`,

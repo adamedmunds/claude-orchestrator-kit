@@ -139,6 +139,14 @@ describe("not ready for a PR", () => {
     assert.match(s, /Now .*toContainText\('12\.50 - Test reason'\);/);
     assert.match(s, /Why\. AC 1 adds the reason to each line of the list\./);
   });
+  test("an added line (nothing before) says so, then shows the new line; a removed one says removed", () => {
+    const d = full();
+    Object.assign(d.changedCases.flagged[0], { old: null, new: "return loads;" });
+    const s = visible(sectionOf(render(d), "changes"));
+    assert.match(s, /Before Nothing: this was added\. Now return loads; Why\./);
+    Object.assign(d.changedCases.flagged[0], { old: "return a;", new: null });
+    assert.match(visible(sectionOf(render(d), "changes")), /Before return a; Now Removed\. Why\./);
+  });
 });
 
 describe("staleness", () => {

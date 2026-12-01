@@ -145,7 +145,8 @@ function itemLine(item, commit) {
 function flaggedLine(f) {
   const where = `${inlineCode(f.file)}${f.test ? ` ("${mdText(f.test)}")` : ""}`;
   const was = f.old === null ? "" : ` Was ${inlineCode(f.old)}`;
-  const now = f.new === null ? (f.old === null ? " Removed." : ", now removed.") : `${was ? "," : ""} now ${inlineCode(f.new)}.`;
+  // A line with nothing before it was added: "Added `x`.", not "now `x`".
+  const now = f.new === null ? (f.old === null ? " Removed." : ", now removed.") : was ? `, now ${inlineCode(f.new)}.` : ` Added ${inlineCode(f.new)}.`;
   const reason = f.reason && f.reason.trim() ? ` Why: ${mdText(f.reason)}` : " **No reason given.**";
   return `> - ${changeWords(f.change)} in ${where}.${was}${now}${reason}`;
 }

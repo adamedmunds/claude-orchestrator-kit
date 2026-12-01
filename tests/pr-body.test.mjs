@@ -268,6 +268,25 @@ describe("escaping agent-written text", () => {
   });
 });
 
+describe("a flagged change's line, for each shape of change", () => {
+  const lineFor = (old, now) => {
+    const d = full();
+    Object.assign(d.changedCases.flagged[0], { old, new: now });
+    return body(d).lines.find((l) => l.startsWith("> - "));
+  };
+  test("changed: was, now", () =>
+    assert.match(lineFor("return a;", "return b;"), /refund\.spec\.ts` \("issue a refund"\)\. Was `return a;`, now `return b;`\. Why: /));
+  test("added (nothing before): Added, never a dangling lowercase now", () => {
+    const line = lineFor(null, "return loads;");
+    assert.match(line, /refund\.spec\.ts` \("issue a refund"\)\. Added `return loads;`\. Why: /);
+    assert.doesNotMatch(line, /\. now /);
+  });
+  test("removed: was, now removed; nothing either side: removed", () => {
+    assert.match(lineFor("return a;", null), /\. Was `return a;`, now removed\. Why: /);
+    assert.match(lineFor(null, null), /\("issue a refund"\)\. Removed\. Why: /);
+  });
+});
+
 describe("failures that couldn't be compared", () => {
   const riskLine = (lines) => lines.find((l) => /^- \d+ saved checks? ran at/.test(l));
   test("the library line says how many couldn't be compared, and gives each override with the owner's words, commit and time", () => {
