@@ -126,6 +126,8 @@ The board and every proof page show "n checks set aside" so the set-aside list c
 
 *(Calls made for the owner.)* **Tickets holding the migration slot:** base runs against a database that already has this ticket's migration can't be trusted, so for those tickets an outside failure is treated as **blocking** ("couldn't compare against main") and the orchestrator investigates, unless the repo's verification guide describes a way to run the base against a separate database, in which case that is used.
 
+*(Owner's decision, 2026-12-01.)* **When the base can't be compared** (the migration slot without a separate database, no base app, or a base the sort can't tell apart from the branch), every outside failure is counted as this ticket's and blocks, unless the owner marks it **"not this ticket"**. The orchestrator shows the owner each failure and why it couldn't be compared, without suggesting an answer, and records an override only on their yes, in their words, with the commit of the run they were shown. The override is shown on the proof page and in the PR body. It holds only while the case keeps failing un-compared, and only while the draft still lists it. A failure that was compared, passing on the base and failing on the branch, can never be overridden. Format and rules: `reference/evidence-format.md`.
+
 ### 7. Changes to existing checks
 
 A script diffs `acceptance/` against `origin/<base>` (not trusting the agent's word):
@@ -151,7 +153,7 @@ Generated from `evidence.json`: Why, What changed, Scope, Tradeoffs, Risk, Verif
 
 ### 11. Gates (hooks)
 
-- **`gh pr create`** for a ticket branch is blocked unless `evidence.json` exists for it, covers the worktree's HEAD, every item is `PASS`, `OWNER CONFIRMED` or (if the owner explicitly deferred it) `OWNER CHECK`, every flagged change has a reason, and nothing in the library is in the "this ticket broke it" row.
+- **`gh pr create`** for a ticket branch is blocked unless `evidence.json` exists for it, covers the worktree's HEAD, every item is `PASS`, `OWNER CONFIRMED` or (if the owner explicitly deferred it) `OWNER CHECK`, every flagged change has a reason, and nothing in the library is in the "this ticket broke it" row, apart from un-compared failures the owner marked "not this ticket" (section 6).
 - **`git push`** to a ticket branch **with an open PR** is blocked unless the evidence covers the commit being pushed.
 - Both follow the command guard's existing rules (proper parsing, literal paths, fail closed in kit repos). The block message says what's missing.
 
