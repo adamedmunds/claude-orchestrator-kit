@@ -192,7 +192,12 @@ describe("gh pr create", () => {
   const withBroke = (...cases) =>
     evidence((d) => {
       // A run with a failure that couldn't be compared compared nothing.
-      if (cases.some((c) => c.base === null)) d.library.baseCommit = null;
+      if (cases.some((c) => c.base === null)) {
+        d.library.baseCommit = null;
+        d.library.failed -= d.library.unreliable.length;
+        d.library.total -= d.library.unreliable.length;
+        d.library.unreliable = [];
+      }
       d.library.failed += cases.length;
       d.library.total += cases.length;
       d.library.brokeIt.push(...cases);

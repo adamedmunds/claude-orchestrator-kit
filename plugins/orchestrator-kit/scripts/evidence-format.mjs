@@ -390,13 +390,28 @@ export function validateEvidence(data) {
           fail(ow, "a failure that was compared with the base can't be overridden: it passes there and fails on this branch, so this ticket broke it");
         else checkOverride(x.override, ow, { shape, val });
       });
-    // A run that compared against the base re-ran every failure it sorted
-    // there: none of them can be one that couldn't be compared.
-    if (typeof l.baseCommit === "string" && Array.isArray(l.brokeIt))
-      l.brokeIt.forEach((x, i) => {
-        if (isObj(x) && x.base === null)
-          fail(at(at(at(w, "brokeIt"), i), "base"), `is null, but this run compared against the base (baseCommit ${show(l.baseCommit.slice(0, 7))}), so every failure it sorted was re-run there`);
-      });
+    // A run either compared against the base or didn't, for every failure:
+    // with baseCommit set, every case it sorted was re-run there (no base
+    // null anywhere); with baseCommit null, it sorted nothing, so every
+    // outside failure is in brokeIt with base null and the other rows are
+    // empty. classify-library never writes a mix.
+    if (typeof l.baseCommit === "string") {
+      for (const k of ["brokeIt", "alreadyBroken", "unreliable"])
+        if (Array.isArray(l[k]))
+          l[k].forEach((x, i) => {
+            if (isObj(x) && x.base === null)
+              fail(at(at(at(w, k), i), "base"), `is null, but this run compared against the base (baseCommit ${show(l.baseCommit.slice(0, 7))}), so every failure it sorted was re-run there`);
+          });
+    } else if (l.baseCommit === null) {
+      for (const k of ["alreadyBroken", "unreliable"])
+        if (Array.isArray(l[k]) && l[k].length)
+          fail(at(w, k), "must be empty when baseCommit is null: a run that didn't compare against the base sorted nothing, so every outside failure is in brokeIt with base null");
+      if (Array.isArray(l.brokeIt))
+        l.brokeIt.forEach((x, i) => {
+          if (isObj(x) && Object.hasOwn(x, "base") && x.base !== null)
+            fail(at(at(at(w, "brokeIt"), i), "base"), "must be null when baseCommit is null: the run didn't compare against the base");
+        });
+    }
   });
 
   val.array(data, "", "decisions", (d, w) => {
