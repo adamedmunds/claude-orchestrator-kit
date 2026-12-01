@@ -10,10 +10,12 @@
 // and `npx playwright install chromium`); otherwise it's skipped, saying so.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { listenersOn } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import { commitAll, findPlaywright, git, plugin, tempDir } from "./setup-helpers.mjs";
 
 const pw = findPlaywright();
@@ -57,15 +59,107 @@ test("soft", async ({ page }) => {
     await expect(page.getByRole("heading", { name: "Helper check" })).toBeVisible();
   });
 });
-`;
+
+test("request only", async ({ request }) => {
+  expect((await request.get("/")).ok()).toBe(true);
+});
+
+test("other origin", async ({ page }) => {
+  await page.goto(process.env.OTHER_URL);
+});
+
+test("request redirected", async ({ request }) => {
+  await request.get("/to-other");
+});
+
+test("nothing asked", async () => {});
+
+test("listeners", async () => {
+  fs.writeFileSync(process.env.LISTENERS_OUT, JSON.stringify(listenersOn(Number(process.env.LISTENERS_PORT))));
+});
+
+test("websocket", async ({ page }) => {
+  await page.goto("/");
+  const got = await page.evaluate(
+    (url) =>
+      new Promise((resolve) => {
+        const ws = new WebSocket(url);
+        ws.onmessage = (e) => resolve(e.data);
+      }),
+    process.env.WS_URL,
+  );
+  expect(got).toBe("hello");
+});
+
+test("cache a", { tag: "@CACHE" }, async ({ page }) => {
+  await page.goto(process.env.CACHE_URL);
+});
+
+test("cache b", { tag: "@CACHE" }, async ({ page }) => {
+  for (let i = 0; i < 300 && !fs.existsSync(process.env.CACHE_FLAG); i++) await new Promise((r) => setTimeout(r, 100));
+  await page.goto(process.env.CACHE_URL);
+});
+
+test("two listeners", { tag: "@WILD" }, async ({ page, request }) => {
+  await page.goto(process.env.WILD_URL);
+  await request.get(process.env.WILD_URL);
+});
+`.replace('import { test, expect, ac } from "../_kit/ac";', 'import * as fs from "node:fs";\nimport { test, expect, ac, listenersOn } from "../_kit/ac";');
 
 describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, () => {
   const tmp = tempDir("orch-kit-acc-");
-  let server;
+  let server, other, wildExact, wildChild, cacheChild, cacheExact;
+  const wild = {};
+  const cache = {};
+  const slow = {};
+  const sockets = [];
+  // The results file of the test titled `title` under `dir`, or null.
+  const resultIn = (dir, title) => {
+    for (const f of fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }) : []) {
+      if (!String(f).endsWith("acceptance-results.json")) continue;
+      try {
+        const r = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+        if (r.title === title) return r;
+      } catch {}
+    }
+    return null;
+  };
+  // A child process listening on `host` (:: unless given: every address) on
+  // `port` (0: a free one): { child, said, port }. Every one is stopped in
+  // after().
+  const children = [];
+  const listenEverywhere = async (port, host = "::") => {
+    const child = spawn(
+      process.execPath,
+      ["-e", `const s = require("node:http").createServer((q, r) => r.end("child")).listen(${port}, "${host}", () => console.log("up " + s.address().port)).on("error", (e) => { console.log(e.code); process.exit(0); })`],
+      { windowsHide: true },
+    );
+    children.push(child);
+    const said = await new Promise((r) => child.stdout.once("data", (c) => r(String(c).trim())));
+    return { child, said: said.split(" ")[0], port: Number(said.split(" ")[1]) };
+  };
+  const cache2 = {};
   const results = {};
   let run, head, dirtyRun;
+  const listenersFile = path.join(tmp, "listeners.json");
   before(async () => {
+    // An app on another port, which a test reaches by an absolute URL or a
+    // redirect.
+    other = http.createServer((req, res) => res.end("another app"));
+    // ...which also answers a WebSocket with one message, "hello".
+    other.on("upgrade", (req, sock) => {
+      const accept = crypto.createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      sock.write(Buffer.concat([Buffer.from([0x81, 5]), Buffer.from("hello")]));
+      sock.on("error", () => {});
+      sockets.push(sock);
+    });
+    await new Promise((r) => other.listen(0, "127.0.0.1", r));
     server = http.createServer((req, res) => {
+      if (req.url === "/to-other") {
+        res.writeHead(302, { location: `http://127.0.0.1:${other.address().port}/` });
+        return res.end();
+      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(PAGE);
     });
@@ -82,22 +176,110 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     head = git(proj, "rev-parse", "HEAD");
     fs.symlinkSync(pw.nodeModules, path.join(proj, "node_modules"), "junction");
     const { NODE_TEST_CONTEXT, ...env } = process.env;
-    const playwright = (...args) =>
+    const playwright = (args, more = {}) =>
       new Promise((resolve) => {
         const child = spawn(process.execPath, [pw.cli, "test", "--config", "acceptance/playwright.config.ts", ...args], {
           cwd: proj,
-          env: { ...env, ACCEPTANCE_BASE_URL: `http://127.0.0.1:${server.address().port}`, ACCEPTANCE_BANNER_MS: "100", CI: "1" },
+          env: {
+            ...env,
+            ACCEPTANCE_BASE_URL: `http://127.0.0.1:${server.address().port}`,
+            ACCEPTANCE_BANNER_MS: "100",
+            CI: "1",
+            OTHER_URL: `http://127.0.0.1:${other.address().port}/`,
+            LISTENERS_PORT: String(server.address().port),
+            LISTENERS_OUT: listenersFile,
+            WS_URL: `ws://127.0.0.1:${other.address().port}/`,
+            ...more,
+          },
         });
         let out = "";
         child.stdout.on("data", (c) => (out += c));
         child.stderr.on("data", (c) => (out += c));
         child.on("close", (code) => resolve({ code, out }));
       });
-    run = await playwright();
+    run = await playwright(["--grep-invert", "@WILD|@CACHE"]);
+
+    // A port with two listeners: this process on 127.0.0.1, a child on ::
+    // (every address).
+    wildExact = http.createServer((req, res) => res.end("exact"));
+    await new Promise((r) => wildExact.listen(0, "127.0.0.1", r));
+    const wp = wildExact.address().port;
+    wildChild = spawn(
+      process.execPath,
+      ["-e", `require("node:http").createServer((q, r) => r.end("wild")).listen(${wp}, "::", () => console.log("up")).on("error", (e) => { console.log(e.code); process.exit(0); })`],
+      { windowsHide: true },
+    );
+    wild.said = await new Promise((r) => wildChild.stdout.once("data", (c) => r(String(c).trim())));
+    if (wild.said === "up") {
+      const wildOut = path.join(tmp, "wild-output");
+      wild.run = await playwright(["--grep", "@WILD", "--output", wildOut], { WILD_URL: `http://127.0.0.1:${wp}/` });
+      const f = fs.readdirSync(wildOut, { recursive: true }).find((x) => String(x).endsWith("acceptance-results.json"));
+      wild.result = f ? JSON.parse(fs.readFileSync(path.join(wildOut, f), "utf8")) : null;
+      wild.port = wp;
+    }
+
+    // One worker, two tests on a port where a child listens on :: (every
+    // address). After the first test, this process binds 127.0.0.1 on the
+    // same port, and takes the second test's connections: the second must
+    // record this process, not the first lookup's child.
+    const c = await listenEverywhere(0);
+    cacheChild = c.child;
+    cache.said = c.said;
+    if (c.said === "up") {
+      const cacheOut = path.join(tmp, "cache-output");
+      const flag = path.join(tmp, "cache-flag");
+      const running = playwright(["--grep", "@CACHE", "--workers", "1", "--output", cacheOut], { CACHE_URL: `http://127.0.0.1:${c.port}/`, CACHE_FLAG: flag });
+      for (let i = 0; i < 600 && !resultIn(cacheOut, "cache a"); i++) await new Promise((r) => setTimeout(r, 100));
+      cacheExact = http.createServer((req, res) => res.end("exact"));
+      cache.bound = await new Promise((r) => {
+        cacheExact.once("error", (e) => r(e.code));
+        cacheExact.listen(c.port, "127.0.0.1", () => r("up"));
+      });
+      fs.writeFileSync(flag, "go");
+      cache.run = await running;
+      cache.a = resultIn(cacheOut, "cache a");
+      cache.b = resultIn(cacheOut, "cache b");
+    }
+
+    // Again, with the first lookup finding both an exact listener (this
+    // process, on 127.0.0.1) and a child on ::. After the first test the
+    // exact one stops and another child binds 127.0.0.1: the second test
+    // must record that child, though the address is one the cached exact
+    // listener had (a wildcard listener there means the lookup is redone).
+    const c2 = await listenEverywhere(0);
+    cache2.said = c2.said;
+    if (c2.said === "up") {
+      const exact = http.createServer((req, res) => res.end("first"));
+      cache2.bound = await new Promise((r) => {
+        exact.once("error", (e) => r(e.code));
+        exact.listen(c2.port, "127.0.0.1", () => r("up"));
+      });
+      if (cache2.bound === "up") {
+        const out2 = path.join(tmp, "cache2-output");
+        const flag2 = path.join(tmp, "cache2-flag");
+        const running = playwright(["--grep", "@CACHE", "--workers", "1", "--output", out2], { CACHE_URL: `http://127.0.0.1:${c2.port}/`, CACHE_FLAG: flag2 });
+        for (let i = 0; i < 600 && !resultIn(out2, "cache a"); i++) await new Promise((r) => setTimeout(r, 100));
+        exact.closeAllConnections();
+        await new Promise((r) => exact.close(r));
+        const next = await listenEverywhere(c2.port, "127.0.0.1");
+        cache2.next = next;
+        fs.writeFileSync(flag2, "go");
+        cache2.run = await running;
+        cache2.a = resultIn(out2, "cache a");
+        cache2.b = resultIn(out2, "cache b");
+      } else exact.close();
+    }
+
+    // A lookup that takes longer than ACCEPTANCE_LOOKUP_MS (1 ms) records an
+    // error, and the test still passes.
+    const slowOut = path.join(tmp, "slow-output");
+    slow.run = await playwright(["--grep", "request only", "--output", slowOut], { ACCEPTANCE_LOOKUP_MS: "1" });
+    slow.result = resultIn(slowOut, "request only");
+
     // Again, with an uncommitted change, into a folder of its own.
     fs.appendFileSync(path.join(proj, "package.json"), "\n");
     const dirtyOut = path.join(tmp, "dirty-output");
-    await playwright("--grep", "passing", "--output", dirtyOut);
+    await playwright(["--grep", "passing", "--output", dirtyOut]);
     const f = fs.readdirSync(dirtyOut, { recursive: true }).find((x) => String(x).endsWith("acceptance-results.json"));
     dirtyRun = f ? JSON.parse(fs.readFileSync(path.join(dirtyOut, f), "utf8")) : null;
     const outDir = path.join(proj, "acceptance", ".results", "test-output");
@@ -109,8 +291,17 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
       }
     }
   });
-  after(() => {
+  after(async () => {
+    for (const s of sockets) s.destroy();
     server?.close();
+    other?.close();
+    wildExact?.close();
+    cacheExact?.close();
+    for (const child of [wildChild, cacheChild, ...children]) if (child && child.exitCode === null && child.signalCode === null) {
+      const gone = new Promise((r) => child.once("exit", r));
+      child.kill();
+      await gone;
+    }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   });
 
@@ -127,7 +318,84 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   });
   test("the run ends failed (two tests fail on purpose) and writes a results file per test", () => {
     assert.equal(run.code, 1, run.out);
-    assert.deepEqual(Object.keys(results).sort(), ["failing", "passing", "soft"], run.out);
+    assert.deepEqual(Object.keys(results).sort(), ["failing", "listeners", "nothing asked", "other origin", "passing", "request only", "request redirected", "soft", "websocket"], run.out);
+  });
+  // The process listening on `port` (this test process), as app-check.mjs names it.
+  const me = (port) => {
+    const found = listenersOn(port);
+    assert.equal(found.listeners?.length, 1, JSON.stringify(found));
+    const [l] = found.listeners;
+    assert.equal(l.pid, process.pid);
+    return { pid: l.pid, name: l.name, started: l.started.toISOString() };
+  };
+  test("each results file records the app it checked: the base URL, and each server that answered, with the process listening there", () => {
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const server1 = { address: "127.0.0.1", host: "127.0.0.1", port, seen: "page", local: true, process: me(port) };
+    for (const title of ["passing", "failing", "soft"]) assert.deepEqual(results[title].app, { baseURL: base, servers: [server1] }, title);
+  });
+  test("a response from another origin (another port) is recorded too, with its own process", () => {
+    const port = other.address().port;
+    assert.equal(results["other origin"].status, "passed", run.out);
+    assert.deepEqual(results["other origin"].app.servers, [{ address: "127.0.0.1", host: "127.0.0.1", port, seen: "page", local: true, process: me(port) }]);
+  });
+  test("a request made with the request fixture records the host and port it named", () => {
+    const port = server.address().port;
+    assert.equal(results["request only"].status, "passed", run.out);
+    assert.deepEqual(results["request only"].app.servers, [{ address: null, host: "127.0.0.1", port, seen: "request", local: true, process: me(port) }]);
+  });
+  test("a request redirected to another port records both: where it went and where it ended", () => {
+    const port = server.address().port;
+    const otherPort = other.address().port;
+    assert.equal(results["request redirected"].status, "passed", run.out);
+    assert.deepEqual(results["request redirected"].app.servers, [
+      { address: null, host: "127.0.0.1", port, seen: "request", local: true, process: me(port) },
+      { address: null, host: "127.0.0.1", port: otherPort, seen: "request", local: true, process: me(otherPort) },
+    ]);
+  });
+  test("a WebSocket to another port is recorded, with the process listening there", () => {
+    const otherPort = other.address().port;
+    assert.equal(results.websocket.status, "passed", run.out);
+    const ws = results.websocket.app.servers.filter((s) => s.seen === "websocket");
+    assert.deepEqual(ws, [{ address: null, host: "127.0.0.1", port: otherPort, seen: "websocket", local: true, process: me(otherPort) }]);
+  });
+  test("one worker: a process that binds the port on 127.0.0.1 after the first test's lookup (which found a listener on ::) is recorded for the second test", (t) => {
+    if (cache.said !== "up" || cache.bound !== "up") return t.skip(`can't listen on :: and then 127.0.0.1 on one port here (${cache.said}, ${cache.bound})`);
+    assert.ok(cache.a && cache.b, cache.run?.out);
+    assert.equal(cache.a.app.servers[0].process?.pid, cacheChild.pid, JSON.stringify(cache.a.app));
+    assert.equal(cache.b.app.servers[0].process?.pid, process.pid, JSON.stringify(cache.b.app));
+  });
+  test("one worker: the exact listener the first lookup found replaced by another process (a listener on :: beside it): the second test records the new one", (t) => {
+    if (cache2.said !== "up" || cache2.bound !== "up") return t.skip(`can't listen on :: and 127.0.0.1 on one port here (${cache2.said}, ${cache2.bound})`);
+    assert.ok(cache2.a && cache2.b && cache2.next?.said === "up", `${cache2.run?.out} ${cache2.next?.said}`);
+    assert.equal(cache2.a.app.servers[0].process?.pid, process.pid, JSON.stringify(cache2.a.app));
+    assert.equal(cache2.b.app.servers[0].process?.pid, cache2.next.child.pid, JSON.stringify(cache2.b.app));
+  });
+  test("a lookup that takes too long records an error (which the build refuses) instead of failing the test", () => {
+    assert.ok(slow.result, slow.run.out);
+    assert.equal(slow.result.status, "passed", slow.run.out);
+    assert.match(slow.result.app.servers[0].error, /took over 0\.001 seconds|timed out|ETIMEDOUT|neither lsof nor ss/, JSON.stringify(slow.result.app));
+    assert.equal(slow.result.app.servers[0].process, undefined);
+  });
+  test("a test that asked nothing records the server one connection to the base URL reaches", () => {
+    const port = server.address().port;
+    assert.deepEqual(results["nothing asked"].app.servers, [{ address: "127.0.0.1", host: "127.0.0.1", port, seen: "connection", local: true, process: me(port) }]);
+  });
+  test("on a port where one process listens on 127.0.0.1 and another on ::, the page's server is the exact one; a request's (address not known) is both", (t) => {
+    if (wild.said !== "up") return t.skip(`can't listen on :: beside 127.0.0.1 here (${wild.said})`);
+    assert.ok(wild.result, wild.run?.out);
+    assert.equal(wild.result.status, "passed", wild.run.out);
+    const page = wild.result.app.servers.find((s) => s.seen === "page");
+    const request = wild.result.app.servers.find((s) => s.seen === "request");
+    assert.equal(page.process?.pid, process.pid, JSON.stringify(wild.result.app));
+    assert.deepEqual(request.processes?.map((p) => p.pid).sort(), [process.pid, wildChild.pid].sort(), JSON.stringify(wild.result.app));
+  });
+  test("the helper's own listener lookup gives what app-check.mjs's gives", () => {
+    const port = server.address().port;
+    const fromHelper = JSON.parse(fs.readFileSync(listenersFile, "utf8"));
+    const fromKit = listenersOn(port);
+    assert.deepEqual(fromHelper, { listeners: fromKit.listeners.map((l) => ({ ...l, started: l.started?.toISOString() ?? null })) });
+    assert.deepEqual(fromHelper.listeners[0].addresses, ["127.0.0.1"]);
   });
 
   test("a passing step: passed, timed against the video, which exists; the banner kept out of the page's way", () => {

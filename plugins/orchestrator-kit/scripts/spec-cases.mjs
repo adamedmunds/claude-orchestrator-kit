@@ -15,7 +15,8 @@
 //     expect.poll( call in it (a multi-line one is one statement). An
 //     expect( inside a string or a comment is not a call;
 //   - every other statement, each on its own: a statement's { } blocks (a
-//     function body, an if's or a try's) hold statements of their own.
+//     function body, with or without a TypeScript return type, an if's or a
+//     try's) hold statements of their own.
 // Statements are compared with whitespace, comments, quote style and
 // trailing commas ignored.
 //
@@ -48,16 +49,48 @@
 //     the file for one outside the tests;
 //   - a step's own call: await ac(page, "<label>", async () => { … }) or
 //     await test.step("<label>", async () => { … }), awaited;
+//   - a bare `return` that ends its function (see below);
 //   - outside the tests only: an import from @playwright/test or the kit's
 //     _kit/ helper, a test.describe(…) block (serial or parallel at most),
 //     and a const of a harmless value nothing in the file uses (a template
 //     literal's ${} counts as a use).
 // Everything else that changed is flagged: an if or try around assertions, a
-// return, a skip, a loop's data, a test's options or fixtures, a hook.
+// return with a value, a skip, a loop's data, a test's options or fixtures, a
+// hook.
 // An added test, step or assertion is not flagged (it is new agreed
 // behaviour, covered by the ticket's checklist), unless the new test is
-// switched off or switches checks off (test.skip / fixme / fail, testInfo.skip
-// and the like, test.info().skip, a return). When unsure, it flags.
+// switched off or switches checks off: test.skip / fixme / fail,
+// testInfo.skip and the like, test.info().skip, or a return that can skip a
+// check. A statement that switches checks off now and didn't before (or the
+// other way round, or in another function) is a changed statement, even
+// with its text unchanged.
+// When a return can skip a check (returnSkips):
+//   - a return that ends its function never does: it is the statement
+//     itself, the last one directly in a function's body (a test's, a
+//     step's, a helper's, a method's);
+//   - a return in a finally or catch block always does: it throws away the
+//     failure of a check in the try;
+//   - any other return (more statements after it in its function, or a
+//     conditional one: if (…) return;, a return in an if's, a loop's or a
+//     switch's block) does whenever anything follows it but a bare
+//     `return;` that ends the function or a locator const. What it can
+//     skip: the statements after it in its function and, inside a loop, the
+//     whole loop. An expect, a step, any call, a wait or an action (often
+//     the real check), a throw, a returned value (the caller may check it)
+//     all count;
+//   - a break or continue does the same within its loop; a break that
+//     leaves a switch skips nothing;
+//   - a return inside an assertion's own callback (expect(async () => …)
+//     .toPass(), expect.poll(…)) switches that assertion off;
+//   - a return, break or continue outside any function, or where the parser
+//     can't see what it is in (an object literal, a labelled block or break,
+//     a loop without braces, a return type it can't read), always does.
+// A function body is recognised only when it clearly is one: after =>, after
+// function [name] (…), or a method's head (a name, or a computed [name],
+// with type parameters and a return type) in a class body or an object
+// literal; a { on the line after a call is a bare block, as in JavaScript.
+// A line break after return ends it, whatever the next line starts with. One
+// rule for a new file, a new test and a changed one. When unsure, it flags.
 
 export class SpecError extends Error {}
 
@@ -248,14 +281,34 @@ function matchBrackets(tokens) {
 
 // Whether a line break between `prev` and `next` ends a statement (automatic
 // semicolon insertion, roughly): not when either side can't end or start one.
-const CONTINUES_AFTER = new Set(["new", "typeof", "void", "delete", "await", "in", "of", "instanceof", "const", "let", "var", "extends", "yield", "throw", "case", "export", "import", "return"]);
+// A line break after return, break or continue always ends the statement,
+// whatever the next line starts with: what follows doesn't belong to it
+// (after a return, it doesn't run).
+const CONTINUES_AFTER = new Set(["new", "typeof", "void", "delete", "await", "in", "of", "instanceof", "const", "let", "var", "extends", "yield", "throw", "case", "export", "import"]);
+const ENDS_AT_LINE_BREAK = new Set(["return", "break", "continue"]);
 function lineBreakEnds(prev, next) {
+  if (prev.type === "id" && ENDS_AT_LINE_BREAK.has(prev.raw)) return true;
   if (next.type === "punct" && !["!", "~", "++", "--", "@", "#"].includes(next.raw)) return false;
   if (next.type === "tpl") return false;
   if (next.type === "id" && ["in", "of", "instanceof"].includes(next.raw)) return false;
   if (prev.type === "punct" && ![")", "]", "}", "++", "--"].includes(prev.raw)) return false;
   if (prev.type === "id" && CONTINUES_AFTER.has(prev.raw)) return false;
   return true;
+}
+
+// The ) before a TypeScript return type that ends just before the { at i
+// (`function f(page: Page): Promise<number> {`), or -1. A type here is
+// names, literals and . < > [ ] | & , between the `):` and the {.
+const TYPE_PUNCT = new Set([".", "<", ">", ">>", ">>>", "[", "]", "|", "&", ","]);
+function returnTypeParen(tokens, i) {
+  let k = i - 1;
+  while (k >= 0) {
+    const t = tokens[k];
+    if (isP(t, ":")) return k < i - 1 && isP(tokens[k - 1], ")") ? k - 1 : -1;
+    if (!["id", "str", "num"].includes(t.type) && !(t.type === "punct" && TYPE_PUNCT.has(t.raw))) return -1;
+    k--;
+  }
+  return -1;
 }
 
 // Whether the { at i opens a block of statements (a function body, an if's,
@@ -266,43 +319,104 @@ function isBlockBrace(tokens, i) {
   if (!isP(tokens[i], "{")) return false;
   const p = tokens[i - 1];
   if (!p) return true;
-  if (p.type === "punct") return ["=>", ")", ";", "{", "}"].includes(p.raw);
-  return p.type === "id" && BLOCK_AFTER_WORD.has(p.raw);
+  if (p.type === "punct" && ["=>", ")", ";", "{", "}"].includes(p.raw)) return true;
+  if (p.type === "id" && BLOCK_AFTER_WORD.has(p.raw)) return true;
+  return returnTypeParen(tokens, i) !== -1;
+}
+
+// The innermost bracket around token k (its index), or -1.
+function enclosing(tokens, match, k) {
+  for (let j = k - 1; j >= 0; j--) {
+    const t = tokens[j];
+    if (t.type !== "punct") continue;
+    if (t.raw === ")" || t.raw === "]" || t.raw === "}") j = match[j];
+    else if (isOpen(t)) return j;
+  }
+  return -1;
+}
+
+// Whether the block { at i is a function's body, only when it clearly is
+// one: after =>, after `function [*] [name] (…)`, or after a method's head
+// (`name(…) {`, `get name(): T {`, `*name() {`) directly in a class body or
+// an object literal. Not an if's, a loop's or a catch's block, and not a
+// bare block after a call on the line before (`page.goto("/")` then `{`):
+// a ( after a `.`, or after a name in a block of statements, is a call.
+const CONTROL_WORDS = new Set(["if", "for", "while", "switch", "catch", "with", "await"]);
+const GENERIC_TOKENS = new Set([",", ".", "[", "]", "{", "}", ";", "|", "&", "=", "?", ":"]);
+function isFunctionBody(tokens, match, i) {
+  if (isP(tokens[i - 1], "=>")) return true;
+  const close = isP(tokens[i - 1], ")") ? i - 1 : returnTypeParen(tokens, i);
+  if (close === -1) return false;
+  let k = match[close] - 1; // the token before the parameter list's (
+  if ([">", ">>", ">>>"].includes(tokens[k]?.raw) && tokens[k].type === "punct") {
+    // Type parameters, f<T, U extends X>(…): back to their <.
+    let depth = 0;
+    for (; k >= 0; k--) {
+      const t = tokens[k];
+      if (t.type === "punct" && [">", ">>", ">>>"].includes(t.raw)) depth += t.raw.length;
+      else if (isP(t, "<")) {
+        if (--depth === 0) break;
+      } else if (!(["id", "str", "num"].includes(t.type) || (t.type === "punct" && GENERIC_TOKENS.has(t.raw)))) return false;
+    }
+    if (k < 0) return false;
+    k--;
+  }
+  // A computed method name, ["name"]() or [Symbol.x](): judged from its [.
+  if (isP(tokens[k], "]")) {
+    const around = enclosing(tokens, match, match[k]);
+    return around !== -1 && isP(tokens[around], "{") && !isBlockBrace(tokens, around);
+  }
+  const t = tokens[k];
+  if (isP(t, "*")) return tokens[k - 1]?.raw === "function"; // function* (…)
+  if (t?.type !== "id" || CONTROL_WORDS.has(t.raw)) return false;
+  if (t.raw === "function") return true; // function (…)
+  const p = isP(tokens[k - 1], "*") ? k - 2 : k - 1;
+  if (tokens[p]?.raw === "function" && tokens[p].type === "id") return true; // function [*] name(…)
+  // A method: its name directly inside a { that isn't a block of statements.
+  // A call (page.goto(…), f(…)) is in a block, or inside ( or [.
+  const around = enclosing(tokens, match, k);
+  return around !== -1 && isP(tokens[around], "{") && !isBlockBrace(tokens, around);
 }
 
 // Every statement, at every block level: { from, to (exclusive, without its
-// `;`), semi }. A statement's nested blocks hold statements of their own.
+// `;`), semi, block (the index of the { of the block it is in, -1 at the top
+// level), last (whether it is its block's last statement) }. A statement's
+// nested blocks hold statements of their own. Also parentOf: each block's {
+// -> the { of the block it is in (-1 at the top level).
 function statements(tokens, match) {
   const all = [];
-  const block = (a, b) => {
+  const parentOf = new Map();
+  const block = (a, b, open) => {
     const mine = [];
     let start = a;
     let i = a;
     while (i < b) {
       const t = tokens[i];
       if (i > start && t.nl && lineBreakEnds(tokens[i - 1], t)) {
-        mine.push({ from: start, to: i, semi: false });
+        mine.push({ from: start, to: i, semi: false, block: open, last: false });
         start = i;
       }
       if (isP(t, ";")) {
-        if (i > start) mine.push({ from: start, to: i, semi: true });
+        if (i > start) mine.push({ from: start, to: i, semi: true, block: open, last: false });
         start = i + 1;
         i++;
         continue;
       }
       i = isOpen(t) ? match[i] + 1 : i + 1;
     }
-    if (b > start) mine.push({ from: start, to: b, semi: false });
+    if (b > start) mine.push({ from: start, to: b, semi: false, block: open, last: false });
+    if (mine.length) mine.at(-1).last = true;
     all.push(...mine);
     for (const s of mine)
       for (let k = s.from; k < s.to; k++)
         if (isBlockBrace(tokens, k)) {
-          block(k + 1, match[k]);
+          parentOf.set(k, open);
+          block(k + 1, match[k], k);
           k = match[k];
         }
   };
-  block(0, tokens.length);
-  return all.sort((x, y) => x.from - y.from);
+  block(0, tokens.length, -1);
+  return { list: all.sort((x, y) => x.from - y.from), parentOf };
 }
 
 // The call starting at token i: an identifier (not after a dot) followed by
@@ -548,10 +662,113 @@ function constOf(parts) {
   const end = harmlessValue(value, 0, new Set());
   return { name: p[1], locator: isLocatorChain(value), harmless: end === value.length };
 }
-// Whether a statement switches checks off: a return, or a .skip( / .fixme( /
-// .fail( call (test.skip(), testInfo.skip(), test.info().skip(), …).
-const switchesOff = (parts) => parts[0] === "return" || parts.some((x, i) => x === "." && OFF_SWITCHES.includes(parts[i + 1]) && parts[i + 2] === "(");
+// Whether a statement's parts call .skip( / .fixme( / .fail( (test.skip(),
+// testInfo.skip(), test.info().skip(), …).
+const callsOffSwitch = (parts) => parts.some((x, i) => x === "." && OFF_SWITCHES.includes(parts[i + 1]) && parts[i + 2] === "(");
 
+// Whether a statement holds a return (or a break or continue) that can skip
+// a check. `ctx` is the file's { tokens, match, parentOf, all (every
+// statement), skippable } (see parseSpec). The rule:
+//   - A return that ends its function skips nothing: it is the statement
+//     itself (not inside an if, a loop, a switch case), the last one,
+//     directly in a function's body.
+//   - A return, break or continue in a finally or catch block always does:
+//     it throws away the failure of a check in the try.
+//   - Any other return skips a check unless everything it can skip can't be
+//     one: a bare `return;` that ends the function, or a locator const.
+//     What it can skip: the statements after it in its function, and,
+//     inside a loop, the whole loop (the next turns). So an early or
+//     conditional return is flagged whenever anything else follows it: an
+//     expect, a step, a call, a wait (often the real check), a returned
+//     value (the caller may check it).
+//   - A break or continue does the same within its loop (the whole loop). A
+//     break that leaves a switch skips nothing; a labelled one always does.
+//   - A return, break or continue outside any function, or inside a bracket
+//     the parser didn't read as a block (an object literal, a type it can't
+//     read, a labelled block), always does: the parser can't see what it
+//     skips.
+const JUMPS = new Set(["return", "break", "continue"]);
+function returnSkips(ctx, s) {
+  const { tokens, match } = ctx;
+  let found = false;
+  let jump = null; // "break" or "continue"
+  let depth = 0;
+  for (let k = s.from; k < s.to; k++) {
+    const t = tokens[k];
+    if (isBlockBrace(tokens, k)) k = match[k];
+    else if (isOpen(t)) depth++;
+    else if (t.type === "punct" && (t.raw === ")" || t.raw === "]" || t.raw === "}")) depth--;
+    else if (t.type === "id" && JUMPS.has(t.raw) && !isP(tokens[k - 1], ".") && !isP(tokens[k - 1], "?.") && !isP(tokens[k + 1], ":")) {
+      if (depth > 0) return true;
+      if (t.raw === "return") found = true;
+      else if (k + 1 < s.to && tokens[k + 1].type === "id") return true; // break label;
+      else jump ??= t.raw;
+    }
+  }
+  if (!found && !jump) return false;
+  const fn = functionOf(ctx, s);
+  if (fn === -1 || inFinallyOrCatch(ctx, s, fn)) return true;
+  const around = (x) => x.from <= s.from && x.to >= s.to; // the if or loop it is in
+  const anyCheck = (skipped) => ctx.all.some((x) => x !== s && !around(x) && skipped(x) && functionOf(ctx, x) === fn && !ctx.skippable(x));
+  if (found && !endsFunction(ctx, s)) {
+    const loop = loopAround(ctx, s, fn);
+    if (anyCheck((x) => x.from > s.from || (loop !== null && x.from >= loop.from && x.to <= loop.to))) return true;
+  }
+  if (jump) {
+    const target = jumpTarget(ctx, s, fn, jump);
+    if (target === null) return true; // no loop the parser can see
+    if (target.loop && anyCheck((x) => x.from >= target.from && x.to <= target.to)) return true;
+  }
+  return false;
+}
+// Whether a block between statement s and its function's body at fn is a
+// finally's or a catch's.
+function inFinallyOrCatch({ tokens, match, parentOf }, s, fn) {
+  for (let b = s.block; b >= 0 && b !== fn; b = parentOf.get(b) ?? -1) {
+    const p = tokens[b - 1];
+    if (p?.type === "id" && (p.raw === "finally" || p.raw === "catch")) return true;
+    if (isP(p, ")") && tokens[match[b - 1] - 1]?.raw === "catch") return true;
+  }
+  return false;
+}
+// The loop's body or switch's body a break (or the loop a continue) in
+// statement s leaves, inside the function body at fn: { loop (false for a
+// switch), from (its for, while, do or switch), to }, or null.
+function jumpTarget({ tokens, match, parentOf }, s, fn, jump) {
+  for (let b = s.block; b >= 0 && b !== fn; b = parentOf.get(b) ?? -1) {
+    const r = loopOrSwitch(tokens, match, b);
+    if (r && (r.loop || jump === "break")) return { ...r, to: match[b] };
+  }
+  return null;
+}
+// Whether the block { at b is a loop's or a switch's body: { loop, from }, or null.
+function loopOrSwitch(tokens, match, b) {
+  if (tokens[b - 1]?.raw === "do" && tokens[b - 1].type === "id") return { loop: true, from: b - 1 };
+  if (!isP(tokens[b - 1], ")")) return null;
+  const o = match[b - 1];
+  const w = tokens[o - 1]?.raw;
+  if (w === "for" || w === "while") return { loop: true, from: o - 1 };
+  if (w === "await" && tokens[o - 2]?.raw === "for") return { loop: true, from: o - 2 };
+  if (w === "switch") return { loop: false, from: o - 1 };
+  return null;
+}
+// Whether the statement is a return that ends its function (see returnSkips).
+const endsFunction = ({ tokens, match }, s) => tokens[s.from].raw === "return" && tokens[s.from].type === "id" && s.last && s.block >= 0 && isFunctionBody(tokens, match, s.block);
+// The { of the function body statement s is in, or -1 when it is in none.
+function functionOf({ tokens, match, parentOf }, s) {
+  for (let b = s.block; b >= 0; b = parentOf.get(b) ?? -1) if (isFunctionBody(tokens, match, b)) return b;
+  return -1;
+}
+// The outermost loop around statement s inside the function body at fn, as
+// a token range { from (its for, while or do), to }, or null.
+function loopAround({ tokens, match, parentOf }, s, fn) {
+  let loop = null;
+  for (let b = s.block; b >= 0 && b !== fn; b = parentOf.get(b) ?? -1) {
+    const r = loopOrSwitch(tokens, match, b);
+    if (r?.loop) loop = { from: r.from, to: match[b] };
+  }
+  return loop;
+}
 
 // The tests, steps and statements of a spec. Throws SpecError when the file
 // can't be read this way.
@@ -599,7 +816,8 @@ export function parseSpec(text) {
   // compared on its own.
   const assertions = [];
   const others = [];
-  for (const s of statements(tokens, match)) {
+  const { list, parentOf } = statements(tokens, match);
+  for (const s of list) {
     let found = false;
     for (let k = s.from; k < s.to && !found; k++) {
       if (isBlockBrace(tokens, k)) {
@@ -610,8 +828,9 @@ export function parseSpec(text) {
       if (call && EXPECTS.has(call.chain)) found = true;
     }
     if (assertions.some((x) => s.from >= x.from && s.to <= x.to)) continue;
-    if (found) assertions.push({ from: s.from, to: s.to, key: keyOf(tokens, s.from, s.to), text: display(tokens, s.from, s.to, s.semi) });
-    else others.push(s);
+    if (found) {
+      assertions.push({ from: s.from, to: s.to, key: keyOf(tokens, s.from, s.to), text: display(tokens, s.from, s.to, s.semi), stmt: s });
+    } else others.push(s);
   }
   const inside = (x, r) => x.from >= r.from && x.from <= r.to;
   const testOf = (x) => tests.find((t) => inside(x, t)) ?? null;
@@ -643,7 +862,9 @@ export function parseSpec(text) {
   const describeTitles = new Set(describes.filter((d) => d.titleTok >= 0).map((d) => d.titleTok));
   for (const s of others) {
     const parts = partsOf(s, describeTitles);
-    info.set(s, { parts, shape: shapeOf(parts, !testOf(s)), refs: refsOf(ownTokens(tokens, match, s)), test: testOf(s) });
+    // A bare return that ends its function does nothing: a safe shape.
+    const shape = shapeOf(parts, !testOf(s)) ?? (parts.length === 1 && parts[0] === "return" && endsFunction({ tokens, match }, s) ? "return" : null);
+    info.set(s, { parts, shape, refs: refsOf(ownTokens(tokens, match, s)), test: testOf(s) });
   }
   for (const a of assertions) info.set(a, { shape: null, refs: refsOf(indexes(a.from, a.to)), test: testOf(a) });
   const HARMLESS_USES = new Set(["action", "wait", "navigation"]);
@@ -656,13 +877,39 @@ export function parseSpec(text) {
     return !me.test && harmless && users.length === 0;
   };
 
+  // Which statements switch checks off by a return, break or continue (see
+  // returnSkips). The only statements one may skip without skipping a
+  // check: a bare `return;` that ends its function, and a locator const
+  // (its uses are judged on their own).
+  const ctx = { tokens, match, parentOf, all: list };
+  ctx.skippable = (s) => {
+    const me = others.includes(s) ? info.get(s) : null;
+    if (!me) return false;
+    if (me.shape === "return") return true;
+    return me.shape === "const" && constOf(me.parts).locator;
+  };
+  const skips = new Map(list.map((s) => [s, returnSkips(ctx, s)]));
+  // An assertion switches checks off too when a statement inside it does: a
+  // return in an expect(async () => { … }).toPass() or expect.poll() callback.
+  const holdsSkip = (a) => list.some((x) => x !== a.stmt && x.from >= a.from && x.to <= a.to && skips.get(x));
+  for (const a of assertions) a.off = callsOffSwitch(ownTokens(tokens, match, a.stmt).map((k) => norm(tokens[k]))) || skips.get(a.stmt) || holdsSkip(a);
+  // The function a statement is in, for telling apart two statements that
+  // switch checks off with the same text: the statement that holds that
+  // function (a step's call, a helper's declaration), as it reads, or "" at
+  // the top level.
+  const scopeOf = (s) => {
+    const fn = functionOf(ctx, s);
+    const owner = fn === -1 ? null : list.filter((x) => x.from <= fn && fn < x.to).at(-1);
+    return owner ? displayOwn(tokens, ownTokens(tokens, match, owner), owner.semi) : "";
+  };
+
   const unit = (title, range, skip) => {
     const within = (x) => (range ? inside(x, range) : !tests.some((t) => inside(x, t)));
     const mySteps = steps.filter(within);
     const myAssertions = assertions.filter(within);
     const stmts = others.filter(within).map((s) => {
       const parts = partsOf(s, skip);
-      return { key: parts.join(" "), text: displayOwn(tokens, ownTokens(tokens, match, s), s.semi), safe: safe(s), off: switchesOff(parts) };
+      return { key: parts.join(" "), text: displayOwn(tokens, ownTokens(tokens, match, s), s.semi), safe: safe(s), off: callsOffSwitch(parts) || skips.get(s), scope: scopeOf(s) };
     });
     const all = [];
     const [a, b] = range ? [range.from, range.to + 1] : [0, tokens.length];
@@ -670,7 +917,7 @@ export function parseSpec(text) {
     return {
       title,
       steps: mySteps.map(({ label, labelKey, bodyKey }) => ({ label, labelKey, bodyKey })),
-      assertions: myAssertions.map((x) => ({ key: x.key, text: x.text, step: mySteps.reduce((best, st, idx) => (x.from > st.from && x.from <= st.to ? idx : best), null) })),
+      assertions: myAssertions.map((x) => ({ key: x.key, text: x.text, off: x.off, scope: scopeOf(x.stmt), step: mySteps.reduce((best, st, idx) => (x.from > st.from && x.from <= st.to ? idx : best), null) })),
       stmts,
       bodyKey: all.join(" "),
     };
@@ -696,6 +943,11 @@ export function parseSpec(text) {
 }
 
 // --- comparing ---------------------------------------------------------------
+// What the diff compares a statement by: its text, and, when it switches
+// checks off, that and the function it is in (so an early return in one
+// function isn't matched with one of the same text in another).
+const diffKey = (s) => (s.off ? `${s.key} ◊off ◊in ${s.scope}` : s.key);
+
 // A longest-common-subsequence diff of two lists of keys, as hunks: runs of
 // [removed indexes in a, added indexes in b] between the common parts.
 function hunks(a, b) {
@@ -753,14 +1005,14 @@ function compareUnits(o, n) {
   });
 
   // Assertions: each old one must still be there, word for word (whitespace
-  // aside). One that isn't is flagged, shown next to a new one from the same
-  // step when there is one. Those that went with a removed step are covered
-  // by that step's flag.
+  // aside), and switching checks off only if it did before. One that isn't
+  // is flagged, shown next to a new one from the same step when there is
+  // one. Those that went with a removed step are covered by that step's flag.
   const left = new Map();
-  n.assertions.forEach((a, k) => left.set(a.key, [...(left.get(a.key) ?? []), k]));
+  n.assertions.forEach((a, k) => left.set(diffKey(a), [...(left.get(diffKey(a)) ?? []), k]));
   const gone = [];
   for (const a of o.assertions) {
-    const ks = left.get(a.key);
+    const ks = left.get(diffKey(a));
     if (ks?.length) ks.shift();
     else gone.push(a);
   }
@@ -775,9 +1027,12 @@ function compareUnits(o, n) {
 
   // Every other statement: a change is maintenance only when the statements
   // on both sides of it are of a safe shape (each in the version it comes
-  // from); anything else is flagged, old and new side by side.
+  // from); anything else is flagged, old and new side by side. A statement
+  // that now switches checks off and didn't before (or the other way round)
+  // is a changed statement, though its text is the same: a return that ended
+  // its function, with statements added after it.
   let maintenance = 0;
-  for (const h of hunks(o.stmts.map((s) => s.key), n.stmts.map((s) => s.key))) {
+  for (const h of hunks(o.stmts.map(diffKey), n.stmts.map(diffKey))) {
     for (let k = 0; k < Math.max(h.removed.length, h.added.length); k++) {
       const was = o.stmts[h.removed[k]];
       const now = n.stmts[h.added[k]];
@@ -787,6 +1042,9 @@ function compareUnits(o, n) {
   }
   return { flags, maintenance };
 }
+
+// A unit's statements that switch checks off, assertions included.
+const offStatements = (u) => [...u.stmts, ...u.assertions].filter((s) => s.off);
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const EMPTY = { tests: [], outside: { title: null, steps: [], assertions: [], stmts: [], bodyKey: "" } };
@@ -803,7 +1061,7 @@ export function compareSpecs(oldText, newText, { file, movedFrom = null } = {}) 
   // behaviour: flagged.
   const switchedOff = (t) => {
     if (t.off.size) add(t.title, [{ change: "assertion-changed", old: null, new: t.declared }]);
-    for (const s of t.stmts) if (s.off) add(t.title, [{ change: "assertion-changed", old: null, new: s.text }]);
+    for (const s of offStatements(t)) add(t.title, [{ change: "assertion-changed", old: null, new: s.text }]);
   };
   let o;
   let n;
@@ -824,7 +1082,7 @@ export function compareSpecs(oldText, newText, { file, movedFrom = null } = {}) 
   if (oldText === null) {
     // A new file: its tests are new, but not ones switched off.
     n.tests.forEach(switchedOff);
-    for (const s of n.outside.stmts) if (s.off) add(null, [{ change: "assertion-changed", old: null, new: s.text }]);
+    for (const s of offStatements(n.outside)) add(null, [{ change: "assertion-changed", old: null, new: s.text }]);
     return { flagged, maintenance };
   }
 

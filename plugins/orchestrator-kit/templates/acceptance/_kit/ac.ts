@@ -28,25 +28,63 @@
 //   { title, titlePath, file, tags, status, error?, retry, startedAt,
 //     videoStartedAt, video,          // video: relative to this file; null if there's no video file
 //     commit, dirty,                  // the repo's HEAD, and whether it had uncommitted changes
+//     app: { baseURL, servers: [{ address, host, port, seen, local, process | processes | error }] },
 //     steps: [{ label, startMs, endMs, status: "passed" | "failed" | "interrupted", error? }] }
 // `commit` and `dirty` pin the result to the code it checked: the kit's
 // evidence build only takes results run at the commit it covers, with
 // nothing uncommitted (acceptance/.results/ aside). Both are null outside a
 // git repo. They're read once per worker.
+// `app` says which apps the test checked: the base URL it ran against, and
+// every server that answered it, from any origin:
+//   - seen "page": a response to any page of the test's browser context, with
+//     the address and port the browser connected to (response.serverAddr());
+//   - seen "request": a request made with the `request` fixture (its URL, and
+//     the URL it ended at after redirects), with the host and port it named
+//     (Playwright doesn't say which address it connected to: address null);
+//   - seen "websocket": a WebSocket any page of the context opened, the same
+//     way (its URL's host and port; address null);
+//   - seen "connection": only when the test had neither, one connection to
+//     the base URL's host and port, made when the test ends.
+// A server on this machine (`local`: a loopback address or one of this
+// machine's, or a host name that resolves to one) is tied to the process
+// listening on its port, the way the kit's scripts/app-check.mjs looks it
+// up: `process` { pid, name, started }. A port is looked up once per worker,
+// and again whenever the answer can't be trusted to still hold: the server's
+// address isn't one a listener there is bound to exactly (a wildcard such as
+// :: isn't exact; an unknown address, as for a request, isn't either), or a
+// listener there is on a wildcard (another process may since have bound the
+// port on one exact address, and would take its connections). Each lookup
+// is stopped after LOOKUP_MS, so a hung lookup is an `error`, not a failed
+// test.
+// When several processes listen on the port, the one listening on the exact
+// address wins over one listening on a wildcard (::, 0.0.0.0, *); when that
+// still leaves more than one (or the address isn't known), all of them are
+// recorded as `processes`, and the evidence build refuses the result.
+// `error` says why no process could be named. The evidence build checks each
+// process is the one listening on an --app-url's port now, so a result from
+// an old app (on another port, on another address, or before a restart)
+// can't pass as the fresh app's. Requests made with page.request or
+// context.request aren't seen.
 // Times are from when the page was opened, which is when its video starts
 // (to within a few tens of ms).
 //
 // ACCEPTANCE_BANNER_MS (default 600) holds each banner on screen that long
 // before the step's actions, so even a quick step is readable on video.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import * as dns from "node:dns";
 import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
-import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
+import { test as base, expect, type APIRequestContext, type Page, type TestInfo } from "@playwright/test";
 
 export { expect };
 
 type Step = { label: string; startMs: number; endMs: number | null; status: string; error?: string };
-type Record = { steps: Step[]; firstPage: Page | null; startedAt: number };
+type Seen = { address: string | null; host: string; port: number; seen: "page" | "request" | "websocket" | "connection" };
+type Proc = { pid: number; name: string; started: string | null };
+type Server = Seen & { local: boolean; process?: Proc; processes?: Proc[]; error?: string };
+type Record = { steps: Step[]; firstPage: Page | null; startedAt: number; seen: Promise<Seen | null>[] };
 type PageState = { videoStart: number; label: string | null };
 
 const HOLD_MS = Math.max(0, Number(process.env.ACCEPTANCE_BANNER_MS ?? 600) || 0);
@@ -63,20 +101,245 @@ export const test = base.extend<{ acResults: Record }>({
   // ends (torn down last, after the page and its video are closed).
   acResults: [
     async ({}, use, testInfo) => {
-      const record: Record = { steps: [], firstPage: null, startedAt: Date.now() };
+      const record: Record = { steps: [], firstPage: null, startedAt: Date.now(), seen: [] };
       records.set(testInfo, record);
       await use(record);
-      writeResults(testInfo, record);
+      writeResults(testInfo, record, await appRecord(testInfo, record));
     },
     { auto: true },
   ],
+  // Every response to every page of the test's browser context: the server
+  // it came from is asked for at once, while the page is open.
+  context: async ({ context, acResults }, use, testInfo) => {
+    const baseURL = testInfo.project.use.baseURL;
+    context.on("page", (page) =>
+      page.on("websocket", (ws) => {
+        const s = urlSeen(ws.url(), baseURL, "websocket");
+        if (s) acResults.seen.push(Promise.resolve(s));
+      }),
+    );
+    context.on("response", (response) => {
+      acResults.seen.push(
+        response
+          .serverAddr()
+          .then((a): Seen | null => (a ? { address: a.ipAddress, host: hostOf(response.url()), port: a.port, seen: "page" } : null))
+          .catch(() => null),
+      );
+    });
+    await use(context);
+  },
   // The page's video starts when the page is opened, just before this runs.
   page: async ({ page, acResults }, use) => {
     watch(page);
     acResults.firstPage ??= page;
     await use(page);
   },
+  // The request fixture, noting the URL of each request and where it ended.
+  request: async ({ request, acResults }, use, testInfo) => {
+    const baseURL = testInfo.project.use.baseURL;
+    const note = (url: string | undefined) => {
+      const s = urlSeen(url, baseURL);
+      if (s) acResults.seen.push(Promise.resolve(s));
+    };
+    const methods = ["fetch", "get", "post", "put", "patch", "delete", "head"];
+    const noted = new Proxy(request, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        if (!methods.includes(String(prop))) return value.bind(target);
+        return async (url: string | { url(): string }, ...rest: unknown[]) => {
+          note(typeof url === "string" ? url : url.url());
+          const response = await value.call(target, url, ...rest);
+          note(response.url());
+          return response;
+        };
+      },
+    }) as APIRequestContext;
+    await use(noted);
+  },
 });
+
+// The host name in a URL, without brackets, or "".
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return "";
+  }
+}
+// What a request to `url` (relative to `baseURL`) names: its host and port.
+function urlSeen(url: string | undefined, baseURL: string | undefined, seen: "request" | "websocket" = "request"): Seen | null {
+  try {
+    const u = new URL(String(url), baseURL);
+    if (!["http:", "https:", "ws:", "wss:"].includes(u.protocol)) return null;
+    const secure = u.protocol === "https:" || u.protocol === "wss:";
+    return { address: null, host: u.hostname.replace(/^\[|\]$/g, ""), port: Number(u.port || (secure ? 443 : 80)), seen };
+  } catch {
+    return null;
+  }
+}
+
+// An IP address for comparing: no brackets or zone, lower case, an
+// IPv4-mapped IPv6 address as its IPv4 (as app-check.mjs's normalAddress).
+function normalAddress(a: string): string {
+  const s = String(a ?? "")
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .replace(/%.*$/, "")
+    .toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+  return mapped ? mapped[1] : s;
+}
+// Whether `address` is this machine's: a loopback address, or one of its
+// network interfaces'.
+function isLocalAddress(address: string): boolean {
+  const a = normalAddress(address);
+  if (/^127\./.test(a) || a === "::1") return true;
+  return Object.values(os.networkInterfaces()).some((list) => (list ?? []).some((i) => normalAddress(i.address) === a));
+}
+async function isLocal(s: Seen): Promise<boolean> {
+  if (s.address) return isLocalAddress(s.address);
+  if (s.host === "localhost" || net.isIP(s.host)) return s.host === "localhost" || isLocalAddress(s.host);
+  try {
+    const all = await dns.promises.lookup(s.host, { all: true });
+    return all.some((r) => isLocalAddress(r.address));
+  } catch {
+    return false;
+  }
+}
+
+// The processes listening on TCP `port` on this machine, as app-check.mjs's
+// listenersOn finds them: { listeners: [{ pid, name, started, addresses }] }
+// (started: an ISO time or null) or { error }.
+export type Listener = { pid: number; name: string; started: string | null; addresses: string[] };
+// How long one lookup may take: well under Playwright's 30 s test timeout.
+// ACCEPTANCE_LOOKUP_MS overrides it (the kit's tests use it).
+const LOOKUP_MS = Math.max(1, Number(process.env.ACCEPTANCE_LOOKUP_MS ?? 8000) || 8000);
+export function listenersOn(port: number): { listeners: Listener[] } | { error: string } {
+  const iso = (t: string) => {
+    const ms = Date.parse(t);
+    return t && !Number.isNaN(ms) ? new Date(ms).toISOString() : null;
+  };
+  if (process.platform === "win32") {
+    const cmd = `$c = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort=${port} AND State=2' -ErrorAction Stop; if ($c) { foreach ($g in @($c | Group-Object -Property OwningProcess)) { $id = $g.Name; $a = (@($g.Group | ForEach-Object { [string]$_.LocalAddress }) | Sort-Object -Unique) -join ','; $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$id + [char]9 + $n + [char]9 + $t + [char]9 + $a } }`;
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: LOOKUP_MS });
+    if (r.status !== 0) return { error: `listing the listening TCP connections (MSFT_NetTCPConnection) failed: ${r.error?.code === "ETIMEDOUT" ? `it took over ${LOOKUP_MS / 1000} seconds` : ""}${String(r.stderr ?? "").trim().split(/\r?\n/)[0] || r.error?.message || `exit ${r.status}`}` };
+    return {
+      listeners: String(r.stdout)
+        .split(/\r?\n/)
+        .filter((l) => l.trim())
+        .map((l) => {
+          const [pid, name, t, a = ""] = l.split("\t");
+          return { pid: Number(pid), name: name || "(unknown)", started: iso(t), addresses: a.trim().split(",").filter(Boolean).map(normalAddress) };
+        }),
+    };
+  }
+  const byPid = new Map<number, Set<string>>();
+  const add = (pid: number, address: string | null) => {
+    if (!byPid.has(pid)) byPid.set(pid, new Set());
+    if (address) byPid.get(pid)!.add(normalAddress(address));
+  };
+  const hostPart = (local: string) => local.replace(/:\d+$/, "");
+  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpn"], { encoding: "utf8", timeout: LOOKUP_MS });
+  if (!lsof.error && (lsof.status === 0 || (lsof.status === 1 && !String(lsof.stdout).trim() && !String(lsof.stderr).trim()))) {
+    let pid: number | null = null;
+    for (const line of String(lsof.stdout).split(/\r?\n/)) {
+      if (line.startsWith("p")) add((pid = Number(line.slice(1))), null);
+      else if (line.startsWith("n") && pid !== null) add(pid, hostPart(line.slice(1)));
+    }
+  } else {
+    const ss = spawnSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8", timeout: LOOKUP_MS });
+    if (ss.error || ss.status !== 0) return { error: "neither lsof nor ss could list the processes listening on it" };
+    for (const line of String(ss.stdout).split(/\r?\n/).filter((l) => l.trim())) {
+      const local = line.trim().split(/\s+/)[3] ?? "";
+      for (const m of line.matchAll(/pid=(\d+)/g)) add(Number(m[1]), hostPart(local));
+    }
+  }
+  return {
+    listeners: [...byPid].map(([pid, addresses]) => {
+      const comm = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: LOOKUP_MS });
+      const start = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: LOOKUP_MS, env: { ...process.env, LC_ALL: "C" } });
+      return {
+        pid,
+        name: comm.status === 0 && String(comm.stdout).trim() ? path.basename(String(comm.stdout).trim()) : "(unknown)",
+        started: start.status === 0 ? iso(String(start.stdout).trim()) : null,
+        addresses: [...addresses],
+      };
+    }),
+  };
+}
+
+// The listeners on each port, as last looked up in this worker.
+const listening = new Map<number, ReturnType<typeof listenersOn>>();
+const WILDCARDS = ["*", "::", "0.0.0.0"];
+// Whether the last lookup of a port still answers who listens at `address`:
+// one listener there is bound to it exactly, and none is on a wildcard.
+function stillHolds(found: ReturnType<typeof listenersOn> | undefined, address: string | null): boolean {
+  if (!found || "error" in found || !address) return false;
+  if (found.listeners.some((l) => l.addresses.some((a) => WILDCARDS.includes(a)))) return false;
+  return found.listeners.some((l) => l.addresses.includes(normalAddress(address)));
+}
+// The process that answered on `port` at `address` (null: not known), as
+// { process }, { processes } (more than one could have) or { error }.
+function whoAnswered(port: number, address: string | null, host: string): Pick<Server, "process" | "processes" | "error"> {
+  if (!stillHolds(listening.get(port), address)) listening.set(port, listenersOn(port));
+  const found = listening.get(port)!;
+  if ("error" in found) return { error: `can't list the processes listening on port ${port}: ${found.error}` };
+  const proc = (l: Listener): Proc => ({ pid: l.pid, name: l.name, started: l.started });
+  let candidates = found.listeners;
+  if (address) {
+    const a = normalAddress(address);
+    const exact = found.listeners.filter((l) => l.addresses.includes(a));
+    candidates = exact.length
+      ? exact
+      : found.listeners.filter((l) => l.addresses.some((x) => x === "*" || x === "::" || (x === "0.0.0.0" && !a.includes(":"))));
+  }
+  if (!candidates.length) return { error: `nothing was listening on port ${port} for ${address ?? host} when the test ended` };
+  return candidates.length === 1 ? { process: proc(candidates[0]) } : { processes: candidates.map(proc) };
+}
+
+// The app the test checked: its base URL and every server that answered
+// (see `app` above).
+async function appRecord(testInfo: TestInfo, record: Record): Promise<{ baseURL: string | null; servers: Server[] }> {
+  const baseURL = testInfo.project.use.baseURL ?? null;
+  let seen = (await Promise.all(record.seen)).filter((s): s is Seen => !!s);
+  if (!seen.length && baseURL) {
+    const c = await connectTo(baseURL);
+    if (c) seen = [c];
+  }
+  const servers: Server[] = [];
+  const keys = new Set<string>();
+  for (const s of seen) {
+    const key = `${s.address ?? `host ${s.host}`}|${s.port}`;
+    if (keys.has(key)) continue;
+    keys.add(key);
+    const local = await isLocal(s);
+    servers.push({ ...s, local, ...(local ? whoAnswered(s.port, s.address, s.host) : {}) });
+  }
+  return { baseURL, servers };
+}
+
+// The server one connection to `url`'s host and port reaches, or null.
+function connectTo(url: string): Promise<Seen | null> {
+  return new Promise((resolve) => {
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      return resolve(null);
+    }
+    const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    const socket = net.connect({ host, port });
+    const done = (s: Seen | null) => {
+      socket.destroy();
+      resolve(s);
+    };
+    socket.setTimeout(5000, () => done(null));
+    socket.once("connect", () => done({ address: socket.remoteAddress ?? null, host, port: socket.remotePort ?? port, seen: "connection" }));
+    socket.once("error", () => done(null));
+  });
+}
 
 // Runs `fn` as the step `label`, with the banner shown on `page`.
 export async function ac<T>(page: Page, label: string, fn: () => Promise<T> | T): Promise<T> {
@@ -197,7 +460,7 @@ const firstLine = (e: unknown): string =>
     .split(/\r?\n/)
     .find((l) => l.trim()) ?? "";
 
-function writeResults(testInfo: TestInfo, record: Record): void {
+function writeResults(testInfo: TestInfo, record: Record, app: { baseURL: string | null; servers: Server[] }): void {
   const file = testInfo.outputPath(RESULTS);
   const dir = path.dirname(file);
   const posix = (p: string) => p.split(path.sep).join("/");
@@ -218,6 +481,7 @@ function writeResults(testInfo: TestInfo, record: Record): void {
     videoStartedAt: state ? new Date(state.videoStart).toISOString() : null,
     video: video ? posix(path.relative(dir, video)) : null,
     ...readCheckout(testInfo.config.rootDir),
+    app,
     steps: record.steps.map((s) => ({ ...s, status: s.status === "running" ? "interrupted" : s.status })),
   };
   fs.mkdirSync(dir, { recursive: true });

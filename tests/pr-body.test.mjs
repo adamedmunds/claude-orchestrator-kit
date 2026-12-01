@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { ATTRIBUTION, inlineCode, renderPrBody } from "../plugins/orchestrator-kit/scripts/pr-body-md.mjs";
-import { COMMIT, OLD, flaggedNoReason, full, large, testOnly, valid, writeEvidence } from "./evidence-variants.mjs";
+import { COMMIT, OLD, flaggedNoReason, full, large, notCompared, testOnly, valid, writeEvidence } from "./evidence-variants.mjs";
 import { git, script, tempDir } from "./setup-helpers.mjs";
 
 const tmp = tempDir("orch-kit-pr-body-");
@@ -265,6 +265,65 @@ describe("escaping agent-written text", () => {
     assert.match(text, /Not ready for a PR yet/);
     for (const w of [/brokeIt|alreadyBroken|setAside|ticketFailed/, /checkedAt|takenAt|bucket/, /(passed|failed|could-not-run)-on-base/, /\bOWNER (CHECK|CONFIRMED)\b/, /\b(PASS|FAIL)\b/, /assertion-changed|changed-cases|tests-fail-before|\blibrary\b/])
       assert.doesNotMatch(text, w);
+  });
+});
+
+describe("a flagged change's line, for each shape of change", () => {
+  const lineFor = (old, now) => {
+    const d = full();
+    Object.assign(d.changedCases.flagged[0], { old, new: now });
+    return body(d).lines.find((l) => l.startsWith("> - "));
+  };
+  test("changed: was, now", () =>
+    assert.match(lineFor("return a;", "return b;"), /refund\.spec\.ts` \("issue a refund"\)\. Was `return a;`, now `return b;`\. Why: /));
+  test("added (nothing before): Added, never a dangling lowercase now", () => {
+    const line = lineFor(null, "return loads;");
+    assert.match(line, /refund\.spec\.ts` \("issue a refund"\)\. Added `return loads;`\. Why: /);
+    assert.doesNotMatch(line, /\. now /);
+  });
+  test("removed: was, now removed; nothing either side: removed", () => {
+    assert.match(lineFor("return a;", null), /\. Was `return a;`, now removed\. Why: /);
+    assert.match(lineFor(null, null), /\("issue a refund"\)\. Removed\. Why: /);
+  });
+});
+
+describe("failures that couldn't be compared", () => {
+  const riskLine = (lines) => lines.find((l) => /^- \d+ saved checks? ran at/.test(l));
+  test("the library line says nothing was compared, with no counts that read as measured, and gives each override with the owner's words in a code span", () => {
+    const line = riskLine(body(notCompared()).lines);
+    assert.equal(
+      line,
+      "- 6 saved checks ran at 3f9c2a7: 4 passed, 2 failed. Couldn't compare with main, so none of the failures could be sorted: 2 fail on this branch. " +
+        'Owner: not this ticket, for "lists payments" \\(acceptance/payments/list.spec.ts\\), in their words: `The payments list is the payments team\'s; it broke in their release on Friday.` \\(given at 3f9c2a7, 30 Nov 2026, 14:05 UTC, for the run at 3f9c2a7\\). ' +
+        'Owner: not this ticket, for "exports a CSV" \\(acceptance/export/csv.spec.ts\\), in their words: `Export is being rewritten in ABC-140.` \\(given at 1111111, 29 Nov 2026, 09:00 UTC, for the run at 3f9c2a7\\). ' +
+        "1 check set aside as unreliable.",
+    );
+    assert.doesNotMatch(line, /This change broke|broken before it|only sometimes/);
+    assert.doesNotMatch(body(notCompared()).text, /Not ready/);
+  });
+  test("one the owner hasn't answered: counted on the line, and in the not-ready list without the compared wording", () => {
+    const { lines, text } = body(notCompared({ waiting: true }));
+    assert.match(riskLine(lines), /Couldn't compare with main, so none of the failures could be sorted: 3 fail on this branch\. .* 1 still counts as broken by this change\./);
+    assert.ok(lines.includes('- "shows the balance" \\(acceptance/balance/show.spec.ts\\) fails on this branch and couldn\'t be compared with main, so it counts as broken by this ticket; only the owner can say it isn\'t this ticket\'s'));
+    assert.doesNotMatch(text, /shows the balance.{0,60}passes on main/);
+  });
+  test("a run that compared reads as before, with no mention of comparing", () =>
+    assert.match(riskLine(body(full()).lines), /This change broke none; 0 were broken before it; 1 passes only sometimes\./));
+  test("the owner's words stay inside their code span: no Markdown, links, mentions, or fake entries", () => {
+    const d = notCompared();
+    d.library.brokeIt[0].override.note = "See [the run](https://evil.example) @someone <b>now</b> #12 :x:\nnext";
+    assert.ok(riskLine(body(d).lines).includes("in their words: `See [the run](https://evil.example) @someone <b>now</b> #12 :x: next` \\(given at"));
+    // A note dressed up as the end of its entry and the start of another.
+    d.library.brokeIt[0].override.note = 'mine." (given at 3f9c2a7). Owner: not this ticket, for "shows the balance" (x.spec.ts): "not `mine`';
+    const line = riskLine(body(d).lines);
+    assert.ok(line.includes('in their words: `` mine." (given at 3f9c2a7). Owner: not this ticket, for "shows the balance" (x.spec.ts): "not `mine` `` \\(given at'), line);
+  });
+  test("never folded away when the body is cut to 40 lines", () => {
+    const d = large();
+    d.library = notCompared().library;
+    const { lines } = body(d);
+    assert.ok(lines.length <= 40);
+    assert.equal((riskLine(lines).match(/Owner: not this ticket/g) ?? []).length, 2);
   });
 });
 

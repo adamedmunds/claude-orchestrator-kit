@@ -32,11 +32,13 @@
 //   6. the release notes become a pointer to the proof page.
 // Never dropped or folded: a failing check, a check waiting for or confirmed
 // by the owner, a passing check with evidence from an earlier commit, a
-// change to agreed behaviour, "not reviewed yet" and the not-ready list.
+// change to agreed behaviour, "not reviewed yet", the not-ready list, and
+// the library line (with each owner's override on a failure that couldn't
+// be compared).
 // When those alone are more than MAX_LINES, the body keeps them and `over`
 // is true.
 import { prReadiness } from "./evidence-format.mjs";
-import { WHITESPACE, changeWords, confidenceWords, itemStaleness, libraryWords, linkHost, olderEvidence, oneLine, plural } from "./evidence-text.mjs";
+import { WHITESPACE, changeWords, confidenceWords, itemStaleness, libraryWords, linkHost, olderEvidence, oneLine, overrideWhen, plural } from "./evidence-text.mjs";
 
 export const MAX_LINES = 40;
 export const ATTRIBUTION = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
@@ -143,7 +145,8 @@ function itemLine(item, commit) {
 function flaggedLine(f) {
   const where = `${inlineCode(f.file)}${f.test ? ` ("${mdText(f.test)}")` : ""}`;
   const was = f.old === null ? "" : ` Was ${inlineCode(f.old)}`;
-  const now = f.new === null ? (f.old === null ? " Removed." : ", now removed.") : `${was ? "," : ""} now ${inlineCode(f.new)}.`;
+  // A line with nothing before it was added: "Added `x`.", not "now `x`".
+  const now = f.new === null ? (f.old === null ? " Removed." : ", now removed.") : was ? `, now ${inlineCode(f.new)}.` : ` Added ${inlineCode(f.new)}.`;
   const reason = f.reason && f.reason.trim() ? ` Why: ${mdText(f.reason)}` : " **No reason given.**";
   return `> - ${changeWords(f.change)} in ${where}.${was}${now}${reason}`;
 }
@@ -184,19 +187,37 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
     const keep = new Set([...risks].sort((a, b) => b.confidence - a.confidence || a.i - b.i).slice(0, 3).map((r) => r.i));
     risks = risks.filter((r) => keep.has(r.i));
   }
+  // The library line, in Markdown pieces joined by spaces: plain text through
+  // mdText, the owner's words in a code span, so nothing in them can pass for
+  // the line's own wording.
   const lw = libraryWords(data);
-  let lib = lw.summary;
+  const lib = [mdText(lw.summary)];
   if (data.library) {
     const l = data.library;
-    lib += ` This change broke ${l.brokeIt.length || "none"}; ${l.alreadyBroken.length} ${l.alreadyBroken.length === 1 ? "was" : "were"} broken before it; ${l.unreliable.length} ${l.unreliable.length === 1 ? "passes" : "pass"} only sometimes.`;
-    if (lw.stale) lib += ` ${lw.stale}`;
+    const nc = lw.notCompared;
+    // Nothing compared, nothing sorted: no counts that read as measured.
+    if (!nc.length)
+      lib.push(
+        mdText(
+          `This change broke ${lw.broke.length || "none"}; ${l.alreadyBroken.length} ${l.alreadyBroken.length === 1 ? "was" : "were"} broken before it; ${l.unreliable.length} ${l.unreliable.length === 1 ? "passes" : "pass"} only sometimes.`,
+        ),
+      );
+    else {
+      // Each override with the owner's words: never folded away.
+      lib.push(mdText(`Couldn't compare with ${data.base}, so none of the failures could be sorted: ${nc.length} ${nc.length === 1 ? "fails" : "fail"} on this branch.`));
+      for (const c of nc.filter((x) => x.override))
+        lib.push(`${mdText(`Owner: not this ticket, for "${c.test}" (${c.file}), in their words:`)} ${inlineCode(c.override.note)} ${mdText(`(${overrideWhen(c, l)}).`)}`);
+      const waiting = nc.filter((x) => !x.override).length;
+      if (waiting) lib.push(mdText(`${waiting} still ${waiting === 1 ? "counts" : "count"} as broken by this change.`));
+    }
+    if (lw.stale) lib.push(mdText(lw.stale));
   }
-  lib += ` ${lw.setAside}`;
+  lib.push(mdText(lw.setAside));
   add([
     "## Risk",
     ...risks.map((r) => `- ${mdText(r.risk)} (${confidenceWords(r.confidence)})`),
     ...(dropped ? [`- ${plural(dropped, "more risk")} with lower confidence, listed on the proof page.`] : []),
-    `- ${mdText(lib)}`,
+    `- ${lib.join(" ")}`,
   ]);
 
   // Verification: one line per item. Only plain passes (checked at this

@@ -16,8 +16,12 @@
 //                 shape), step-removed, case-removed, case-renamed
 //   maintenance   changes of a safe shape only (actions, locators,
 //                 navigation, waits), one entry per test
-// A new spec file, test or step isn't flagged: it is new agreed behaviour
-// (unless it is switched off). A file it can't read is flagged whole rather
+// A new spec file, test or step isn't flagged: it is new agreed behaviour,
+// unless it is switched off or switches checks off (a skip, or a return that
+// can skip a check: an early or conditional one with anything after it but
+// a bare `return;`, one in a finally or catch, or one the parser can't
+// place; likewise a break or continue in a loop; a return that ends its
+// function skips nothing). A file it can't read is flagged whole rather
 // than guessed at.
 //
 // Other files in acceptance/ (not .results/): any change to the kit's
