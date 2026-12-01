@@ -77,7 +77,7 @@ A checkable AC gives a clear yes or no with no judgment call. It has three parts
 
 "Handle partial refunds" becomes "On the payment page of a £50 payment, refunding £20 shows "Refundable: £30.00"". "Show an error for a bad amount" becomes "Entering -5 and pressing **Refund** shows "Amount must be more than 0" and issues no refund". If you can't fill in a part without guessing, ask.
 
-The starting point has to be one the checks can reach. They all run against one running app, in any order, so one AC's check can't count on a state another one changes. Either the AC's check sets up its own starting state through the app, the way a user would (a new £50 payment), or the AC is worded relative to what's there: "refunding 12.50 makes the total go up by 12.50". "With no refunds issued" works only if the app can get back to that state, or the verification guide gives each check a fresh one. When it can't, word the AC relatively, or ask the owner.
+The starting point has to be one the checks can reach. They all run against one running app, in any order and possibly at the same time, so one AC's check can't count on a state another one changes. Either the AC's check sets up its own starting state through the app, the way a user would (a new £50 payment), or the AC is worded relative to what's there: "refunding £12.50 makes the total go up by £12.50", as long as no other AC's check changes that total too. "With no refunds issued" works only if the app can get back to that state, or the verification guide gives each check a fresh one. When it can't, word the AC relatively, or ask the owner.
 
 Tag each AC with how it's checked, one of five:
 

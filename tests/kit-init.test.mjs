@@ -1048,6 +1048,7 @@ describe("kit-init skill: committing the setup", () => {
     ]);
     assert.ok(step7.includes("Whole repo: the same, with `.claude/orchestrator-kit.json .claude/orchestrator-kit/project.md .gitignore .claude/settings.json` added to the first `git add` line."));
     assert.ok(step7.includes("the lock file's real name, and each path the script said git ignores moved from the first `git add` line to the `git add -f` line"));
+    assert.ok(step7.includes("Leave out any path that doesn't exist, such as the lock file when the owner skipped the Playwright install: one missing path makes `git add` add nothing."));
     assert.doesNotMatch(step7, /Don't commit unless the user asks/);
   });
   test("the agent commits only on the owner's yes, on chore/kit-setup; the owner opens and merges the PR", () => {
