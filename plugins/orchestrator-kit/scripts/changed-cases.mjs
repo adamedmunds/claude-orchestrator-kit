@@ -18,10 +18,10 @@
 //                 navigation, waits), one entry per test
 // A new spec file, test or step isn't flagged: it is new agreed behaviour,
 // unless it is switched off or switches checks off (a skip, or a return that
-// can skip a check: an early or conditional one in a function that could
-// hold a check, or one the parser can't place; a return that ends its
-// function skips nothing). A file it can't read is flagged whole rather
-// than guessed at.
+// can skip a check: an early or conditional one with anything after it but
+// navigation, actions and waits, or one the parser can't place; a return
+// that ends its function skips nothing). A file it can't read is flagged
+// whole rather than guessed at.
 //
 // Other files in acceptance/ (not .results/): any change to the kit's
 // helper (_kit/) or the Playwright config (playwright.config.*), added
