@@ -390,9 +390,10 @@ for (const amount of AMOUNTS) {
 });
 
 // A return switches checks off only when it can skip one: when what it can
-// skip (the rest of its function, or its loop) holds anything but
-// navigation, actions and waits. One that ends its function skips nothing.
-// The same rule in a new file, a new test and a changed one.
+// skip (the rest of its function, or its loop) holds anything but a bare
+// `return;`, or when it is in a finally or catch. One that ends its
+// function skips nothing. The same rule in a new file, a new test and a
+// changed one.
 describe("a return is flagged only when it can skip a check", () => {
   const HELPERS = `import { test, expect, ac } from "../_kit/ac";
 import type { Page } from "@playwright/test";
@@ -552,10 +553,9 @@ describe("a return the parser could misread", () => {
     assert.equal(asChanged(old, now).filter(([, n]) => n === "return;").length, 2);
   });
 
-  // Not flagged: a return that ends its function, or one that skips only
-  // statements that can't be a check (navigation, actions, waits, a locator
-  // const only those use, a last return of a plain value).
-  test("last returns in functions, methods and classes, and guard clauses that skip only actions, waits or a plain return", () => {
+  // Not flagged: a return that ends its function, or one that skips only a
+  // bare `return;` that does, or a locator const.
+  test("last returns in functions, methods and classes, and a return that skips only a bare return or a locator const", () => {
     const text = `${HEAD}
 const SHAPES = { return: "r", ok: true };
 function count(page: Page)
@@ -566,9 +566,15 @@ function count(page: Page)
 function first<T>(xs: T[]): T {
   return xs[0];
 }
-function totalLine(page: Page | null) {
-  if (!page) return null;
+function totalLine(page: Page) {
   return page.getByText(/^Total refunded: /);
+}
+function stop(page: Page | null) {
+  if (!page) {
+    return;
+  }
+  const open = page.getByRole("button", { name: "Open" });
+  return;
 }
 class P {
   constructor(private page: Page) {}
@@ -601,20 +607,66 @@ test("t", async ({ page }) => {
     await expect(page.getByText("Total refunded: 0.00")).toBeVisible();
   });
   page.on("load", async () => {
-    if (!page) return;
-    const open = page.getByRole("button", { name: "Open" });
-    await open.click();
     await page.waitForURL("/refunds");
+    return;
   });
   for (const path of ["/refunds", "/payments"]) {
     if (!path) {
       return;
     }
-    await page.goto(path);
   }
 });
 `;
     assert.deepEqual(asNew(text), []);
+  });
+  // A wait or an action is often the real check, and a returned value is
+  // what the caller checks: a return before any of them is flagged.
+  test("a guard clause before an action, a wait, navigation or a returned value is flagged", () => {
+    const fn = (body) => `${HEAD}async function f(page: Page) {\n  if (!page) return;\n${body}}\n`;
+    for (const body of [
+      '  await page.getByRole("button", { name: "Refund" }).click();\n',
+      '  await page.getByText("Refund issued").waitFor();\n',
+      '  await page.waitForURL("/refunds/done");\n',
+      '  await page.goto("/refunds");\n',
+      '  const open = page.getByRole("button", { name: "Open" });\n  await open.click();\n',
+      "  return true;\n",
+      '  return page.getByText("Total refunded: 0.00");\n',
+    ])
+      assert.deepEqual(asNew(fn(body)), ["if (!page) return;"], body);
+    assert.deepEqual(asNew(`${HEAD}test("t", async ({ page }) => {\n  for (const path of ["/a", "/b"]) {\n    if (!path) {\n      return;\n    }\n    await page.goto(path);\n  }\n});\n`), ["return;"]);
+  });
+  // A return in finally or catch throws away the failure of a check in the try.
+  test("a return in finally or catch: flagged, even last, in a test, a helper or a step", () => {
+    const pw = 'import { test, expect } from "@playwright/test";\n';
+    const exp = '    await expect(page.getByText("Total refunded: 0.00")).toBeVisible();\n';
+    assert.deepEqual(asNew(`${pw}test("t", async ({ page }) => {\n  try {\n${exp}  } finally {\n    return;\n  }\n});\n`), ["return;"]);
+    assert.deepEqual(asNew(`${pw}async function seesTotal(page) {\n  try {\n${exp}  } finally {\n    return true;\n  }\n}\n`), ["return true;"]);
+    assert.deepEqual(asNew(`${pw}test("t", async ({ page }) => {\n  await test.step("AC 1", async () => {\n    try {\n  ${exp}    } catch (e) {\n      return;\n    }\n  });\n});\n`), ["return;"]);
+    assert.deepEqual(asNew(`${pw}test("t", async ({ page }) => {\n  try {\n${exp}  } catch {\n    return;\n  }\n});\n`), ["return;"]);
+  });
+  // An early constant in front of the value a caller checks.
+  test("an early return before a final return with a value is flagged, new file or changed", () => {
+    const pw = 'import { test, expect } from "@playwright/test";\n';
+    const old = `${pw}function seesZero(text: string | null) {\n  const ok = text === "Total refunded: 0.00";\n  return ok;\n}\n`;
+    const now = old.replace("  return ok;\n", "  return true;\n  return ok;\n");
+    assert.deepEqual(asNew(now), ["return true;"]);
+    assert.ok(asChanged(old, now).some(([, n]) => n === "return true;"));
+  });
+  // A return inside an assertion's own callback, and a break in a loop.
+  test("a return inside an expect.poll or toPass callback, and a break or continue before a check in a loop: flagged", () => {
+    const pw = 'import { test, expect } from "@playwright/test";\n';
+    const t = (body) => `${pw}test("t", async ({ page }) => {\n${body}});\n`;
+    assert.deepEqual(asNew(t(`  await expect(async () => {\n    return;\n${EXPECT}  }).toPass();\n`)), ["await expect(async () => { return; await expect(page.getByText(\"Total refunded: 0.00\")).toBeVisible() }).toPass();"]);
+    assert.equal(asNew(t(`  await expect.poll(async () => {\n    return 0;\n    return await page.getByText("x").count();\n  }).toBe(0);\n`)).length, 1);
+    assert.deepEqual(asNew(t(`  await expect.poll(async () => {\n    return await page.getByText("x").count();\n  }).toBe(0);\n`)), []);
+    assert.deepEqual(asNew(t(`  for (const t of ["0.00"]) {\n    break;\n${EXPECT}  }\n`)), ["break;"]);
+    assert.deepEqual(asNew(t(`  for (const t of ["0.00", "1.00"]) {\n${EXPECT}    if (t) continue;\n  }\n`)), ["if (t) continue;"]);
+    assert.deepEqual(asNew(t(`  outer: for (const t of ["0.00"]) {\n    break outer;\n  }\n`)), ["break outer;"]);
+    // A loop without braces: the parser can't see what the break leaves, so it flags.
+    assert.deepEqual(asNew(t(`  for (const t of ["0.00"]) if (t) break;\n${EXPECT}`)), ['for (const t of ["0.00"]) if (t) break;']);
+    // A break that leaves a switch, or a loop with nothing else in it, skips nothing.
+    assert.deepEqual(asNew(t(`  switch (page.url()) {\n    case "/a":\n      break;\n    default:\n${EXPECT}  }\n`)), []);
+    assert.deepEqual(asNew(t(`  for (const t of ["0.00"]) {\n    if (t) break;\n  }\n${EXPECT}`)), []);
   });
 
   // Flagged: a return with anything after it that could be a check. Which
@@ -652,8 +704,6 @@ test("t", async ({ page }) => {
     ];
     for (const [text, flagged] of cases) assert.deepEqual(asNew(text), [flagged], text);
   });
-  test("a guard clause before navigation only: not flagged", () =>
-    assert.deepEqual(asNew(`${HEAD}test("t", async ({ page }) => {\n  if (!page) return;\n  await page.goto("/refunds");\n});\n`), []));
   test("a return moved in front of a page object's check, in a changed file: flagged", () => {
     const fx = 'import { test, expect, ac } from "../_kit/ac";\n';
     const old = `${fx}test("t", async ({ refundsPage }) => {\n  await refundsPage.open();\n  await refundsPage.expectTotal("0.00");\n  return;\n});\n`;
