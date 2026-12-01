@@ -463,12 +463,13 @@ function mergeReasons(changedCases, reasons, previous, notes) {
 // it. Nothing is carried from the evidence.json already there, and the
 // library file's own overrides are never taken, so nothing comes back on its
 // own. Each draft override must be for a case that fails in this run and
-// wasn't compared, given at the run's commit or one before it (`commitKnown`
-// says whether git knows a commit, `isAncestor(a, b)` whether a is b or
-// before it); anything else is a problem: the orchestrator takes it out and,
+// wasn't compared, given at the run's commit or one before it on the
+// ticket's own branch, after `forkPoint` (where it leaves its base);
+// `commitKnown` says whether git knows a commit, `isAncestor(a, b)` whether a
+// is b or before it. Anything else is a problem: the orchestrator takes it out and,
 // should the case fail again without a comparison, asks the owner again. An
 // override the last evidence had that this build doesn't apply is noted.
-function applyOverrides(library, given, previous, problems, notes, { commitKnown, isAncestor }) {
+function applyOverrides(library, given, previous, problems, notes, { commitKnown, isAncestor, forkPoint }) {
   const lists = ["brokeIt", "alreadyBroken", "unreliable"];
   if (!lists.every((k) => Array.isArray(library[k]))) return library;
   const out = Object.fromEntries(lists.map((k) => [k, library[k].map((c) => (isObj(c) ? (({ override, ...rest }) => rest)(c) : c))]));
@@ -489,18 +490,35 @@ function applyOverrides(library, given, previous, problems, notes, { commitKnown
     null: "it didn't fail in this run",
   };
   const takeOut = "take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again";
+  // A case in this run whose file and test differ from `o`'s only in case,
+  // spacing or slashes: what the entry probably meant.
+  const loose = (s) => String(s ?? "").replace(/\\/g, "/").replace(/\s+/g, " ").trim().toLowerCase();
+  const near = (o) => lists.flatMap((k) => out[k]).find((c) => isObj(c) && loose(c.file) === loose(o.file) && loose(c.test) === loose(o.test));
+  const askAgain = "the owner's answer was for a run that isn't on this ticket's branch, so take the entry out of the draft and ask the owner again";
   const applied = [];
   for (const o of given) {
     const w = where(o);
+    if (w === null && near(o)) {
+      const c = near(o);
+      problems.push(
+        `the draft's override for ${name(o)} matches no case in the library run at ${at} exactly; did you mean ${name(c)}? Copy file and test exactly as library.json has them`,
+      );
+      continue;
+    }
     if (w !== "open") {
       problems.push(`the draft's override for ${name(o)} doesn't apply to the library run at ${at}: ${why[w]}${w === "compared" ? "" : `: ${takeOut}`}`);
       continue;
     }
+    // The run the owner was shown must be this one or an earlier one on the
+    // ticket's own branch: not a commit from before it started, nor one a
+    // rebase or amend has left behind.
     const sha = typeof o.givenAt === "string" ? o.givenAt.slice(0, 7) : "?";
     if (!commitKnown(o.givenAt) || typeof library.commit !== "string" || !isAncestor(o.givenAt, library.commit)) {
-      problems.push(
-        `the draft's override for ${name(o)} was given at ${sha}, which isn't the library run's commit (${at}) or a commit before it: givenAt is the commit of the library run the owner was shown (its commit in library.json)`,
-      );
+      problems.push(`the draft's override for ${name(o)} was given at ${sha}, which isn't in this branch's history up to the library run at ${at} (a rebase or amend since?): ${askAgain}`);
+      continue;
+    }
+    if (forkPoint && isAncestor(o.givenAt, forkPoint)) {
+      problems.push(`the draft's override for ${name(o)} was given at ${sha}, which is on the base, at or before where this ticket's branch starts (${forkPoint.slice(0, 7)}): ${askAgain}`);
       continue;
     }
     const word = Object.fromEntries(OVERRIDE_KEYS.map((k) => [k, o[k]]));
@@ -811,10 +829,24 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   // builds on (the library needn't re-run for every commit).
   let library = section("library");
   const overrides = Array.isArray(draft.overrides) ? draft.overrides.filter(isObj) : [];
+  // Where the ticket's branch starts: the merge base of HEAD and its base
+  // branch (origin/<base>, or <base> where there's no origin). An override
+  // given at or before it isn't for one of this ticket's runs.
+  let forkPoint = null;
+  if (library && overrides.length && commit && typeof draft.base === "string") {
+    const ref = [`origin/${draft.base}`, draft.base].find((r) => git(["rev-parse", "--verify", "--quiet", `${r}^{commit}`], worktree).ok);
+    const mb = ref ? git(["merge-base", ref, "HEAD"], worktree) : null;
+    if (mb?.ok) forkPoint = mb.out;
+    else
+      problems.push(
+        `can't tell where this ticket's branch starts (${ref ? `no merge base of ${ref} and HEAD` : `neither origin/${draft.base} nor ${draft.base} is a branch git knows here`}), so the overrides' commits can't be checked: fetch the base, then build again`,
+      );
+  }
   if (library)
     library = applyOverrides(library, overrides, prev?.library, problems, notes, {
       commitKnown: (sha) => typeof sha === "string" && /^[0-9a-f]{40,64}$/.test(sha) && git(["cat-file", "-e", `${sha}^{commit}`], worktree).ok,
       isAncestor: (a, b) => git(["merge-base", "--is-ancestor", a, b], worktree).ok,
+      forkPoint,
     });
   else if (overrides.length)
     problems.push("the draft has overrides, but no library file was given: an override is checked against the library run it was given for, so give --library");
