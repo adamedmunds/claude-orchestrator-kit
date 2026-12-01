@@ -167,10 +167,15 @@ describe("the orchestrator's flow: what it must do", () => {
     for (const when of [/a ticket holding the migration slot/, /`--base-url 'none'`/, /a ticket with no acceptance cases of its own/, /whose own cases all pass on the base too/])
       assert.match(apps, when);
     // Show, ask, and record only on the owner's yes, in their words.
-    assert.match(apps, /otherwise show the owner each failure: the case and its file \(as in `library\.json`\), what the failure says, why the sort couldn't compare .*and what you tried\. Ask whether it is this ticket's/);
+    assert.match(apps, /otherwise show the owner each failure: the case and its file \(as in `library\.json`\), what the failure says, why the sort couldn't compare .*and what you tried\. Ask, for each, whether it is this ticket's/);
     assert.match(apps, /Only when the owner says a failure isn't this ticket's, record it in the verifier's draft \(`<evidence folder>\/draft\.json`\) under `overrides`, in their words/);
     assert.match(apps, /Never write one the owner didn't give, and never for a failure that was compared \(the build refuses it\)/);
-    assert.match(apps, /An override carries over to later library runs while the case still fails and still can't be compared/);
+    assert.match(apps, /Give the facts and leave the call to them: don't suggest an answer/);
+    assert.doesNotMatch(apps, /with your view of each/);
+    assert.match(apps, /The draft's entry is the override's only record: keep it there while it holds\. To take one back \(the owner changes their mind\), remove its entry from the draft and re-verify/);
+    assert.match(apps, /If the case fails again later without a comparison, ask the owner again: a lapsed override is never brought back without them/);
+    assert.match(section(orch, "Re-verifying"), /\*\*The owner's overrides\*\* in force/);
+    assert.match(verifier, /If the build refuses because of one of them, don't edit it: report the build's message to the orchestrator/);
     assert.match(apps, /Never change unrelated checks or code on the ticket's branch to get past it/);
     assert.match(steps[10], /a failure that couldn't be compared with the base goes to the owner \(Apps, above\)/);
     // The verifier lists them for the owner and never writes an override.
@@ -186,7 +191,7 @@ describe("the orchestrator's flow: what it must do", () => {
     // Filled in, it is a draft override the build accepts; the reference
     // page's example is too.
     const draftDoc = fs.readFileSync(path.join(plugin, "reference", "evidence-draft.md"), "utf8");
-    const example = JSON.parse(/^`(\{ "file": [^`]*"givenAt"[^`]*\})`$/m.exec(draftDoc)[1].replace("<full SHA the library ran at>", "a".repeat(40)));
+    const example = JSON.parse(/^`(\{ "file": [^`]*"givenAt"[^`]*\})`$/m.exec(draftDoc)[1].replace("<the commit in the library.json they were shown>", "a".repeat(40)));
     const filled = { file: "acceptance/a.spec.ts", test: "t", note: "Not ours.", givenAt: "a".repeat(40), givenOn: "2026-11-30T14:05:09Z" };
     for (const o of [filled, example]) {
       const problems = [];

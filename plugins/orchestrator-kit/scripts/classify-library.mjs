@@ -589,7 +589,9 @@ async function main(argv) {
   if (!compared)
     console.error(
       `Couldn't compare against ${opts.baseCommit ?? "the base"} (${why}): ${
-        outside ? "every failure outside this ticket's own cases is counted as broken by this ticket" : "but nothing outside this ticket's own cases failed"
+        outside
+          ? "every failure outside this ticket's own cases is counted as broken by this ticket. Only the owner can mark one \"not this ticket\": the orchestrator shows them each failure and why it couldn't be compared, and records their answer"
+          : "but nothing outside this ticket's own cases failed"
       }.`,
     );
   for (const k of ["brokeIt", "alreadyBroken", "unreliable"]) if (library[k].length) console.error(`${k}: ${library[k].map((c) => `"${c.test}" (${c.file})`).join(", ")}`);

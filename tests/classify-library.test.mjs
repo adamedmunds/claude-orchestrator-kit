@@ -759,6 +759,7 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.deepEqual([l.alreadyBroken, l.unreliable], [[], []]);
     assert.equal(l.ticketFailed, 1);
     assert.match(slot.stderr, /Couldn't compare against main/);
+    assert.match(slot.stderr, /Only the owner can mark one "not this ticket": the orchestrator shows them each failure and why it couldn't be compared, and records their answer/);
     assert.deepEqual(lines(logAt[4], logAt[5]).filter(([, u]) => u === baseApp.url), []);
   });
 });

@@ -940,25 +940,34 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     }
 
     // The owner's override on a library failure that couldn't be compared,
-    // in a copy of the evidence whose draft doesn't name it (the verifier
-    // rewrote the draft): a re-verify that keeps the library keeps it; one
-    // given a newer run that compared the case drops it, and the case then
-    // holds the PR back as this ticket's.
+    // in a copy of the evidence. The draft is its only source: a re-verify
+    // keeps it while the draft has it (and lists it); the owner takes it back
+    // by its removal from the draft; and a newer run that compared the case
+    // refuses the draft's override, writing nothing.
     const ov = copyEvidence("evidence-override");
+    const ovEvidence = path.join(ov, "evidence.json");
+    const ovDraft = path.join(ov, "draft.json");
     runs.ovCase = { file: "acceptance/payments/list.spec.ts", test: "lists payments", branch: { passed: 0, runs: 3 }, base: null, fixTicket: null };
-    edit(path.join(ov, "evidence.json"), (d) => {
+    edit(ovEvidence, (d) => {
       runs.ovWord = { note: "The payments list is another team's.", givenAt: d.library.commit, givenOn: "2026-11-30T14:05:09Z" };
-      d.library = { ...d.library, baseCommit: null, total: d.library.total + 1, failed: d.library.failed + 1, brokeIt: [{ ...runs.ovCase, override: runs.ovWord }] };
+      d.library = { ...d.library, baseCommit: null, total: d.library.total + 1, failed: d.library.failed + 1, brokeIt: [runs.ovCase] };
     });
+    const ovEntry = { file: runs.ovCase.file, test: runs.ovCase.test, ...runs.ovWord };
+    edit(ovDraft, (d) => (d.overrides = [ovEntry]));
     runs.ovKept = reverify([], { dir: ov });
-    runs.ovKeptData = JSON.parse(fs.readFileSync(path.join(ov, "evidence.json"), "utf8"));
+    runs.ovKeptData = JSON.parse(fs.readFileSync(ovEvidence, "utf8"));
+    edit(ovDraft, (d) => delete d.overrides);
+    runs.ovTakenBack = reverify([], { dir: ov });
+    runs.ovTakenBackData = JSON.parse(fs.readFileSync(ovEvidence, "utf8"));
+    edit(ovDraft, (d) => (d.overrides = [ovEntry]));
     sha.ov = git(wt, "rev-parse", "HEAD");
     fs.writeFileSync(
       path.join(files, "library-compared.json"),
       JSON.stringify({ ...library, commit: sha.ov, baseCommit: sha.A, ranAt: new Date().toISOString(), total: 4, failed: 1, brokeIt: [{ ...runs.ovCase, base: { passed: 3, runs: 3 } }] }),
     );
+    runs.ovBeforeCompared = snapshot(ov);
     runs.ovCompared = reverify(["--library", path.join(files, "library-compared.json")], { dir: ov });
-    runs.ovComparedData = JSON.parse(fs.readFileSync(path.join(ov, "evidence.json"), "utf8"));
+    runs.ovAfterCompared = snapshot(ov);
   });
   after(async () => {
     try {
@@ -973,17 +982,26 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     assert.ok(fs.existsSync(path.join(pw.nodeModules, "@playwright", "test", "package.json")), "the shared Playwright install was damaged");
   });
 
-  test("the owner's override: kept by a re-verify that keeps the library, so the case doesn't hold the PR back", () => {
+  test("the owner's override: kept by a re-verify while the draft has it, listed in the summary, so the case doesn't hold the PR back", () => {
     assert.equal(runs.ovKept.status, 0, runs.ovKept.stdout + runs.ovKept.stderr);
     assert.deepEqual(runs.ovKeptData.library.brokeIt, [{ ...runs.ovCase, override: runs.ovWord }]);
     assert.ok(!prReadiness(runs.ovKeptData, runs.ovKeptData.commit).some((m) => m.includes("lists payments")));
-    assert.doesNotMatch(runs.ovKept.stdout, /lists payments/);
+    assert.match(
+      runs.ovKept.stdout,
+      /The owner's overrides on saved checks that couldn't be compared \(1\):\n {2}- "lists payments" \(acceptance\/payments\/list\.spec\.ts\): not this ticket, given at \w{7} for the run at \w{7}: "The payments list is another team's\."\n/,
+    );
   });
-  test("the owner's override: dropped when a newer run compared the case, which then holds the PR back as this ticket's", () => {
-    assert.equal(runs.ovCompared.status, 0, runs.ovCompared.stdout + runs.ovCompared.stderr);
-    assert.deepEqual(runs.ovComparedData.library.brokeIt, [{ ...runs.ovCase, base: { passed: 3, runs: 3 } }]);
-    assert.match(runs.ovCompared.stderr, /Note: the owner's override for "lists payments" \(acceptance\/payments\/list\.spec\.ts\), given at \w{7}, no longer applies: this run compared it with the base, where it passes, so this ticket broke it/);
-    assert.match(runs.ovCompared.stdout, /- this ticket broke "lists payments" \(acceptance\/payments\/list\.spec\.ts\): it passes on main and fails on this branch/);
+  test("the owner's override: taken back by removing it from the draft; the re-verify says so, and the case holds the PR back again", () => {
+    assert.equal(runs.ovTakenBack.status, 0, runs.ovTakenBack.stdout + runs.ovTakenBack.stderr);
+    assert.deepEqual(runs.ovTakenBackData.library.brokeIt, [runs.ovCase]);
+    assert.match(runs.ovTakenBack.stderr, /Note: the owner's override for "lists payments" \(acceptance\/payments\/list\.spec\.ts\), given at \w{7}, in the evidence\.json already there, isn't applied now: the draft's overrides don't have it/);
+    assert.match(runs.ovTakenBack.stdout, /The owner's overrides on saved checks that couldn't be compared \(0\)\n/);
+    assert.match(runs.ovTakenBack.stdout, /- "lists payments" \(acceptance\/payments\/list\.spec\.ts\) fails on this branch and couldn't be compared with main/);
+  });
+  test("the owner's override: a newer run that compared the case refuses it, writing nothing", () => {
+    assert.equal(runs.ovCompared.status, 1, runs.ovCompared.stdout + runs.ovCompared.stderr);
+    assert.match(runs.ovCompared.stderr, /the draft's override for "lists payments" .* so this ticket broke it\. The owner can't override that/);
+    assert.deepEqual(runs.ovAfterCompared, runs.ovBeforeCompared);
   });
   test("B (a harmless commit): it rebuilt a valid evidence file at B", () => {
     assert.equal(runs.B.status, 0, runs.B.stdout + runs.B.stderr);
