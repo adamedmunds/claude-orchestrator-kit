@@ -390,9 +390,9 @@ for (const amount of AMOUNTS) {
 });
 
 // A return switches checks off only when it can skip one: when more
-// statements follow it in its function, or when it's conditional. One that
-// ends its function skips nothing. The same rule in a new file, a new test
-// and a changed one.
+// statements follow it in its function, or when it's conditional, and its
+// function could hold a check. One that ends its function skips nothing.
+// The same rule in a new file, a new test and a changed one.
 describe("a return is flagged only when it can skip a check", () => {
   const HELPERS = `import { test, expect, ac } from "../_kit/ac";
 import type { Page } from "@playwright/test";
@@ -451,13 +451,22 @@ test("refund total", async ({ page }) => {
     assert.deepEqual(asNew(text), [[T, "assertion-changed", null, "return;"]]);
     assert.deepEqual(asChanged(text)[0], [T, "assertion-changed", null, "return;"]);
   });
-  test("an early return in a helper: flagged, new file or changed, with or without a return type", () => {
+  test("an early return in a helper with no check in it skips none: not flagged in a new file; in a changed one it's a changed helper", () => {
     const early = edit(["  const loads = { count: 0 };\n", "  const loads = { count: 0 };\n  return loads;\n"]);
-    assert.deepEqual(asNew(early), [[null, "assertion-changed", null, "return loads;"]]);
+    assert.deepEqual(asNew(early), []);
     assert.deepEqual(asChanged(early), [[null, "assertion-changed", null, "return loads;"]]);
     const typed = edit(["  const t = await page", "  return null;\n  const t = await page"]);
-    assert.deepEqual(asNew(typed), [[null, "assertion-changed", null, "return null;"]]);
+    assert.deepEqual(asNew(typed), []);
     assert.deepEqual(asChanged(typed), [[null, "assertion-changed", null, "return null;"]]);
+  });
+  test("an early return in a helper holding a check: flagged, new file or changed, with or without a return type or type parameters", () => {
+    for (const head of ["async function seesTotal(page: Page)", "async function seesTotal(page: Page): Promise<void>", "async function seesTotal<T extends Page>(page: T): Promise<void>"]) {
+      const base = `${BASE}\n${head} {\n  await page.goto("/refunds");\n  await expect(page.getByText("Total")).toBeVisible();\n}\n`;
+      const early = base.replace('  await expect(page.getByText("Total"))', '  return;\n  await expect(page.getByText("Total"))');
+      assert.deepEqual(asNew(base), [], head);
+      assert.deepEqual(asNew(early), [[null, "assertion-changed", null, "return;"]], head);
+      assert.deepEqual(shown(compareSpecs(base, early, { file: FILE })), [[null, "assertion-changed", null, "return;"]], head);
+    }
   });
   test("a helper holding assertions, returning early: flagged in a new file", () =>
     assert.deepEqual(asNew(`${BASE}\nasync function seesTotal(page: Page, ok: boolean) {\n  if (!ok) return;\n  await expect(page.getByText("Total")).toBeVisible();\n}\n`), [
@@ -484,11 +493,104 @@ test("refund total", async ({ page }) => {
     assert.deepEqual(asNew(edit([LAST, `  return\n${LAST}`])).map((f) => f[3]), ["return"]);
   });
   test("a step's last return that statements are added after: flagged in a changed file, though its text is the same", () =>
-    assert.deepEqual(asChanged(edit(["    return;\n", '    return;\n    await expect(page.getByText("Refund issued")).toBeVisible();\n'])), [[T, "assertion-changed", null, "return;"]]));
+    assert.deepEqual(asChanged(edit(["    return;\n", '    return;\n    await expect(page.getByText("Refund issued")).toBeVisible();\n'])), [[T, "assertion-changed", "return;", "return;"]]));
   test("a new test in a changed file follows the same rule", () => {
     const added = (body) => compareSpecs(BASE, `${BASE}\ntest("later", async ({ page }) => {\n${body}});\n`, { file: FILE }).flagged.map((f) => [f.test, f.new]);
     assert.deepEqual(added('  await expect(page.getByText("x")).toBeVisible();\n  return;\n'), []);
     assert.deepEqual(added('  return;\n  await expect(page.getByText("x")).toBeVisible();\n'), [["later", "return;"]]);
+  });
+});
+
+// Shapes the parser could misread, each a return that skips an expect in
+// real JavaScript (or, for the last ones, one that skips nothing).
+describe("a return the parser could misread", () => {
+  const HEAD = 'import { test, expect, ac } from "../_kit/ac";\nimport type { Page } from "@playwright/test";\n';
+  const t = (body) => `${HEAD}\ntest("t", async ({ page }) => {\n${body}});\n`;
+  const EXPECT = '  await expect(page.getByText("Total refunded: 0.00")).toBeVisible()\n';
+  const asNew = (text) => compareSpecs(null, text, { file: FILE }).flagged.map((f) => f.new);
+  const asChanged = (o, n) => compareSpecs(o, n, { file: FILE }).flagged.map((f) => [f.old, f.new]);
+
+  // JavaScript ends the call's statement at the line break, so the { is a
+  // bare block, not the body of a function named goto.
+  test("a bare block after a call on the line before: its return is flagged, new file, changed or in a step", () => {
+    const old = t(`  await page.goto("/refunds")\n  {\n    await page.getByRole("button", { name: "Open" }).click()\n  }\n${EXPECT}`);
+    const now = old.replace(".click()\n  }", ".click()\n    return\n  }");
+    assert.deepEqual(asNew(now), ["return"]);
+    assert.deepEqual(asChanged(old, now), [[null, "return"]]);
+    const step = (s) => t(`  await ac(page, "AC 1: total shown", async () => {\n${s.replace(/^/gm, "  ")}  })\n`);
+    assert.deepEqual(asChanged(step(old.slice(old.indexOf("  await page.goto"), old.lastIndexOf("});"))), step(now.slice(now.indexOf("  await page.goto"), now.lastIndexOf("});")))), [[null, "return"]]);
+  });
+  test("a bare block after a ternary const or a comparison: its return is flagged", () => {
+    assert.deepEqual(asNew(t(`  const n = page ? String(1) : "0"\n  {\n    return\n  }\n${EXPECT}`)), ["return"]);
+    assert.deepEqual(asNew(t(`  const big = 2 > (1)\n  {\n    return\n  }\n${EXPECT}`)), ["return"]);
+  });
+  test("return, then a line starting with ( [ or {: the return ends there, and is flagged", () => {
+    for (const [a, b] of [["(", ");"], ["[", "];"], ["{ ", " }"]])
+      assert.deepEqual(asNew(t(`  await page.goto("/refunds");\n  return\n  ${a}await expect(page.getByText("Total refunded: 0.00")).toBeVisible()${b}\n`)), ["return"], a);
+  });
+  test("a labelled block holding a return: flagged", () => assert.deepEqual(asNew(t(`  done: {\n    return;\n  }\n${EXPECT}`)), ["done: { return; }"]));
+  test("a helper whose return type the parser can't read, returning early: flagged whole", () => {
+    for (const type of ["Promise<{ ok: boolean }>", "Promise<(string | null)>", "() => Promise<void>"]) {
+      const text = `${HEAD}\nasync function seesTotal(page: Page, ok: boolean): ${type} {\n  if (!ok) return null;\n  await expect(page.getByText("Total")).toBeVisible();\n  return null;\n}\n`;
+      assert.deepEqual(asNew(text).length, 1, type);
+      assert.match(asNew(text)[0], /^async function seesTotal\(/, type);
+    }
+  });
+  // A return that ends its function stays switched off even when another
+  // return with the same text stops being early.
+  test("a return moved in front of an expect is flagged, though an early return with the same text went", () => {
+    const old = `${HEAD}\ntest("t", async ({ page }) => {\n  await test.step("open", async () => {\n    await page.goto("/refunds");\n    return;\n    await page.getByRole("button", { name: "Open" }).click();\n  });\n  await expect(page.getByText("Total refunded: 0.00")).toBeVisible();\n  return;\n});\n`;
+    const now = `${HEAD}\ntest("t", async ({ page }) => {\n  await test.step("open", async () => {\n    await page.goto("/refunds");\n    return;\n  });\n  return;\n  await expect(page.getByText("Total refunded: 0.00")).toBeVisible();\n});\n`;
+    assert.ok(asChanged(old, now).some(([, n]) => n === "return;"));
+  });
+  test("two returns that now skip checks are two flags, though their text is the same", () => {
+    const old = t(`  await page.goto("/refunds");\n${EXPECT}  return;\n`);
+    const now = t(`  await page.goto("/refunds");\n  if (process.env.CI) {\n    return;\n  }\n  return;\n${EXPECT}`);
+    assert.equal(asChanged(old, now).filter(([, n]) => n === "return;").length, 2);
+  });
+
+  // Not flagged: these skip no check.
+  test("a guard clause in a helper with no check in it, and last returns in a class, an Allman-style function and a generic one", () => {
+    const helpers = `${HEAD}
+function money(text: string | null): string {
+  if (!text) return "";
+  return String(text).replace("Total refunded: ", "");
+}
+const SHAPES = { return: "r", ok: true };
+function count(page: Page)
+{
+  const n = 1;
+  return n;
+}
+function first<T>(xs: T[]): T {
+  return xs[0];
+}
+class P {
+  constructor(private page: Page) {}
+  get total(): string {
+    return "x";
+  }
+  *ids(): Generator<number> {
+    yield 1;
+    return;
+  }
+}
+test("t", async ({ page }) => {
+  page.on("load", () => {
+    if (!page) return;
+    count(page);
+  });
+  expect(money(await page.getByText(/^Total/).textContent())).toBe("0.00");
+});
+`;
+    assert.deepEqual(asNew(helpers), []);
+  });
+  test("a guard clause skipping a call to a helper that checks, or to an imported one, is flagged", () => {
+    const base = `${HEAD}\nimport { seesTotal } from "./helpers";\nimport * as h from "./more-helpers";\nasync function checks(page: Page) {\n${EXPECT}}\n`;
+    assert.deepEqual(asNew(`${base}test("t", async ({ page }) => {\n  if (!page) return;\n  await checks(page);\n});\n`), ["if (!page) return;"]);
+    assert.deepEqual(asNew(`${base}test("t", async ({ page }) => {\n  if (!page) return;\n  await seesTotal(page);\n});\n`), ["if (!page) return;"]);
+    assert.deepEqual(asNew(`${base}test("t", async ({ page }) => {\n  if (!page) return;\n  await h.seesTotal(page);\n});\n`), ["if (!page) return;"]);
+    assert.deepEqual(asNew(`${base}test("t", async ({ page }) => {\n  if (!page) return;\n  await page.goto("/refunds");\n});\n`), []);
   });
 });
 
