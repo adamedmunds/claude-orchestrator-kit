@@ -490,18 +490,20 @@ function applyOverrides(library, given, previous, problems, notes, { commitKnown
     null: "it didn't fail in this run",
   };
   const takeOut = "take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again";
-  // A case in this run whose file and test differ from `o`'s only in case,
-  // spacing or slashes: what the entry probably meant.
+  // The cases in this run whose file and test differ from `o`'s only in
+  // case, spacing or slashes. Named only for an entry given at this very run
+  // (a fresh typo): one from an earlier run that matches nothing exactly has
+  // lapsed, and a near name may be a different test the owner never saw.
   const loose = (s) => String(s ?? "").replace(/\\/g, "/").replace(/\s+/g, " ").trim().toLowerCase();
-  const near = (o) => lists.flatMap((k) => out[k]).find((c) => isObj(c) && loose(c.file) === loose(o.file) && loose(c.test) === loose(o.test));
+  const near = (o) => lists.flatMap((k) => out[k]).filter((c) => isObj(c) && loose(c.file) === loose(o.file) && loose(c.test) === loose(o.test));
   const askAgain = "the owner's answer was for a run that isn't on this ticket's branch, so take the entry out of the draft and ask the owner again";
   const applied = [];
   for (const o of given) {
     const w = where(o);
-    if (w === null && near(o)) {
-      const c = near(o);
+    const cases = w === null && o.givenAt === library.commit ? near(o) : [];
+    if (cases.length) {
       problems.push(
-        `the draft's override for ${name(o)} matches no case in the library run at ${at} exactly; did you mean ${name(c)}? Copy file and test exactly as library.json has them`,
+        `the draft's override for ${name(o)} matches no case in the library run at ${at} exactly. ${cases.length === 1 ? "A case with a similar name" : "Cases with similar names"} failed: ${cases.map(name).join(", ")}. ${cases.length === 1 ? "It" : "Each"} may be a different test from the one the owner answered about: check with the owner which case their answer was about before changing the entry`,
       );
       continue;
     }

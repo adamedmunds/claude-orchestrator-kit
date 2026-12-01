@@ -489,16 +489,45 @@ describe("the owner's overrides", () => {
       /the draft's override for "isn't there" \(acceptance\/x\.spec\.ts\) doesn't apply to the library run at \w{7}: it didn't fail in this run: take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again/,
     );
   });
-  test("one written slightly differently (case, spaces, backslashes): refused, naming the case it probably meant (R7, R7b)", () => {
+  test("an entry given at this run, written slightly differently (case, spaces, backslashes): refused, naming the similar case and saying to check with the owner (R7, R7b)", () => {
     const s = scenario();
     writeLibrary(s, notCompared(s));
     const r = refusedWith(
       s,
       draftWith((d) => (d.overrides = [{ ...say(PAY, s.head), test: "Lists  payments " }, { ...say(CSV, s.head), file: "acceptance\\export\\csv.spec.ts" }])),
-      /the draft's override for "Lists {2}payments " \(acceptance\/payments\/list\.spec\.ts\) matches no case in the library run at \w{7} exactly; did you mean "lists payments" \(acceptance\/payments\/list\.spec\.ts\)\? Copy file and test exactly as library\.json has them/,
+      /the draft's override for "Lists {2}payments " \(acceptance\/payments\/list\.spec\.ts\) matches no case in the library run at \w{7} exactly\. A case with a similar name failed: "lists payments" \(acceptance\/payments\/list\.spec\.ts\)\. It may be a different test from the one the owner answered about: check with the owner which case their answer was about before changing the entry/,
     );
-    assert.match(r.stdout, /override for "exports a CSV" \(acceptance\\export\\csv\.spec\.ts\) matches no case .*did you mean "exports a CSV" \(acceptance\/export\/csv\.spec\.ts\)\?/);
-    assert.doesNotMatch(r.stdout, /didn't fail in this run/);
+    assert.match(r.stdout, /override for "exports a CSV" \(acceptance\\export\\csv\.spec\.ts\) matches no case .*A case with a similar name failed: "exports a CSV" \(acceptance\/export\/csv\.spec\.ts\)\./);
+    assert.doesNotMatch(r.stdout, /didn't fail in this run|did you mean|Copy file and test/);
+  });
+  test("several similar cases: every one is named (R17b)", () => {
+    const s = scenario();
+    const A = { ...PAY, test: "Lists payments" };
+    const B = { ...PAY, test: "lists  payments" };
+    writeLibrary(s, { ...notCompared(s), brokeIt: [A, B] });
+    refusedWith(
+      s,
+      draftWith((d) => (d.overrides = [{ ...say(PAY, s.head), test: "LISTS PAYMENTS" }])),
+      /matches no case in the library run at \w{7} exactly\. Cases with similar names failed: "Lists payments" \(acceptance\/payments\/list\.spec\.ts\), "lists {2}payments" \(acceptance\/payments\/list\.spec\.ts\)\. Each may be a different test from the one the owner answered about/,
+    );
+  });
+  test("an entry from an earlier run whose case passes now, while a similarly named test fails: lapsed, no suggestion to move it (R17)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const L1 = s.head;
+    const draft = draftWith((d) => (d.overrides = [say(PAY, L1), say(CSV, L1)]));
+    assert.equal(build(s, { draft }).status, 0);
+    newCommit(s);
+    // "lists payments" passes now; "Lists payments", another test in the same
+    // file, fails.
+    const OTHER = { ...PAY, test: "Lists payments" };
+    writeLibrary(s, { ...notCompared(s), brokeIt: [OTHER, CSV] });
+    const r = refusedWith(
+      s,
+      draft,
+      /the draft's override for "lists payments" \(acceptance\/payments\/list\.spec\.ts\) doesn't apply to the library run at \w{7}: it didn't fail in this run: take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again/,
+    );
+    assert.doesNotMatch(r.stdout, /Lists payments|similar name/);
   });
   test("an override for a case sorted as unreliable or already broken: refused", () => {
     const s = scenario();

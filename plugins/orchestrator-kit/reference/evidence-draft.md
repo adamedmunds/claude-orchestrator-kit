@@ -75,7 +75,7 @@ The draft is an override's only record: nothing is carried over from the `eviden
 The build puts each on its case, which must be a case in `brokeIt` with `base: null` in the library run given with `--library`, with `givenAt` that run's commit or a commit before it. Anything else is refused, the build saying why:
 - the run compared the case and found this ticket broke it: the owner can't override that. Take the entry out and tell the owner what the comparison found;
 - the run sorted it as already broken or unreliable, or it didn't fail (or isn't in the run): take the entry out. If it fails again later and can't be compared, ask the owner again;
-- the entry's file and test match no case exactly, but one differs only in case, spaces or slashes: the build names it. Copy file and test from `library.json`;
+- the entry's file and test match no case exactly. For an entry given at this run's own commit (a fresh typo), the build names every case whose file and test differ only in case, spaces or slashes; each may be a different test from the one the owner answered about, so check with the owner which case their answer was about before changing the entry, and never copy one in on your own. An entry from an earlier run that matches nothing exactly has lapsed: take it out, and ask the owner again if the case fails again;
 - `givenAt` isn't the run's commit or one before it on this ticket's branch (it is on the base, or a rebase or amend has left it behind): the owner's answer was for another run. Take the entry out and ask the owner again; never just change `givenAt`;
 - no `--library` was given.
 
