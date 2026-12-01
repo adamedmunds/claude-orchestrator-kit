@@ -82,11 +82,11 @@
 //
 // Carried over from the evidence.json already there: the owner's word on an
 // item whose id, text and kind are unchanged; pr and pageUrl; reasons for
-// the same flagged change; the owner's override on a library failure that
-// still fails and still couldn't be compared (applyOverrides); and the
-// takenAt of an entry that is the same
+// the same flagged change; and the takenAt of an entry that is the same
 // observation as before (same file, words or request), so a rebuild doesn't
-// pass an old screenshot off as taken at the new commit.
+// pass an old screenshot off as taken at the new commit. The owner's
+// overrides on library failures are never carried over: they come only from
+// the draft (applyOverrides).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -458,57 +458,63 @@ function mergeReasons(changedCases, reasons, previous, notes) {
 
 // Puts the owner's overrides on the library run's failures that couldn't be
 // compared with the base (brokeIt cases with base null), matched by file and
-// test: the draft's `overrides` first, then, for a case the draft doesn't
-// name, the override the evidence.json already there has for it. So an
-// override carries over to a later library run while the case still fails
-// and still can't be compared; then it no longer applies and the build says
-// so. The library file's own overrides are never taken (only the draft and
-// the last evidence hold the owner's word). A draft override for a case
-// this run compared, and found this ticket broke, is refused: the owner
-// can't override that. One for a case that no longer fails, or that the run
-// sorted as already broken or unreliable, is left out with a note.
-function applyOverrides(library, given, previous, problems, notes) {
+// test. The draft's `overrides` is the only source: the orchestrator keeps an
+// entry there while it holds, and takes the owner's word back by removing
+// it. Nothing is carried from the evidence.json already there, and the
+// library file's own overrides are never taken, so nothing comes back on its
+// own. Each draft override must be for a case that fails in this run and
+// wasn't compared, given at the run's commit or one before it (`commitKnown`
+// says whether git knows a commit, `isAncestor(a, b)` whether a is b or
+// before it); anything else is a problem: the orchestrator takes it out and,
+// should the case fail again without a comparison, asks the owner again. An
+// override the last evidence had that this build doesn't apply is noted.
+function applyOverrides(library, given, previous, problems, notes, { commitKnown, isAncestor }) {
   const lists = ["brokeIt", "alreadyBroken", "unreliable"];
   if (!lists.every((k) => Array.isArray(library[k]))) return library;
   const out = Object.fromEntries(lists.map((k) => [k, library[k].map((c) => (isObj(c) ? (({ override, ...rest }) => rest)(c) : c))]));
   const same = (a, b) => isObj(b) && a.file === b.file && a.test === b.test;
   const at = typeof library.commit === "string" ? library.commit.slice(0, 7) : "?";
   const name = (o) => `"${o.test}" (${o.file})`;
-  // Where a case is in this run: "open" (couldn't be compared), "compared"
-  // (this ticket broke it), "alreadyBroken", "unreliable", or null.
+  // Where a case is in this run: "open" (fails, couldn't be compared),
+  // "compared" (this ticket broke it), "alreadyBroken", "unreliable", or null.
   const where = (o) => {
     if (out.brokeIt.some((c) => same(o, c) && c.base !== null)) return "compared";
     if (out.brokeIt.some((c) => same(o, c) && c.base === null)) return "open";
     return lists.slice(1).find((k) => out[k].some((c) => same(o, c))) ?? null;
   };
   const why = {
-    compared: "this run compared it with the base, where it passes, so this ticket broke it",
-    alreadyBroken: "this run found it fails on the base too (already broken), which doesn't hold the PR back",
-    unreliable: "this run found it passes only sometimes (unreliable), which doesn't hold the PR back",
+    compared: "the run compared it with the base, where it passes, and it fails on this branch, so this ticket broke it. The owner can't override that: take it out of the draft's overrides and tell the owner what the comparison found",
+    alreadyBroken: "the run found it fails on the base too (already broken), which doesn't hold the PR back",
+    unreliable: "the run found it passes only sometimes (unreliable), which doesn't hold the PR back",
     null: "it didn't fail in this run",
   };
-  const put = (o, word) => {
-    out.brokeIt = out.brokeIt.map((c) => (same(o, c) && c.base === null ? { ...c, override: word } : c));
-  };
+  const takeOut = "take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again";
+  const applied = [];
   for (const o of given) {
     const w = where(o);
-    if (w === "open") put(o, Object.fromEntries(OVERRIDE_KEYS.map((k) => [k, o[k]])));
-    else if (w === "compared")
+    if (w !== "open") {
+      problems.push(`the draft's override for ${name(o)} doesn't apply to the library run at ${at}: ${why[w]}${w === "compared" ? "" : `: ${takeOut}`}`);
+      continue;
+    }
+    const sha = typeof o.givenAt === "string" ? o.givenAt.slice(0, 7) : "?";
+    if (!commitKnown(o.givenAt) || typeof library.commit !== "string" || !isAncestor(o.givenAt, library.commit)) {
       problems.push(
-        `the draft's override for ${name(o)} can't apply: the library run at ${at} compared it with the base, where it passes, and it fails on this branch, so this ticket broke it. The owner can't override that: take it out of the draft's overrides and tell the owner`,
+        `the draft's override for ${name(o)} was given at ${sha}, which isn't the library run's commit (${at}) or a commit before it: givenAt is the commit of the library run the owner was shown (its commit in library.json)`,
       );
-    else notes.push(`the draft's override for ${name(o)} isn't applied: ${why[w]} (the library run at ${at})`);
+      continue;
+    }
+    const word = Object.fromEntries(OVERRIDE_KEYS.map((k) => [k, o[k]]));
+    out.brokeIt = out.brokeIt.map((c) => (same(o, c) && c.base === null ? { ...c, override: word } : c));
+    applied.push(o);
   }
-  const before = Array.isArray(previous?.brokeIt)
-    ? previous.brokeIt.filter((c) => isObj(c) && c.base === null && isObj(c.override) && !overrideErrors(c.override, "override").length)
-    : [];
-  for (const c of before) {
-    if (given.some((o) => same(o, c))) continue;
-    const w = where(c);
-    if (w === "open") {
-      if (!out.brokeIt.some((x) => same(c, x) && x.override)) put(c, c.override);
-    } else notes.push(`the owner's override for ${name(c)}, given at ${String(c.override.givenAt).slice(0, 7)}, no longer applies: ${why[w]} (the library run at ${at})`);
-  }
+  // What the last evidence had and this build doesn't: said, so it's seen.
+  for (const c of Array.isArray(previous?.brokeIt) ? previous.brokeIt : [])
+    if (isObj(c) && isObj(c.override) && !applied.some((o) => same(o, c)))
+      notes.push(
+        `the owner's override for ${name(c)}, given at ${String(c.override.givenAt).slice(0, 7)}, in the evidence.json already there, isn't applied now: ${
+          given.some((o) => same(o, c)) ? "the draft's entry for it doesn't apply (above)" : "the draft's overrides don't have it"
+        }`,
+      );
   return { ...library, ...out };
 }
 
@@ -805,8 +811,13 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   // builds on (the library needn't re-run for every commit).
   let library = section("library");
   const overrides = Array.isArray(draft.overrides) ? draft.overrides.filter(isObj) : [];
-  if (library) library = applyOverrides(library, overrides, prev?.library, problems, notes);
-  else if (overrides.length) notes.push("the draft has overrides, but no library file was given: they aren't applied");
+  if (library)
+    library = applyOverrides(library, overrides, prev?.library, problems, notes, {
+      commitKnown: (sha) => typeof sha === "string" && /^[0-9a-f]{40,64}$/.test(sha) && git(["cat-file", "-e", `${sha}^{commit}`], worktree).ok,
+      isAncestor: (a, b) => git(["merge-base", "--is-ancestor", a, b], worktree).ok,
+    });
+  else if (overrides.length)
+    problems.push("the draft has overrides, but no library file was given: an override is checked against the library run it was given for, so give --library");
   if (commit && typeof library?.commit === "string") {
     const sha = library.commit.slice(0, 7);
     if (!git(["merge-base", "--is-ancestor", library.commit, "HEAD"], worktree).ok)

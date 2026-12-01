@@ -191,6 +191,8 @@ describe("gh pr create", () => {
   const WORD = { note: "Another team's page.", givenAt: TIP, givenOn: "2026-11-30T14:05:09Z" };
   const withBroke = (...cases) =>
     evidence((d) => {
+      // A run with a failure that couldn't be compared compared nothing.
+      if (cases.some((c) => c.base === null)) d.library.baseCommit = null;
       d.library.failed += cases.length;
       d.library.total += cases.length;
       d.library.brokeIt.push(...cases);
@@ -209,8 +211,16 @@ describe("gh pr create", () => {
   });
   test("a compared failure: blocked even when every other is overridden; an override on it makes the file invalid", () => {
     const broke = { file: "acceptance/x/y.spec.ts", test: "adds a thing", branch: { passed: 0, runs: 3 }, base: { passed: 3, runs: 3 }, fixTicket: null };
-    withBroke(notCompared("lists payments", WORD), broke);
+    withBroke(broke);
     assert.match(judge(CREATE).reason, /this ticket broke "adds a thing"/);
+    // Mixed by hand with overridden un-compared ones: a run that compared
+    // has none, so the file is invalid and still blocks.
+    evidence((d) => {
+      d.library.failed += 2;
+      d.library.total += 2;
+      d.library.brokeIt.push(notCompared("lists payments", WORD), broke);
+    });
+    assert.match(judge(CREATE).reason, /isn't valid .*brokeIt\[0\]\.base: is null, but this run compared against the base/);
     withBroke({ ...broke, override: WORD });
     assert.match(judge(CREATE).reason, /isn't valid .*brokeIt\[0\]\.override: a failure that was compared with the base can't be overridden/);
   });

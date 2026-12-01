@@ -525,9 +525,11 @@ describe("the owner's override", () => {
     ...(override ? { override } : {}),
   });
   const compared = { file: "acceptance/a.spec.ts", test: "adds a thing", branch: { passed: 0, runs: 3 }, base: { passed: 3, runs: 3 }, fixTicket: null };
-  // The full example's library with these failures added to brokeIt.
+  // The full example's library with these failures added to brokeIt. A run
+  // with one that couldn't be compared compared nothing (baseCommit null).
   const withBroke = (...cases) =>
     full((d) => {
+      if (cases.some((c) => c.base === null)) d.library.baseCommit = null;
       d.library.brokeIt.push(...cases);
       d.library.failed += cases.length;
       d.library.total += cases.length;
@@ -568,10 +570,25 @@ describe("the owner's override", () => {
     assert.deepEqual(prReadiness(withBroke(notCompared("lists payments", WORD), notCompared("exports a CSV")), HEAD), [
       '"exports a CSV" (acceptance/x/exports-a-CSV.spec.ts) fails on this branch and couldn\'t be compared with main, so it counts as broken by this ticket; only the owner can say it isn\'t this ticket\'s',
     ]));
-  test("a failure that was compared still holds it back when every other is overridden", () =>
-    assert.deepEqual(prReadiness(withBroke(notCompared("lists payments", WORD), compared), HEAD), [
-      'this ticket broke "adds a thing" (acceptance/a.spec.ts): it passes on main and fails on this branch',
-    ]));
+  test("a failure that was compared still holds it back when every other is overridden", () => {
+    // A real run never mixes them: one that compared has no un-compared
+    // case (below). Hand-mixed, the file is invalid, so still not ready.
+    const mixed = withBroke(notCompared("lists payments", WORD), compared);
+    mixed.library.baseCommit = OTHER;
+    const r = prReadiness(mixed, HEAD);
+    assert.equal(r.length, 1);
+    assert.match(r[0], /isn't valid .*library\.brokeIt\[0\]\.base: is null, but this run compared against the base/);
+    assert.deepEqual(prReadiness(withBroke(compared), HEAD), ['this ticket broke "adds a thing" (acceptance/a.spec.ts): it passes on main and fails on this branch']);
+  });
+  test("a run that compared against the base (baseCommit set) can't hold a failure that wasn't compared", () => {
+    const d = withBroke(notCompared("lists payments", WORD), notCompared("exports a CSV"));
+    d.library.baseCommit = OTHER;
+    const errors = validateEvidence(d);
+    assert.deepEqual(errors, [
+      'library.brokeIt[0].base: is null, but this run compared against the base (baseCommit "bbbbbbb"), so every failure it sorted was re-run there',
+      'library.brokeIt[1].base: is null, but this run compared against the base (baseCommit "bbbbbbb"), so every failure it sorted was re-run there',
+    ]);
+  });
   test("the gates' form quotes the case's text", () =>
     assert.match(prReadiness(withBroke(notCompared("lists payments")), HEAD, { quote: true })[0], /^"lists payments" \("acceptance\/x\/lists-payments\.spec\.ts"\) fails on this branch and couldn't be compared with "main"/));
 });

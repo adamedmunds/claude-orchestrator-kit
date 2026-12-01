@@ -66,16 +66,16 @@ A `screenshot` or `file` must already be at `path` in the evidence folder, or ha
 
 When `classify-library` can't compare against the base (the ticket holds the migration slot, there's no base app, or it can't tell the base app from the branch's), every failure outside the ticket's own cases goes in the library's `brokeIt` with `base: null`, and holds the PR back. Only the owner can say such a failure isn't this ticket's. The orchestrator shows them each one and why it couldn't be compared, and records their answer here only when they say so, in their words:
 
-`{ "file": "acceptance/payments/list.spec.ts", "test": "lists payments", "note": "The payments list is the payments team's; it broke in their release on Friday.", "givenAt": "<full SHA the library ran at>", "givenOn": "2026-11-30T14:05:09Z" }`
+`{ "file": "acceptance/payments/list.spec.ts", "test": "lists payments", "note": "The payments list is the payments team's; it broke in their release on Friday.", "givenAt": "<the commit in the library.json they were shown>", "givenOn": "2026-11-30T14:05:09Z" }`
 
 `file` and `test` are copied from the case in `library.json`. `note`, `givenAt` and `givenOn` are as the format's `override`: what the owner said, the commit of the library run they were shown, and when they said it. Each case once. Never write one the owner didn't give.
 
-The build puts each on its case:
-- a case in `brokeIt` with `base: null` gets it as its `override`;
-- a case the run compared, and found this ticket broke, can't be overridden: the build refuses, saying so. Take the override out and tell the owner;
-- a case the run sorted as already broken or unreliable, or that didn't fail, needs none: it is left out, with a note.
+The draft is an override's only record: nothing is carried over from the `evidence.json` already there, and the library file's own `override`s are never taken. Keep the entry while it holds. To take it back, remove it and build (or re-verify) again; the build notes an override the last `evidence.json` had that it no longer applies.
 
-An override the `evidence.json` already there has, for a case the draft doesn't name, carries over the same way while the case still fails and still couldn't be compared; otherwise it is dropped, with a note. The library file's own `override`s are never taken.
+The build puts each on its case, which must be a case in `brokeIt` with `base: null` in the library run given with `--library`, with `givenAt` that run's commit or a commit before it. Anything else is refused, the build saying why:
+- the run compared the case and found this ticket broke it: the owner can't override that. Take the entry out and tell the owner what the comparison found;
+- the run sorted it as already broken or unreliable, or it didn't fail (or isn't in the run): take the entry out. If it fails again later and can't be compared, ask the owner again;
+- `givenAt` isn't the run's commit or one before it, or no `--library` was given.
 
 ## Building
 
@@ -122,7 +122,7 @@ The build refuses, writing nothing and listing every problem, when:
 - a step names an item id the draft doesn't have;
 - a `web` or `api` item is `PASS` with no step named after it (and, for `web`, no `manual` entry);
 - the draft has a key the draft format doesn't, or misses a required one;
-- an override is for a case the library run compared, and found this ticket broke, or misses its note, commit or time;
+- an override isn't for a case that fails in the library run and couldn't be compared, was given at a commit that isn't the run's or before it, misses its note, commit or time, or comes without `--library`;
 - a file to copy in isn't there, is a link, has the wrong type, or (a video) isn't inside the results folder;
 - the finished file wouldn't pass `orchestrator-kit-evidence check` (a `PASS` on a failed step, a `unit` item's `PASS` without a `test` entry, ...).
 
