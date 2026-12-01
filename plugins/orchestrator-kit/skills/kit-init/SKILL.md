@@ -35,4 +35,23 @@ Set up the repo the session is in for the orchestrator kit. The kit's commands a
 
 7. **Run the doctor**: `orchestrator-kit-doctor`. Report its PASS / WARN / FAIL lines as they are, then the manual steps left for the owner from step 2 (test account env vars in the OS, the linter ignore for `.claude/worktrees/**`, `.dockerignore`). If machine setup is missing, suggest `/kit-machine-setup`.
 
-   Say what must be committed for the chosen mode: in both modes `scripts/verify.mjs`, the `package.json` changes (the npm scripts and `@playwright/test`), the verification guide (`.claude/skills/verify-app/`) and `acceptance/`, to the base branch and pushed, because ticket worktrees are made from `origin/<base>` and have no verify until then (the doctor's "Verify on base branch", "Verification guide on base branch" and "Acceptance library on base branch" checks fail until it's done). In whole-repo mode, also the config, the project file, `.gitignore` and `.claude/settings.json`, with `git add -f` for any the script says `.gitignore` hides. Don't commit unless the user asks.
+   Then say what must be committed for the chosen mode, to the base branch and pushed: in both modes `scripts/verify.mjs` (if the script wrote it), `package.json` and its lock file (the npm scripts and `@playwright/test`), the verification guide (`.claude/skills/verify-app/`) and `acceptance/`. In whole-repo mode, also the config, the project file, `.gitignore` and `.claude/settings.json`. Ticket worktrees are made from `origin/<base>`, so they have no verify until then (the doctor's "Verify on base branch", "Verification guide on base branch" and "Acceptance library on base branch" checks fail until it's done).
+
+   **You can't commit it to the base branch:** now that the kit config exists, the kit's command guard blocks your commits to a protected branch. Ask the owner which of these they want:
+   - **The owner commits and pushes it.** Give them the exact lines to run in their own terminal, with this repo's paths: the base branch, the lock file's real name, and each path the script said git ignores moved from the first `git add` line to the `git add -f` line (leave that line out if it named none). Just for me:
+     ```
+     git add scripts/verify.mjs package.json package-lock.json .claude/skills/verify-app acceptance
+     git add -f <each path the script said git ignores>
+     git commit -m "Set up the orchestrator kit"
+     git push origin <base>
+     ```
+     Whole repo: the same, with `.claude/orchestrator-kit.json .claude/orchestrator-kit/project.md .gitignore .claude/settings.json` added to the first `git add` line.
+   - **You commit it on a branch**, only on the owner's yes: for a base branch that only takes changes through a PR, or when they'd rather review it first. The guard allows commits and pushes on a branch that isn't protected:
+     ```
+     git switch -c chore/kit-setup
+     git add <the same paths as above>
+     git add -f <each path the script said git ignores>
+     git commit -m "Set up the orchestrator kit"
+     git push -u origin chore/kit-setup
+     ```
+     The owner opens the PR and merges it. The main checkout stays on `chore/kit-setup` until then; after the merge they run `git switch <base>` and `git pull`.
