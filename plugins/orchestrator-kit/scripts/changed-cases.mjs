@@ -16,9 +16,11 @@
 //                 shape), step-removed, case-removed, case-renamed
 //   maintenance   changes of a safe shape only (actions, locators,
 //                 navigation, waits), one entry per test
-// A new spec file, test or step isn't flagged: it is new agreed behaviour
-// (unless it is switched off). A file it can't read is flagged whole rather
-// than guessed at.
+// A new spec file, test or step isn't flagged: it is new agreed behaviour,
+// unless it is switched off or switches checks off (a skip, or a return that
+// can skip a check: one with statements after it in its function, or a
+// conditional one; a return that ends its function skips nothing). A file
+// it can't read is flagged whole rather than guessed at.
 //
 // Other files in acceptance/ (not .results/): any change to the kit's
 // helper (_kit/) or the Playwright config (playwright.config.*), added

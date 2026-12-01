@@ -389,6 +389,109 @@ for (const amount of AMOUNTS) {
   });
 });
 
+// A return switches checks off only when it can skip one: when more
+// statements follow it in its function, or when it's conditional. One that
+// ends its function skips nothing. The same rule in a new file, a new test
+// and a changed one.
+describe("a return is flagged only when it can skip a check", () => {
+  const HELPERS = `import { test, expect, ac } from "../_kit/ac";
+import type { Page } from "@playwright/test";
+
+// Counts full page loads of the main frame.
+function countLoads(page: Page) {
+  const loads = { count: 0 };
+  page.on("load", () => loads.count++);
+  return loads;
+}
+
+async function total(page: Page): Promise<string | null> {
+  const t = await page.getByText(/^Total/).textContent();
+  return t;
+}
+`;
+  const BODY = `
+test("refund total", async ({ page }) => {
+  const loads = countLoads(page);
+  await ac(page, "AC 1: total shown", async () => {
+    await expect(page.getByText("Total refunded: 0.00")).toBeVisible();
+    return;
+  });
+  expect(loads.count).toBe(0);
+});
+`;
+  const BASE = HELPERS + BODY;
+  const edit = (...edits) => {
+    let text = BASE;
+    for (const [from, to] of edits) {
+      assert.ok(text.includes(from), `no ${from}`);
+      text = text.replace(from, to);
+    }
+    return text;
+  };
+  const shown = (r) => r.flagged.map((f) => [f.test, f.change, f.old, f.new]);
+  const asNew = (text) => shown(compareSpecs(null, text, { file: FILE }));
+  const asChanged = (text) => shown(compareSpecs(BASE, text, { file: FILE }));
+  const T = "refund total";
+  const EXPECT = '    await expect(page.getByText("Total refunded: 0.00")).toBeVisible();\n';
+  const LAST = "  expect(loads.count).toBe(0);\n";
+
+  test("a helper's last return, a step's last return: not flagged in a new file (the end-to-end case)", () => assert.deepEqual(asNew(BASE), []));
+  test("a return as the last statement of a test body: not flagged, new file or changed", () => {
+    const text = edit([LAST, `${LAST}  return;\n`]);
+    assert.deepEqual(asNew(text), []);
+    assert.deepEqual(compareSpecs(BASE, text, { file: FILE }), { flagged: [], maintenance: [{ file: FILE, test: T, summary: "1 statement changed outside assertions (actions, locators, navigation or waits)" }] });
+  });
+  test("an early return before an expect in a test: flagged, new file or changed", () => {
+    const text = edit(["  const loads = countLoads(page);\n", "  const loads = countLoads(page);\n  return;\n"]);
+    assert.deepEqual(asNew(text), [[T, "assertion-changed", null, "return;"]]);
+    assert.deepEqual(asChanged(text), [[T, "assertion-changed", null, "return;"]]);
+  });
+  test("an early return before an expect in a step: flagged, new file or changed", () => {
+    const text = edit([EXPECT, `    return;\n${EXPECT}`]);
+    assert.deepEqual(asNew(text), [[T, "assertion-changed", null, "return;"]]);
+    assert.deepEqual(asChanged(text)[0], [T, "assertion-changed", null, "return;"]);
+  });
+  test("an early return in a helper: flagged, new file or changed, with or without a return type", () => {
+    const early = edit(["  const loads = { count: 0 };\n", "  const loads = { count: 0 };\n  return loads;\n"]);
+    assert.deepEqual(asNew(early), [[null, "assertion-changed", null, "return loads;"]]);
+    assert.deepEqual(asChanged(early), [[null, "assertion-changed", null, "return loads;"]]);
+    const typed = edit(["  const t = await page", "  return null;\n  const t = await page"]);
+    assert.deepEqual(asNew(typed), [[null, "assertion-changed", null, "return null;"]]);
+    assert.deepEqual(asChanged(typed), [[null, "assertion-changed", null, "return null;"]]);
+  });
+  test("a helper holding assertions, returning early: flagged in a new file", () =>
+    assert.deepEqual(asNew(`${BASE}\nasync function seesTotal(page: Page, ok: boolean) {\n  if (!ok) return;\n  await expect(page.getByText("Total")).toBeVisible();\n}\n`), [
+      [null, "assertion-changed", null, "if (!ok) return;"],
+    ]));
+  test("if (x) return; before an assertion: flagged, new file or changed; in braces too", () => {
+    for (const [ret, text] of [
+      ["if (loads.count) return;", "  if (loads.count) return;\n"],
+      ["return;", "  if (loads.count) {\n    return;\n  }\n"],
+    ]) {
+      const t = edit([LAST, text + LAST]);
+      assert.deepEqual(asNew(t), [[T, "assertion-changed", null, ret]], text);
+      assert.deepEqual(asChanged(t).at(-1), [T, "assertion-changed", null, ret], text);
+    }
+  });
+  test("a return in a loop's body, a switch case, or outside any function: flagged even when last", () => {
+    assert.deepEqual(asNew(edit([LAST, `${LAST}  for (const n of [1, 2]) {\n    expect(n).toBeGreaterThan(0);\n    return;\n  }\n`])).map((f) => f[3]), ["return;"]);
+    assert.deepEqual(asNew(edit([LAST, `${LAST}  switch (loads.count) {\n    case 1: return;\n  }\n`])).map((f) => f[3]), ["case 1: return;"]);
+    assert.deepEqual(asNew(`${BASE}return;\n`).map((f) => f[3]), ["return;"]);
+  });
+  test("a return that ends an assertion statement early, or an expect on the line after a bare return: flagged", () => {
+    assert.deepEqual(asNew(edit([EXPECT, `    return expect(page.getByText("x")).toBeVisible();\n${EXPECT}`])).map((f) => f[3]), ['return expect(page.getByText("x")).toBeVisible();']);
+    // A line break after return ends it, so the expect below never runs.
+    assert.deepEqual(asNew(edit([LAST, `  return\n${LAST}`])).map((f) => f[3]), ["return"]);
+  });
+  test("a step's last return that statements are added after: flagged in a changed file, though its text is the same", () =>
+    assert.deepEqual(asChanged(edit(["    return;\n", '    return;\n    await expect(page.getByText("Refund issued")).toBeVisible();\n'])), [[T, "assertion-changed", null, "return;"]]));
+  test("a new test in a changed file follows the same rule", () => {
+    const added = (body) => compareSpecs(BASE, `${BASE}\ntest("later", async ({ page }) => {\n${body}});\n`, { file: FILE }).flagged.map((f) => [f.test, f.new]);
+    assert.deepEqual(added('  await expect(page.getByText("x")).toBeVisible();\n  return;\n'), []);
+    assert.deepEqual(added('  return;\n  await expect(page.getByText("x")).toBeVisible();\n'), [["later", "return;"]]);
+  });
+});
+
 // Maintenance only when the code can see the whole statement is harmless:
 // arguments, const values, where a locator's name goes.
 describe("a safe shape with something it can't vouch for inside is flagged", () => {
