@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
+import { check } from "../plugins/orchestrator-kit/hooks/command-rules.mjs";
 import { DEFAULTS, loadConfig } from "../plugins/orchestrator-kit/hooks/config.mjs";
 import {
   addScripts,
@@ -1020,5 +1021,55 @@ describe("kit-init: proofPages", () => {
       assert.match(r.stderr, /--proof-pages must be local or publish|--guide-only takes only --dry-run/);
     }
     assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+  });
+});
+
+// Step 7 of the kit-init skill: who commits the setup. Once the kit config
+// exists, the command guard stops the agent committing to a protected
+// branch, so the owner commits it, or the agent does on chore/kit-setup.
+describe("kit-init skill: committing the setup", () => {
+  const skill = fs.readFileSync(path.join(plugin, "skills", "kit-init", "SKILL.md"), "utf8");
+  const step7 = skill.slice(skill.indexOf("7. **Run the doctor**"));
+  const blocks = [...step7.matchAll(/^ {5}```\r?\n([\s\S]*?)^ {5}```$/gm)].map((m) => m[1].split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  // The skill's lines with this repo's paths in place of the placeholders.
+  const fill = (line) =>
+    line
+      .replace("<the same paths as above>", "scripts/verify.mjs package.json acceptance")
+      .replace("<each path the script said git ignores>", ".claude/skills/verify-app")
+      .replace("<base>", "main");
+  test("says the guard blocks the agent's commits to the base branch, and gives the owner's lines for each mode", () => {
+    assert.ok(step7.includes("**You can't commit it to the base branch:** now that the kit config exists, the kit's command guard blocks your commits to a protected branch."));
+    assert.equal(blocks.length, 2, "an owner block and a branch block");
+    assert.deepEqual(blocks[0], [
+      "git add scripts/verify.mjs package.json package-lock.json .claude/skills/verify-app acceptance",
+      "git add -f <each path the script said git ignores>",
+      'git commit -m "Set up the orchestrator kit"',
+      "git push origin <base>",
+    ]);
+    assert.ok(step7.includes("Whole repo: the same, with `.claude/orchestrator-kit.json .claude/orchestrator-kit/project.md .gitignore .claude/settings.json` added to the first `git add` line."));
+    assert.ok(step7.includes("the lock file's real name, and each path the script said git ignores moved from the first `git add` line to the `git add -f` line"));
+    assert.ok(step7.includes("Leave out any path that doesn't exist, such as the lock file when the owner skipped the Playwright install: one missing path makes `git add` add nothing."));
+    assert.doesNotMatch(step7, /Don't commit unless the user asks/);
+  });
+  test("the agent commits only on the owner's yes, on chore/kit-setup; the owner opens and merges the PR", () => {
+    assert.ok(step7.includes("**You commit it on a branch**, only on the owner's yes"));
+    assert.deepEqual(blocks[1][0], "git switch -c chore/kit-setup");
+    assert.deepEqual(blocks[1].at(-1), "git push -u origin chore/kit-setup");
+    assert.ok(step7.includes("The owner opens the PR and merges it."));
+  });
+  // The guard itself: on main with main protected, the owner's commit and
+  // push are denied to the agent, and the branch lines are allowed.
+  test("the command guard agrees: the owner's lines are denied to the agent on main, the branch lines aren't", () => {
+    const dir = path.join(tmp, `r${n++}`);
+    fs.mkdirSync(dir);
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "commit", "-q", "--allow-empty", "-m", "init");
+    const config = { ...DEFAULTS, protectedBranches: ["main"] };
+    const guard = (line) => check(fill(line), dir, false, config);
+    assert.match(guard(blocks[0][2])?.reason ?? "", /^That would commit to main\./);
+    assert.match(guard(blocks[0][3])?.reason ?? "", /^Never push to main\./);
+    assert.equal(guard(blocks[1].join(" && ")), null);
+    git(dir, "switch", "-q", "-c", "chore/kit-setup");
+    for (const line of blocks[1]) assert.equal(guard(line), null, line);
   });
 });
