@@ -173,7 +173,8 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(apps, /Give the facts and leave the call to them: don't suggest an answer/);
     assert.doesNotMatch(apps, /with your view of each/);
     assert.match(apps, /The draft's entry is the override's only record: keep it there while it holds\. To take one back \(the owner changes their mind\), remove its entry from the draft and re-verify/);
-    assert.match(apps, /If the case fails again later without a comparison, ask the owner again: a lapsed override is never brought back without them/);
+    assert.match(apps, /or the run the owner was shown is no longer on the branch \(a rebase or amend since\), the build refuses until you take the entry out of the draft/);
+    assert.match(apps, /If the case still fails, or fails again later, without a comparison, ask the owner again: a lapsed override is never brought back without them, and never by changing an entry's `givenAt`/);
     assert.match(section(orch, "Re-verifying"), /\*\*The owner's overrides\*\* in force/);
     assert.match(verifier, /If the build refuses because of one of them, don't edit it: report the build's message to the orchestrator/);
     assert.match(apps, /Never change unrelated checks or code on the ticket's branch to get past it/);

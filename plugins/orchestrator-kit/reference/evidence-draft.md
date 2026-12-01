@@ -75,7 +75,11 @@ The draft is an override's only record: nothing is carried over from the `eviden
 The build puts each on its case, which must be a case in `brokeIt` with `base: null` in the library run given with `--library`, with `givenAt` that run's commit or a commit before it. Anything else is refused, the build saying why:
 - the run compared the case and found this ticket broke it: the owner can't override that. Take the entry out and tell the owner what the comparison found;
 - the run sorted it as already broken or unreliable, or it didn't fail (or isn't in the run): take the entry out. If it fails again later and can't be compared, ask the owner again;
-- `givenAt` isn't the run's commit or one before it, or no `--library` was given.
+- the entry's file and test match no case exactly, but one differs only in case, spaces or slashes: the build names it. Copy file and test from `library.json`;
+- `givenAt` isn't the run's commit or one before it on this ticket's branch (it is on the base, or a rebase or amend has left it behind): the owner's answer was for another run. Take the entry out and ask the owner again; never just change `givenAt`;
+- no `--library` was given.
+
+An override lapses only through a build: if the build is refused, the entry stays in the draft until the orchestrator acts on the refusal.
 
 ## Building
 
@@ -122,7 +126,7 @@ The build refuses, writing nothing and listing every problem, when:
 - a step names an item id the draft doesn't have;
 - a `web` or `api` item is `PASS` with no step named after it (and, for `web`, no `manual` entry);
 - the draft has a key the draft format doesn't, or misses a required one;
-- an override isn't for a case that fails in the library run and couldn't be compared, was given at a commit that isn't the run's or before it, misses its note, commit or time, or comes without `--library`;
+- an override isn't for a case that fails in the library run and couldn't be compared, was given at a commit that isn't the run's or before it on this ticket's branch, misses its note, commit or time, or comes without `--library`;
 - a file to copy in isn't there, is a link, has the wrong type, or (a video) isn't inside the results folder;
 - the finished file wouldn't pass `orchestrator-kit-evidence check` (a `PASS` on a failed step, a `unit` item's `PASS` without a `test` entry, ...).
 
