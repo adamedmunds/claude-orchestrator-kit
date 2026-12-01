@@ -168,14 +168,15 @@ export function libraryWords(data) {
     };
   const broke = lib.brokeIt.filter((c) => c.base !== null);
   const notCompared = lib.brokeIt.filter((c) => c.base === null);
-  const rows = [
-    { key: "broke", title: `Passes on ${data.base}, fails on this branch: this change broke it`, cases: broke },
-    ...(notCompared.length
-      ? [{ key: "not-compared", title: `Fails on this branch, couldn't compare with ${data.base}: counts as broken by this change unless the owner says it isn't`, cases: notCompared }]
-      : []),
-    { key: "already", title: `Fails on ${data.base} too: broken before this change`, cases: lib.alreadyBroken },
-    { key: "unreliable", title: "Passes only sometimes: set aside as unreliable", cases: lib.unreliable },
-  ];
+  // A run that couldn't compare sorted nothing (a valid file never mixes
+  // the two), so it has only that row: no counts that read as measured.
+  const rows = notCompared.length
+    ? [{ key: "not-compared", title: `Fails on this branch, couldn't compare with ${data.base}: counts as broken by this change unless the owner says it isn't`, cases: notCompared }]
+    : [
+        { key: "broke", title: `Passes on ${data.base}, fails on this branch: this change broke it`, cases: broke },
+        { key: "already", title: `Fails on ${data.base} too: broken before this change`, cases: lib.alreadyBroken },
+        { key: "unreliable", title: "Passes only sometimes: set aside as unreliable", cases: lib.unreliable },
+      ];
   const skipped = lib.total - lib.passed - lib.failed;
   return {
     summary: `${plural(lib.total, "saved check")} ran at ${short(lib.commit)}: ${lib.passed} passed, ${lib.failed} failed${skipped ? `, ${skipped} skipped` : ""}.`,
@@ -187,12 +188,13 @@ export function libraryWords(data) {
   };
 }
 
-// When and where the owner overrode a failure that couldn't be compared, in
-// words: "given at 3f9c2a7, 30 Nov 2026, 14:05 UTC", and, when that isn't the
-// commit the library ran at, that it carried over from an earlier run.
+// When the owner overrode a failure that couldn't be compared, in words:
+// "given at 1111111, 29 Nov 2026, 09:00 UTC, for the run at 3f9c2a7". Only
+// what the build checked: the commit they were shown (the run's, or one
+// before it), when they said it, and the run it is on now.
 export function overrideWhen(c, lib) {
   const o = c.override;
-  return `given at ${short(o.givenAt)}, ${when(o.givenOn)}${o.givenAt !== lib.commit ? `, for a run at an earlier commit; it still fails and still couldn't be compared at ${short(lib.commit)}` : ""}`;
+  return `given at ${short(o.givenAt)}, ${when(o.givenOn)}, for the run at ${short(lib.commit)}`;
 }
 
 // "30 Nov 2026, 14:05 UTC" from an ISO time.

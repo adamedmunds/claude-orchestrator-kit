@@ -187,28 +187,37 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
     const keep = new Set([...risks].sort((a, b) => b.confidence - a.confidence || a.i - b.i).slice(0, 3).map((r) => r.i));
     risks = risks.filter((r) => keep.has(r.i));
   }
+  // The library line, in Markdown pieces joined by spaces: plain text through
+  // mdText, the owner's words in a code span, so nothing in them can pass for
+  // the line's own wording.
   const lw = libraryWords(data);
-  let lib = lw.summary;
+  const lib = [mdText(lw.summary)];
   if (data.library) {
     const l = data.library;
     const nc = lw.notCompared;
-    lib += ` This change broke ${lw.broke.length || "none"}${nc.length ? ` of those compared with ${data.base}` : ""}; ${l.alreadyBroken.length} ${l.alreadyBroken.length === 1 ? "was" : "were"} broken before it; ${l.unreliable.length} ${l.unreliable.length === 1 ? "passes" : "pass"} only sometimes.`;
-    // Failures that couldn't be compared, each override with the owner's
-    // words: never folded away.
-    if (nc.length) {
-      lib += ` Couldn't compare with ${data.base}: ${nc.length} ${nc.length === 1 ? "fails" : "fail"} on this branch.`;
-      for (const c of nc.filter((x) => x.override)) lib += ` Owner: not this ticket, for "${c.test}" (${c.file}): "${oneLine(c.override.note)}" (${overrideWhen(c, l)}).`;
+    // Nothing compared, nothing sorted: no counts that read as measured.
+    if (!nc.length)
+      lib.push(
+        mdText(
+          `This change broke ${lw.broke.length || "none"}; ${l.alreadyBroken.length} ${l.alreadyBroken.length === 1 ? "was" : "were"} broken before it; ${l.unreliable.length} ${l.unreliable.length === 1 ? "passes" : "pass"} only sometimes.`,
+        ),
+      );
+    else {
+      // Each override with the owner's words: never folded away.
+      lib.push(mdText(`Couldn't compare with ${data.base}, so none of the failures could be sorted: ${nc.length} ${nc.length === 1 ? "fails" : "fail"} on this branch.`));
+      for (const c of nc.filter((x) => x.override))
+        lib.push(`${mdText(`Owner: not this ticket, for "${c.test}" (${c.file}), in their words:`)} ${inlineCode(c.override.note)} ${mdText(`(${overrideWhen(c, l)}).`)}`);
       const waiting = nc.filter((x) => !x.override).length;
-      if (waiting) lib += ` ${waiting} still ${waiting === 1 ? "counts" : "count"} as broken by this change.`;
+      if (waiting) lib.push(mdText(`${waiting} still ${waiting === 1 ? "counts" : "count"} as broken by this change.`));
     }
-    if (lw.stale) lib += ` ${lw.stale}`;
+    if (lw.stale) lib.push(mdText(lw.stale));
   }
-  lib += ` ${lw.setAside}`;
+  lib.push(mdText(lw.setAside));
   add([
     "## Risk",
     ...risks.map((r) => `- ${mdText(r.risk)} (${confidenceWords(r.confidence)})`),
     ...(dropped ? [`- ${plural(dropped, "more risk")} with lower confidence, listed on the proof page.`] : []),
-    `- ${mdText(lib)}`,
+    `- ${lib.join(" ")}`,
   ]);
 
   // Verification: one line per item. Only plain passes (checked at this

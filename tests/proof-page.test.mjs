@@ -207,14 +207,16 @@ describe("risk", () => {
   });
   test("failures that couldn't be compared have their own row, each override marked with the owner's words, commit and time", () => {
     const s = visible(sectionOf(render(notCompared()), "risk"));
-    assert.match(s, /Passes on main, fails on this branch: this change broke it: 0 /);
     assert.match(
       s,
-      /Fails on this branch, couldn't compare with main: counts as broken by this change unless the owner says it isn't: 2 "lists payments" acceptance\/payments\/list\.spec\.ts passed 0 of 3 on this branch Owner: not this ticket\. The payments list is the payments team's; it broke in their release on Friday\. \(given at 3f9c2a7, 30 Nov 2026, 14:05 UTC\) "exports a CSV"/,
+      /Fails on this branch, couldn't compare with main: counts as broken by this change unless the owner says it isn't: 2 "lists payments" acceptance\/payments\/list\.spec\.ts passed 0 of 3 on this branch Owner: not this ticket\. The payments list is the payments team's; it broke in their release on Friday\. \(given at 3f9c2a7, 30 Nov 2026, 14:05 UTC, for the run at 3f9c2a7\) "exports a CSV"/,
     );
-    // The one carried from an earlier run says so.
-    assert.match(s, /Owner: not this ticket\. Export is being rewritten in ABC-140\. \(given at 1111111, 29 Nov 2026, 09:00 UTC, for a run at an earlier commit; it still fails and still couldn't be compared at 3f9c2a7\)/);
+    // Given for an earlier run: both commits, and nothing the build didn't check.
+    assert.match(s, /Owner: not this ticket\. Export is being rewritten in ABC-140\. \(given at 1111111, 29 Nov 2026, 09:00 UTC, for the run at 3f9c2a7\)/);
+    assert.doesNotMatch(s, /still fails/);
     assert.doesNotMatch(s, /lists payments.{0,80}on main/, "an un-compared case never reads as compared");
+    // Nothing was compared: no rows with counts that read as measured.
+    assert.doesNotMatch(s, /this change broke it|broken before this change|Passes only sometimes/);
     // No row for it when there's nothing in it.
     assert.doesNotMatch(visible(render(full())), /couldn't compare/);
   });
