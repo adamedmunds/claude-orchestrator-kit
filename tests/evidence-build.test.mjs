@@ -442,6 +442,22 @@ describe("the owner's overrides", () => {
     assert.match(ready.stdout, /- "exports a CSV" \(acceptance\/export\/csv\.spec\.ts\) fails on this branch and couldn't be compared with main/);
     assert.doesNotMatch(ready.stdout, /lists payments/);
   });
+  test("an override is for one case, by file and test: another test in the same file, or the same test name in another file, isn't covered", () => {
+    const s = scenario();
+    const sameFile = { ...PAY, test: "lists refunds" };
+    const sameName = { ...PAY, file: "acceptance/payments/archive.spec.ts" };
+    writeLibrary(s, { ...notCompared(s), passed: 2, failed: 4, brokeIt: [PAY, sameFile, sameName, CSV] });
+    assert.equal(build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head)])) }).status, 0);
+    assert.deepEqual(
+      libraryOf(s).brokeIt.map((c) => [c.file, c.test, "override" in c]),
+      [
+        [PAY.file, PAY.test, true],
+        [sameFile.file, sameFile.test, false],
+        [sameName.file, sameName.test, false],
+        [CSV.file, CSV.test, false],
+      ],
+    );
+  });
   test("an override for a failure the run compared (this ticket broke it): refused, nothing written", () => {
     const s = scenario();
     writeLibrary(s, { ...notCompared(s), baseCommit: s.base, brokeIt: [{ ...PAY, base: { passed: 3, runs: 3 } }, CSV] });
