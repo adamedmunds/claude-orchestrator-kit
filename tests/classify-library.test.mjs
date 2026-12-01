@@ -320,7 +320,7 @@ describe("the command, without running Playwright", () => {
     assert.match(line, /--report '<worktree>\/acceptance\/\.results\/report\.json'/);
     assert.match(line, /--out '<evidence folder>\/library\.json'/);
     assert.match(prompt, /--library '<evidence folder>\/library\.json'/);
-    assert.match(prompt, /--base-url 'none'.*blocks the PR; say so in your report/);
+    assert.match(prompt, /--base-url 'none'.*blocks the PR\. Whenever the sort says it couldn't compare against the base .*list in your report each such failure/);
     assert.doesNotMatch(prompt, /run folder/);
   });
   test("--help prints the usage on stdout and exits 0", () => {
@@ -759,6 +759,7 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.deepEqual([l.alreadyBroken, l.unreliable], [[], []]);
     assert.equal(l.ticketFailed, 1);
     assert.match(slot.stderr, /Couldn't compare against main/);
+    assert.match(slot.stderr, /Only the owner can mark one "not this ticket": the orchestrator shows them each failure and why it couldn't be compared, and records their answer/);
     assert.deepEqual(lines(logAt[4], logAt[5]).filter(([, u]) => u === baseApp.url), []);
   });
 });

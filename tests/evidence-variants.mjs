@@ -79,6 +79,29 @@ export function large() {
   return valid(d);
 }
 
+// A library run that couldn't compare against the base: two failures the
+// owner said aren't this ticket's (one given at this run's commit, one
+// carried over from a run at an earlier commit) and, with `waiting`, one
+// they haven't answered yet.
+export function notCompared({ waiting = false } = {}) {
+  const d = full();
+  const c = (test, file, override) => ({ file, test, branch: { passed: 0, runs: 3 }, base: null, fixTicket: null, ...(override ? { override } : {}) });
+  d.library.baseCommit = null;
+  d.library.unreliable = [];
+  d.library.brokeIt = [
+    c("lists payments", "acceptance/payments/list.spec.ts", {
+      note: "The payments list is the payments team's; it broke in their release on Friday.",
+      givenAt: COMMIT,
+      givenOn: "2026-11-30T14:05:09Z",
+    }),
+    c("exports a CSV", "acceptance/export/csv.spec.ts", { note: "Export is being rewritten in ABC-140.", givenAt: OLD, givenOn: "2026-11-29T09:00:00Z" }),
+    ...(waiting ? [c("shows the balance", "acceptance/balance/show.spec.ts")] : []),
+  ];
+  d.library.failed = d.library.brokeIt.length;
+  d.library.passed = d.library.total - d.library.failed;
+  return valid(d);
+}
+
 // Writes `data` as evidence.json in a new folder under `root`; returns its path.
 let n = 0;
 export function writeEvidence(root, data, name = `ev-${++n}`) {

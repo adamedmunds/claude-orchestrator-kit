@@ -10,7 +10,7 @@ Keep the draft next to the evidence, as `draft.json` in the ticket's evidence fo
 - `checkedAt` on every `PASS` and `FAIL` item: the worktree's HEAD.
 - `takenAt` on every `request`, `screenshot`, `file` and `manual` entry that doesn't have one: the worktree's HEAD for a new entry. An entry that is the same observation as in the `evidence.json` already there (the same screenshot or file path, the same words, the same request and response) keeps the commit it was made at, so a rebuild never passes an old screenshot off as new; a file copied in with `from` that differs from the one there is new. Give `takenAt` yourself only for an entry made at an earlier commit that still stands.
 - **Acceptance entries**, from the `acceptance-results.json` files under `--acceptance` (the library's `acceptance/.results` folder). Only tests tagged with the ticket (`@ABC-123`) are read, and each must have run at the worktree's HEAD with nothing uncommitted (the acceptance helper records both in the results file). Each `ac()` step goes on the item its label names: the label's text before the first colon is the item id, so `AC 2: the refund shows as issued` goes on `AC2` (spaces, hyphens and case don't matter). One step covers one item: a step whose label names no id (`Sign in: ...`, `AC 1 and AC 2: ...`, or no colon) is left out and listed on stderr. Each test's video (a `.webm` in the results folder) and results file are copied into the evidence folder as `videos/<name>.webm` and `results/<name>.json`; an item's acceptance entries come before its other entries.
-- `testsFailBefore`, `changedCases` and `library`, from the files `prove-tests`, `changed-cases` and `classify-library` wrote (`--tests-fail-before`, `--changed-cases`, `--library`). Left out, the section is `null`.
+- `testsFailBefore`, `changedCases` and `library`, from the files `prove-tests`, `changed-cases` and `classify-library` wrote (`--tests-fail-before`, `--changed-cases`, `--library`). Left out, the section is `null`. The owner's overrides go on the library's cases from the draft's `overrides` (below), never from the library file.
 
 **The order.** Every run of the acceptance library empties `acceptance/.results/` and rewrites `report.json`, so: (1) commit your `acceptance/` changes, then restart the ticket's app from the worktree; (2) run the whole library, with no filter; (3) classify that run's `report.json` straight away, writing `library.json` to the evidence folder (`orchestrator-kit-classify-library ... --out '<evidence folder>/library.json'`; it refuses a report that isn't the whole library as committed); (4) build, with `--acceptance` pointing at the same run's results and `--app-url` at the app it ran against, still running. If you change `acceptance/` after step 3 (tagging cases `@flaky`, say), the library no longer ran at the tip, and the PR gate needs it there: commit the change, restart the app, run the whole library and classify it again, then build. Do that at most once more; if it still needs changes, say so in your report.
 - `decisions`, from the ticket's decision log (`--decisions`, the `decisions.tsv` that `orchestrator-kit-log-decision` writes).
@@ -26,6 +26,7 @@ Keep the draft next to the evidence, as `draft.json` in the ticket's evidence fo
 | `checklist` | yes | One entry per checklist item, in the brief's order (below). |
 | `releaseNotes` | no | As in the format; `null` when left out. |
 | `reasons` | no | One line per flagged change to an existing acceptance case (below). |
+| `overrides` | no | The owner's word that a library failure that couldn't be compared isn't this ticket's (below). The orchestrator's part. |
 | `review`, `risk`, `howItWorks`, `followUps` | no | As in the format. `review` is `null` and `risk` is `[]` when left out. |
 | `pr`, `pageUrl` | no | As in the format. Left out, the values in the `evidence.json` already there are kept (or `null`). |
 
@@ -60,6 +61,25 @@ A `screenshot` or `file` must already be at `path` in the evidence folder, or ha
 `{ "file": "acceptance/refunds/refund.spec.ts", "test": "issue a refund", "change": "assertion-changed", "reason": "AC 1 adds the reason to each line of the list." }`
 
 `file`, `test` (or `null`) and `change` are copied from the flagged entry; add `old` (copied too) when one test has two flagged changes of the same kind. A reason the last build had for exactly the same change is kept when the draft doesn't give one.
+
+### The owner's overrides
+
+When `classify-library` can't compare against the base (the ticket holds the migration slot, there's no base app, or it can't tell the base app from the branch's), every failure outside the ticket's own cases goes in the library's `brokeIt` with `base: null`, and holds the PR back. Only the owner can say such a failure isn't this ticket's. The orchestrator shows them each one and why it couldn't be compared, and records their answer here only when they say so, in their words:
+
+`{ "file": "acceptance/payments/list.spec.ts", "test": "lists payments", "note": "The payments list is the payments team's; it broke in their release on Friday.", "givenAt": "<the commit in the library.json they were shown>", "givenOn": "2026-11-30T14:05:09Z" }`
+
+`file` and `test` are copied from the case in `library.json`. `note`, `givenAt` and `givenOn` are as the format's `override`: what the owner said, the commit of the library run they were shown, and when they said it. Each case once. Never write one the owner didn't give.
+
+The draft is an override's only record: nothing is carried over from the `evidence.json` already there, and the library file's own `override`s are never taken. Keep the entry while it holds. To take it back, remove it and build (or re-verify) again; the build notes an override the last `evidence.json` had that it no longer applies.
+
+The build puts each on its case, which must be a case in `brokeIt` with `base: null` in the library run given with `--library`, with `givenAt` that run's commit or a commit before it. Anything else is refused, the build saying why:
+- the run compared the case and found this ticket broke it: the owner can't override that. Take the entry out and tell the owner what the comparison found;
+- the run sorted it as already broken or unreliable, or it didn't fail (or isn't in the run): take the entry out. If it fails again later and can't be compared, ask the owner again;
+- the entry's file and test match no case exactly. For an entry given at this run's own commit (a fresh typo), the build names every case whose file and test differ only in case, spaces or slashes; each may be a different test from the one the owner answered about, so check with the owner which case their answer was about before changing the entry, and never copy one in on your own. An entry from an earlier run that matches nothing exactly has lapsed: take it out, and ask the owner again if the case fails again;
+- `givenAt` isn't the run's commit or one before it on this ticket's branch (it is on the base, or a rebase or amend has left it behind): the owner's answer was for another run. Take the entry out and ask the owner again; never just change `givenAt`;
+- no `--library` was given.
+
+An override lapses only through a build: if the build is refused, the entry stays in the draft until the orchestrator acts on the refusal.
 
 ## Building
 
@@ -106,6 +126,7 @@ The build refuses, writing nothing and listing every problem, when:
 - a step names an item id the draft doesn't have;
 - a `web` or `api` item is `PASS` with no step named after it (and, for `web`, no `manual` entry);
 - the draft has a key the draft format doesn't, or misses a required one;
+- an override isn't for a case that fails in the library run and couldn't be compared, was given at a commit that isn't the run's or before it on this ticket's branch, misses its note, commit or time, or comes without `--library`;
 - a file to copy in isn't there, is a link, has the wrong type, or (a video) isn't inside the results folder;
 - the finished file wouldn't pass `orchestrator-kit-evidence check` (a `PASS` on a failed step, a `unit` item's `PASS` without a `test` entry, ...).
 

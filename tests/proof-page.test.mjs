@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { renderProofPage } from "../plugins/orchestrator-kit/scripts/proof-page-html.mjs";
-import { COMMIT, OLD, flaggedNoReason, full, testOnly, valid, writeEvidence } from "./evidence-variants.mjs";
+import { COMMIT, OLD, flaggedNoReason, full, notCompared, testOnly, valid, writeEvidence } from "./evidence-variants.mjs";
 import { git, script, tempDir } from "./setup-helpers.mjs";
 
 const tmp = tempDir("orch-kit-proof-page-");
@@ -139,6 +139,14 @@ describe("not ready for a PR", () => {
     assert.match(s, /Now .*toContainText\('12\.50 - Test reason'\);/);
     assert.match(s, /Why\. AC 1 adds the reason to each line of the list\./);
   });
+  test("an added line (nothing before) says so, then shows the new line; a removed one says removed", () => {
+    const d = full();
+    Object.assign(d.changedCases.flagged[0], { old: null, new: "return loads;" });
+    const s = visible(sectionOf(render(d), "changes"));
+    assert.match(s, /Before Nothing: this was added\. Now return loads; Why\./);
+    Object.assign(d.changedCases.flagged[0], { old: "return a;", new: null });
+    assert.match(visible(sectionOf(render(d), "changes")), /Before return a; Now Removed\. Why\./);
+  });
 });
 
 describe("staleness", () => {
@@ -196,6 +204,43 @@ describe("risk", () => {
     assert.match(s, /Fails on main too: broken before this change: 0/);
     assert.match(s, /Passes only sometimes: set aside as unreliable: 1 "the page loads within a second"/);
     assert.match(s, /1 check set aside as unreliable\./);
+  });
+  test("failures that couldn't be compared have their own row, each override marked with the owner's words, commit and time", () => {
+    const s = visible(sectionOf(render(notCompared()), "risk"));
+    assert.match(
+      s,
+      /Fails on this branch, couldn't compare with main: counts as broken by this change unless the owner says it isn't: 2 "lists payments" acceptance\/payments\/list\.spec\.ts passed 0 of 3 on this branch Owner: not this ticket\. The payments list is the payments team's; it broke in their release on Friday\. \(given at 3f9c2a7, 30 Nov 2026, 14:05 UTC, for the run at 3f9c2a7\) "exports a CSV"/,
+    );
+    // Given for an earlier run: both commits, and nothing the build didn't check.
+    assert.match(s, /Owner: not this ticket\. Export is being rewritten in ABC-140\. \(given at 1111111, 29 Nov 2026, 09:00 UTC, for the run at 3f9c2a7\)/);
+    assert.doesNotMatch(s, /still fails/);
+    assert.doesNotMatch(s, /lists payments.{0,80}on main/, "an un-compared case never reads as compared");
+    // Nothing was compared: no rows with counts that read as measured.
+    assert.doesNotMatch(s, /this change broke it|broken before this change|Passes only sometimes/);
+    // No row for it when there's nothing in it.
+    assert.doesNotMatch(visible(render(full())), /couldn't compare/);
+  });
+  test("overridden failures keep the green ✅ off the header, and say why; ready, so no not-ready list", () => {
+    const html = render(notCompared());
+    const head = sectionOf(html, "top");
+    assert.match(head, /class="verdict wait"/);
+    assert.match(visible(head), /2 saved checks fail on this branch and couldn't be compared with main; the owner said they aren't this change's\./);
+    assert.ok(!ids(html).includes("not-ready"));
+  });
+  test("one the owner hasn't answered holds the PR back, named in the not-ready list, with no override mark", () => {
+    const html = render(notCompared({ waiting: true }));
+    assert.match(visible(sectionOf(html, "not-ready")), /"shows the balance" \(acceptance\/balance\/show\.spec\.ts\) fails on this branch and couldn't be compared with main, so it counts as broken by this ticket; only the owner can say it isn't this ticket's/);
+    const li = /<li>&quot;shows the balance&quot;[\s\S]*?<\/li>|<li>"shows the balance"[\s\S]*?<\/li>/.exec(sectionOf(html, "risk"))?.[0];
+    assert.ok(li, "no line for the case");
+    assert.doesNotMatch(li, /Owner: not this ticket/);
+    assert.equal((html.match(/Owner: not this ticket\./g) ?? []).length, 2);
+  });
+  test("the owner's words are escaped", () => {
+    const d = notCompared();
+    d.library.brokeIt[0].override.note = `<img src=x onerror=alert(1)> "quoted"`;
+    const html = render(d);
+    assert.ok(!html.includes("<img src=x"));
+    assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt; &quot;quoted&quot;/);
   });
   test("the set-aside count shows even when it is 0, and says it isn't known before the library runs", () => {
     const d = full();

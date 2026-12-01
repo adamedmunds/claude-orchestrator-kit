@@ -21,7 +21,7 @@ import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { listenersOn } from "../plugins/orchestrator-kit/scripts/app-check.mjs";
 import { parseDecisions, planBuild, stepItemId, writeBuild } from "../plugins/orchestrator-kit/scripts/evidence-build.mjs";
-import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
+import { prReadiness, validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import { commitAll, fixtureRepo, git, plugin, runScript, tempDir } from "./setup-helpers.mjs";
 
 const DOC = fs.readFileSync(path.join(plugin, "reference", "evidence-draft.md"), "utf8");
@@ -390,6 +390,368 @@ describe("the owner's word, after the item changed", () => {
     assert.equal(it.status, "OWNER CHECK");
     assert.ok(!("owner" in it));
     assert.match(r.stderr, /AC5 changed since the owner confirmed it \(its text\): it's OWNER CHECK again/);
+  });
+});
+
+// The owner's overrides on library failures that couldn't be compared: from
+// the draft onto the case, refused for a compared case, and carried to a
+// later library run (classify-library run again) only while the case still
+// fails and still couldn't be compared.
+describe("the owner's overrides", () => {
+  const PAY = { file: "acceptance/payments/list.spec.ts", test: "lists payments", branch: { passed: 0, runs: 3 }, base: null, fixTicket: null };
+  const CSV = { file: "acceptance/export/csv.spec.ts", test: "exports a CSV", branch: { passed: 0, runs: 3 }, base: null, fixTicket: null };
+  const ON = "2026-11-30T14:05:09Z";
+  const say = (c, givenAt, note = `${c.test} is another team's`) => ({ file: c.file, test: c.test, note, givenAt, givenOn: ON });
+  // A library run that couldn't compare against the base: both failures
+  // count as this ticket's.
+  const notCompared = (s, commit = s.head) => ({ ...s.sections.library, commit, baseCommit: null, passed: 4, failed: 2, brokeIt: [PAY, CSV], unreliable: [] });
+  const writeLibrary = (s, lib) => fs.writeFileSync(path.join(s.files, "library.json"), JSON.stringify(lib));
+  const libraryOf = (s) => evidenceOf(s).library;
+  const caseOf = (lib, c) => lib.brokeIt.find((x) => x.test === c.test);
+  const libraryMissing = (s) => prReadiness(evidenceOf(s), s.head).filter((m) => !m.startsWith("AC5"));
+  // A new commit, the ticket's cases run again there, and the scripts' files
+  // made at it.
+  function newCommit(s) {
+    fs.writeFileSync(path.join(s.wt, "src", "greet.mjs"), `${fs.readFileSync(path.join(s.wt, "src", "greet.mjs"), "utf8")}// fix ${Math.random()}\n`);
+    commitAll(s.wt, "fix: another");
+    const old = s.head;
+    s.head = rerunAtHead(s);
+    for (const f of ["tests.json", "changed.json"]) {
+      const p = path.join(s.files, f);
+      fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll(old, s.head));
+    }
+  }
+  // A build that must be refused, leaving evidence.json as it was.
+  function refusedWith(s, draft, re) {
+    const file = path.join(s.evidence, "evidence.json");
+    const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+    const r = build(s, { draft });
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stdout, re);
+    assert.equal(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null, before);
+    return r;
+  }
+
+  test("the draft's overrides go on the cases, with the owner's words, commit and time; the library is then ready", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const r = build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head), say(CSV, s.head)])) });
+    assert.equal(r.status, 0, r.stdout);
+    const lib = libraryOf(s);
+    assert.deepEqual(caseOf(lib, PAY).override, { note: "lists payments is another team's", givenAt: s.head, givenOn: ON });
+    assert.deepEqual(caseOf(lib, CSV).override.note, "exports a CSV is another team's");
+    // Only the owner's check is left (the example's AC5).
+    assert.deepEqual(libraryMissing(s), []);
+  });
+  test("with one not overridden, that one still holds the PR back", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    assert.equal(build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head)])) }).status, 0);
+    assert.ok(!("override" in caseOf(libraryOf(s), CSV)));
+    const ready = runScript("evidence.mjs", ["ready", path.join(s.evidence, "evidence.json"), "--head", s.head], s.dir);
+    assert.equal(ready.status, 1);
+    assert.match(ready.stdout, /- "exports a CSV" \(acceptance\/export\/csv\.spec\.ts\) fails on this branch and couldn't be compared with main/);
+    assert.doesNotMatch(ready.stdout, /lists payments/);
+  });
+  test("an override is for one case, by file and test: another test in the same file, or the same test name in another file, isn't covered", () => {
+    const s = scenario();
+    const sameFile = { ...PAY, test: "lists refunds" };
+    const sameName = { ...PAY, file: "acceptance/payments/archive.spec.ts" };
+    writeLibrary(s, { ...notCompared(s), passed: 2, failed: 4, brokeIt: [PAY, sameFile, sameName, CSV] });
+    assert.equal(build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head)])) }).status, 0);
+    assert.deepEqual(
+      libraryOf(s).brokeIt.map((c) => [c.file, c.test, "override" in c]),
+      [
+        [PAY.file, PAY.test, true],
+        [sameFile.file, sameFile.test, false],
+        [sameName.file, sameName.test, false],
+        [CSV.file, CSV.test, false],
+      ],
+    );
+  });
+
+  // Anything but a case that fails here and wasn't compared is refused.
+  test("an override for a failure the run compared (this ticket broke it): refused, nothing written", () => {
+    const s = scenario();
+    writeLibrary(s, { ...notCompared(s), baseCommit: s.base, brokeIt: [{ ...PAY, base: { passed: 3, runs: 3 } }], failed: 1, passed: 5 });
+    refusedWith(
+      s,
+      draftWith((d) => (d.overrides = [say(PAY, s.head)])),
+      /the draft's override for "lists payments" \(acceptance\/payments\/list\.spec\.ts\) doesn't apply to the library run at \w{7}: the run compared it with the base, where it passes, and it fails on this branch, so this ticket broke it\. The owner can't override that: take it out of the draft's overrides and tell the owner/,
+    );
+  });
+  test("an override for a case not in the library: refused, to be taken out", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    refusedWith(
+      s,
+      draftWith((d) => (d.overrides = [say({ file: "acceptance/x.spec.ts", test: "isn't there" }, s.head)])),
+      /the draft's override for "isn't there" \(acceptance\/x\.spec\.ts\) doesn't apply to the library run at \w{7}: it didn't fail in this run: take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again/,
+    );
+  });
+  test("an entry given at this run, written slightly differently (case, spaces, backslashes): refused, naming the similar case and saying to check with the owner (R7, R7b)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const r = refusedWith(
+      s,
+      draftWith((d) => (d.overrides = [{ ...say(PAY, s.head), test: "Lists  payments " }, { ...say(CSV, s.head), file: "acceptance\\export\\csv.spec.ts" }])),
+      /the draft's override for "Lists {2}payments " \(acceptance\/payments\/list\.spec\.ts\) matches no case in the library run at \w{7} exactly\. A case with a similar name failed: "lists payments" \(acceptance\/payments\/list\.spec\.ts\)\. It may be a different test from the one the owner answered about: check with the owner which case their answer was about before changing the entry/,
+    );
+    assert.match(r.stdout, /override for "exports a CSV" \(acceptance\\export\\csv\.spec\.ts\) matches no case .*A case with a similar name failed: "exports a CSV" \(acceptance\/export\/csv\.spec\.ts\)\./);
+    assert.doesNotMatch(r.stdout, /didn't fail in this run|did you mean|Copy file and test/);
+  });
+  test("several similar cases: every one is named (R17b)", () => {
+    const s = scenario();
+    const A = { ...PAY, test: "Lists payments" };
+    const B = { ...PAY, test: "lists  payments" };
+    writeLibrary(s, { ...notCompared(s), brokeIt: [A, B] });
+    refusedWith(
+      s,
+      draftWith((d) => (d.overrides = [{ ...say(PAY, s.head), test: "LISTS PAYMENTS" }])),
+      /matches no case in the library run at \w{7} exactly\. Cases with similar names failed: "Lists payments" \(acceptance\/payments\/list\.spec\.ts\), "lists {2}payments" \(acceptance\/payments\/list\.spec\.ts\)\. Each may be a different test from the one the owner answered about/,
+    );
+  });
+  test("an entry from an earlier run whose case passes now, while a similarly named test fails: lapsed, no suggestion to move it (R17)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const L1 = s.head;
+    const draft = draftWith((d) => (d.overrides = [say(PAY, L1), say(CSV, L1)]));
+    assert.equal(build(s, { draft }).status, 0);
+    newCommit(s);
+    // "lists payments" passes now; "Lists payments", another test in the same
+    // file, fails.
+    const OTHER = { ...PAY, test: "Lists payments" };
+    writeLibrary(s, { ...notCompared(s), brokeIt: [OTHER, CSV] });
+    const r = refusedWith(
+      s,
+      draft,
+      /the draft's override for "lists payments" \(acceptance\/payments\/list\.spec\.ts\) doesn't apply to the library run at \w{7}: it didn't fail in this run: take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again/,
+    );
+    assert.doesNotMatch(r.stdout, /Lists payments|similar name/);
+  });
+  test("an override for a case sorted as unreliable or already broken: refused", () => {
+    const s = scenario();
+    const flaky = s.sections.library.unreliable[0];
+    writeLibrary(s, { ...s.sections.library, baseCommit: s.base, passed: 4, failed: 2, alreadyBroken: [{ ...CSV, base: { passed: 0, runs: 3 } }] });
+    const r = refusedWith(s, draftWith((d) => (d.overrides = [say(flaky, s.head), say(CSV, s.head)])), /override for "the page loads within a second" .* the run found it passes only sometimes \(unreliable\), which doesn't hold the PR back: take it out/);
+    assert.match(r.stdout, /override for "exports a CSV" .* the run found it fails on the base too \(already broken\)/);
+  });
+  test("the same case in two projects, one of them compared (R5): refused", () => {
+    const s = scenario();
+    writeLibrary(s, { ...notCompared(s), failed: 3, passed: 3, brokeIt: [PAY, { ...PAY, base: { passed: 3, runs: 3 } }, CSV] });
+    refusedWith(s, draftWith((d) => (d.overrides = [say(PAY, s.head)])), /override for "lists payments" .* so this ticket broke it/);
+  });
+  test("overrides in the draft but no library given (R8): refused", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const r = build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head)])), without: ["--library"] });
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stdout, /the draft has overrides, but no library file was given: an override is checked against the library run it was given for, so give --library/);
+  });
+  // givenAt: the run the owner was shown, on this ticket's own branch.
+  const notOnBranch = (sha) =>
+    new RegExp(`override for "lists payments" .* was given at ${sha.slice(0, 7)}, which isn't in this branch's history up to the library run at \\w{7} \\(a rebase or amend since\\?\\): the owner's answer was for a run that isn't on this ticket's branch, so take the entry out of the draft and ask the owner again`);
+  const onBase = (sha) =>
+    new RegExp(`override for "lists payments" .* was given at ${sha.slice(0, 7)}, which is on the base, at or before where this ticket's branch starts \\(\\w{7}\\): the owner's answer was for a run that isn't on this ticket's branch, so take the entry out of the draft and ask the owner again`);
+  test("given at a commit git doesn't know (R3), or one after the run: refused, to ask the owner again", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    refusedWith(s, draftWith((d) => (d.overrides = [say(PAY, "f".repeat(40))])), notOnBranch("f".repeat(40)));
+    // A real commit after the run: the owner can't have been shown it.
+    const run = s.head;
+    newCommit(s);
+    writeLibrary(s, notCompared(s, run));
+    refusedWith(s, draftWith((d) => (d.overrides = [say(PAY, s.head)])), notOnBranch(s.head));
+  });
+  test("given at the base commit, or the repo's first commit (on the base, before the ticket's branch): refused (R10)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const root = git(s.wt, "rev-list", "--max-parents=0", "HEAD").split("\n")[0];
+    refusedWith(s, draftWith((d) => (d.overrides = [say(PAY, s.base)])), onBase(s.base));
+    refusedWith(s, draftWith((d) => (d.overrides = [say(PAY, root)])), onBase(root));
+  });
+  test("given at a run the branch no longer has (an amend or rebase since): refused, to ask the owner again (R11)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const given = s.head;
+    const draft = draftWith((d) => (d.overrides = [say(PAY, given)]));
+    assert.equal(build(s, { draft }).status, 0);
+    git(s.wt, "commit", "-q", "--amend", "-m", "reworded");
+    const old = s.head;
+    s.head = rerunAtHead(s);
+    for (const f of ["tests.json", "changed.json"]) {
+      const p = path.join(s.files, f);
+      fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll(old, s.head));
+    }
+    writeLibrary(s, notCompared(s));
+    const r = refusedWith(s, draft, notOnBranch(given));
+    assert.doesNotMatch(r.stdout, /givenAt is the commit/, "doesn't tell the agent which commit to write instead");
+  });
+  test("given at this run or an earlier run on the branch, also after the base was merged in: applied (R12)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const first = s.head;
+    assert.equal(build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, first)])) }).status, 0);
+    // main moves on and is merged into the branch; the library runs again.
+    const side = git(s.wt, "commit-tree", git(s.wt, "rev-parse", `${s.base}^{tree}`), "-p", s.base, "-m", "main moved");
+    git(s.wt, "branch", "-f", "main", side);
+    git(s.wt, "merge", "-q", "--no-edit", "-m", "merge main", "main");
+    const old = s.head;
+    s.head = rerunAtHead(s);
+    for (const f of ["tests.json", "changed.json"]) {
+      const p = path.join(s.files, f);
+      fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll(old, s.head));
+    }
+    writeLibrary(s, notCompared(s));
+    const r = build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, first), say(CSV, s.head)])) });
+    assert.equal(r.status, 0, r.stdout);
+    assert.deepEqual(libraryOf(s).brokeIt.map((c) => c.override?.givenAt), [first, s.head]);
+  });
+  test("a draft override missing its note, commit or time, a wrong one, or two for one case: refused", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    for (const k of ["note", "givenAt", "givenOn"]) {
+      const { [k]: _, ...o } = say(PAY, s.head);
+      const r = build(s, { draft: draftWith((d) => (d.overrides = [o])) });
+      assert.equal(r.status, 1, k);
+      assert.match(r.stdout, new RegExp(`draft overrides\\[0\\]\\.${k}: is missing`));
+    }
+    const bad = build(s, { draft: draftWith((d) => (d.overrides = [{ ...say(PAY, s.head), givenAt: "abc1234", by: "me" }, { file: PAY.file }])) });
+    assert.equal(bad.status, 1);
+    assert.match(bad.stdout, /draft overrides\[0\]\.givenAt: must be a full commit SHA/);
+    assert.match(bad.stdout, /draft overrides\[0\]\.by: isn't a key of the draft format/);
+    assert.match(bad.stdout, /draft overrides\[1\]\.test: is missing/);
+    const twice = build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head), say(PAY, s.head, "again")])) });
+    assert.equal(twice.status, 1);
+    assert.match(twice.stdout, /draft overrides\[1\]: is for the same case as overrides\[0\]/);
+  });
+
+  // The draft is the only source: nothing comes back on its own.
+  test("an override written into the library file itself isn't taken", () => {
+    const s = scenario();
+    writeLibrary(s, { ...notCompared(s), brokeIt: [{ ...PAY, override: { note: "slipped in", givenAt: s.head, givenOn: ON } }, CSV] });
+    assert.equal(build(s).status, 0);
+    assert.ok(!("override" in caseOf(libraryOf(s), PAY)));
+  });
+  test("nothing is carried from the evidence.json already there, even a hand-edited one (R6)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    assert.equal(build(s).status, 0);
+    const ev = evidenceOf(s);
+    ev.library.brokeIt = ev.library.brokeIt.map((c) => ({ ...c, override: { note: "x", givenAt: s.head, givenOn: ON } }));
+    fs.writeFileSync(path.join(s.evidence, "evidence.json"), JSON.stringify(ev));
+    const r = build(s);
+    assert.equal(r.status, 0, r.stdout);
+    assert.ok(!libraryOf(s).brokeIt.some((c) => "override" in c));
+    assert.equal(libraryMissing(s).length, 2);
+    assert.match(r.stderr, /the owner's override for "lists payments" .* in the evidence\.json already there, isn't applied now: the draft's overrides don't have it/);
+  });
+  test("the owner takes one back: the orchestrator removes it from the draft, and the rebuild holds the PR back again, saying so (R1)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    assert.equal(build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head), say(CSV, s.head)])) }).status, 0);
+    assert.deepEqual(libraryMissing(s), []);
+    const r = build(s, { draft: draftWith((d) => (d.overrides = [say(CSV, s.head)])) });
+    assert.equal(r.status, 0, r.stdout);
+    assert.ok(!("override" in caseOf(libraryOf(s), PAY)));
+    assert.match(r.stderr, /the owner's override for "lists payments" \(acceptance\/payments\/list\.spec\.ts\), given at \w{7}, in the evidence\.json already there, isn't applied now: the draft's overrides don't have it/);
+    assert.deepEqual(libraryMissing(s).map((m) => m.slice(0, 16)), ['"lists payments"']);
+  });
+  test("...and after a later commit and library run too (R1b)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    assert.equal(build(s, { draft: draftWith((d) => (d.overrides = [say(PAY, s.head), say(CSV, s.head)])) }).status, 0);
+    const first = s.head;
+    newCommit(s);
+    writeLibrary(s, notCompared(s));
+    assert.equal(build(s, { draft: draftWith((d) => (d.overrides = [say(CSV, first)])) }).status, 0);
+    assert.ok(!("override" in caseOf(libraryOf(s), PAY)));
+    const ready = runScript("evidence.mjs", ["ready", path.join(s.evidence, "evidence.json"), "--head", s.head], s.dir);
+    assert.equal(ready.status, 1);
+    assert.match(ready.stdout, /"lists payments" .* fails on this branch and couldn't be compared with main/);
+  });
+  test("kept in the draft, it holds for a later run where the case still fails un-compared, keeping the commit it was given at", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const draft = draftWith((d) => (d.overrides = [say(PAY, s.head)]));
+    assert.equal(build(s, { draft }).status, 0);
+    const given = s.head;
+    newCommit(s);
+    writeLibrary(s, notCompared(s));
+    const r = build(s, { draft });
+    assert.equal(r.status, 0, r.stdout);
+    const lib = libraryOf(s);
+    assert.equal(lib.commit, s.head);
+    assert.deepEqual(caseOf(lib, PAY).override, { note: "lists payments is another team's", givenAt: given, givenOn: ON });
+  });
+  test("a lapsed override never comes back: the case passes, the build refuses until it is taken out, and when it fails again the owner is asked again (R9)", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const draft = draftWith((d) => (d.overrides = [say(PAY, s.head)]));
+    assert.equal(build(s, { draft }).status, 0);
+    // Run 2: the case passes.
+    newCommit(s);
+    writeLibrary(s, { ...notCompared(s), passed: 5, failed: 1, brokeIt: [CSV] });
+    refusedWith(s, draft, /override for "lists payments" .* it didn't fail in this run: take it out of the draft's overrides; if it fails again later and can't be compared, ask the owner again/);
+    assert.equal(build(s, { draft: DRAFT }).status, 0);
+    // Run 3: it fails again, not compared: it holds the PR back until the
+    // owner is asked again.
+    newCommit(s);
+    writeLibrary(s, notCompared(s));
+    const r = build(s, { draft: DRAFT });
+    assert.equal(r.status, 0, r.stdout);
+    assert.ok(!libraryOf(s).brokeIt.some((c) => "override" in c));
+    assert.ok(libraryMissing(s).some((m) => m.startsWith('"lists payments"')));
+  });
+  test("once a later run compares the case and finds this ticket broke it, the draft's override is refused", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const draft = draftWith((d) => (d.overrides = [say(PAY, s.head)]));
+    assert.equal(build(s, { draft }).status, 0);
+    newCommit(s);
+    writeLibrary(s, { ...notCompared(s), baseCommit: s.base, brokeIt: [{ ...PAY, base: { passed: 3, runs: 3 } }], failed: 1, passed: 5 });
+    refusedWith(s, draft, /override for "lists payments" .* so this ticket broke it\. The owner can't override that/);
+  });
+  test("a library from a compared run with a case relabelled base null (R2): refused as invalid", () => {
+    const s = scenario();
+    writeLibrary(s, { ...notCompared(s), baseCommit: s.base, brokeIt: [PAY, { ...CSV, base: { passed: 3, runs: 3 } }] });
+    refusedWith(s, draftWith((d) => (d.overrides = [say(PAY, s.head)])), /library\.brokeIt\[0\]\.base: is null, but this run compared against the base/);
+  });
+  test("a library that compared nothing but has already broken or unreliable cases (R16): refused as invalid", () => {
+    const s = scenario();
+    const X = { file: "acceptance/x/old.spec.ts", test: "was broken before", branch: { passed: 0, runs: 3 }, base: { passed: 0, runs: 3 }, fixTicket: null };
+    writeLibrary(s, { ...notCompared(s), passed: 3, failed: 3, brokeIt: [PAY], alreadyBroken: [X], unreliable: [CSV] });
+    const r = refusedWith(s, draftWith((d) => (d.overrides = [say(PAY, s.head)])), /library\.alreadyBroken: must be empty when baseCommit is null/);
+    assert.match(r.stdout, /library\.unreliable: must be empty when baseCommit is null/);
+  });
+  test("a re-verify's rebuild (the library kept from the evidence, the draft as it was): the draft's overrides stay", () => {
+    const s = scenario();
+    writeLibrary(s, notCompared(s));
+    const draft = draftWith((d) => (d.overrides = [say(PAY, s.head)]));
+    assert.equal(build(s, { draft }).status, 0);
+    const old = evidenceOf(s);
+    // What reverify does: the evidence's own library section as the library
+    // file, the evidence as what's already there, the draft as it is.
+    const kept = path.join(s.files, "kept-library.json");
+    fs.writeFileSync(kept, JSON.stringify(old.library));
+    ageFiles(s.wt);
+    const plan = (d) =>
+      planBuild({
+        draft: d,
+        worktree: s.wt,
+        evidenceDir: s.evidence,
+        acceptanceDir: path.join(s.wt, "acceptance", ".results"),
+        sections: { testsFailBefore: path.join(s.files, "tests.json"), changedCases: path.join(s.files, "changed.json"), library: kept },
+        existing: old,
+        appUrl: [appUrl],
+      });
+    const withIt = plan(draft);
+    assert.deepEqual(withIt.problems, []);
+    assert.deepEqual(caseOf(withIt.data.library, PAY).override, old.library.brokeIt[0].override);
+    // The draft without it: not applied, though the kept library had it.
+    const without = plan(draftWith(() => {}));
+    assert.deepEqual(without.problems, []);
+    assert.ok(!("override" in caseOf(without.data.library, PAY)));
   });
 });
 

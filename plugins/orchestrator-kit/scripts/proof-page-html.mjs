@@ -25,6 +25,7 @@ import {
   itemStaleness,
   libraryWords,
   linkHost,
+  overrideWhen,
   plural,
   principleName,
   short,
@@ -197,7 +198,7 @@ export function renderProofPage(data, { media = () => ({ exists: true, size: 0 }
             .map(
               (f) => `<article class="change">
 <p class="what"><strong>${esc(changeWords(f.change))}</strong> in <code>${esc(f.file)}</code>${f.test ? `, check "${esc(f.test)}"` : ""}</p>
-<div class="was"><p class="lbl">Before</p>${f.old === null ? "<p>(nothing)</p>" : code(f.old)}</div>
+<div class="was"><p class="lbl">Before</p>${f.old === null ? "<p>Nothing: this was added.</p>" : code(f.old)}</div>
 <div class="now"><p class="lbl">Now</p>${f.new === null ? "<p>Removed.</p>" : code(f.new)}</div>
 ${f.reason && f.reason.trim() ? `<p class="reason"><strong>Why.</strong> ${esc(f.reason)}</p>` : note("bad", "❌ <strong>No reason given.</strong> A pull request can't open until the reason for this change is written.")}
 </article>`,
@@ -416,7 +417,11 @@ ${item.evidence.length ? `<ul class="evidence">${item.evidence.map((e) => entryH
                     `<li>"${esc(c.test)}" <span class="muted"><code>${esc(c.file)}</code></span>${[
                       c.branch ? ` passed ${c.branch.passed} of ${c.branch.runs} on this branch` : "",
                       c.base ? ` and ${c.base.passed} of ${c.base.runs} on ${esc(data.base)}` : "",
-                    ].join("")}${c.fixTicket ? `. Fix ticket ${esc(c.fixTicket)}` : ""}</li>`,
+                    ].join("")}${c.fixTicket ? `. Fix ticket ${esc(c.fixTicket)}` : ""}${
+                      c.override
+                        ? `<p class="owner-note"><strong>Owner: not this ticket.</strong> ${esc(c.override.note)} <span class="muted">(${esc(overrideWhen(c, data.library))})</span></p>`
+                        : ""
+                    }</li>`,
                 )
                 .join("")}</ul>`
             : ""
@@ -607,6 +612,7 @@ details[open] > summary { margin-bottom: 14px; }
 .dots { letter-spacing: 2px; color: var(--accent); white-space: nowrap; }
 .row { margin-bottom: 6px; }
 .row.broke.some strong { color: var(--fail); }
+.row.not-compared.some > p strong { color: var(--warn); }
 .setaside { margin-top: 10px; }
 .foot { color: var(--muted); font-size: 14px; }
 `;

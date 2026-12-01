@@ -134,17 +134,27 @@ export function olderEvidence(item) {
 }
 
 // What keeps a page or PR body from being all green even when it is ready
-// for a PR: evidence from an earlier commit, or no code review yet. Plain
-// sentences; [] when there is nothing.
+// for a PR: evidence from an earlier commit, no code review yet, or a
+// failing saved check the owner said isn't this change's. Plain sentences;
+// [] when there is nothing.
 export function caveats(data) {
   const out = [];
   const older = data.checklist.filter((i) => olderEvidence(i)).map((i) => i.id);
   if (older.length) out.push(`Some evidence for ${older.join(", ")} is from an earlier commit.`);
   if (!data.review) out.push("The code hasn't been reviewed yet.");
+  const overridden = (data.library?.brokeIt ?? []).filter((c) => c.base === null && c.override).length;
+  if (overridden)
+    out.push(
+      `${overridden === 1 ? "1 saved check fails" : `${overridden} saved checks fail`} on this branch and couldn't be compared with ${data.base}; the owner said ${overridden === 1 ? "it isn't" : "they aren't"} this change's.`,
+    );
   return out;
 }
 
-// The library run in plain words: { summary, rows, setAside, stale }.
+// The library run in plain words: { summary, rows, setAside, stale,
+// broke, notCompared }. `broke` are the failures this ticket broke (compared
+// with the base); `notCompared` the ones that fail on the branch but
+// couldn't be compared, which count as this ticket's unless the owner
+// overrode them. Their row is there only when it has cases.
 export function libraryWords(data) {
   const lib = data.library;
   if (!lib)
@@ -153,19 +163,38 @@ export function libraryWords(data) {
       rows: [],
       setAside: "Checks set aside as unreliable: not known until the full set runs.",
       stale: null,
+      broke: [],
+      notCompared: [],
     };
-  const rows = [
-    { key: "broke", title: `Passes on ${data.base}, fails on this branch: this change broke it`, cases: lib.brokeIt },
-    { key: "already", title: `Fails on ${data.base} too: broken before this change`, cases: lib.alreadyBroken },
-    { key: "unreliable", title: "Passes only sometimes: set aside as unreliable", cases: lib.unreliable },
-  ];
+  const broke = lib.brokeIt.filter((c) => c.base !== null);
+  const notCompared = lib.brokeIt.filter((c) => c.base === null);
+  // A run that couldn't compare sorted nothing (a valid file never mixes
+  // the two), so it has only that row: no counts that read as measured.
+  const rows = notCompared.length
+    ? [{ key: "not-compared", title: `Fails on this branch, couldn't compare with ${data.base}: counts as broken by this change unless the owner says it isn't`, cases: notCompared }]
+    : [
+        { key: "broke", title: `Passes on ${data.base}, fails on this branch: this change broke it`, cases: broke },
+        { key: "already", title: `Fails on ${data.base} too: broken before this change`, cases: lib.alreadyBroken },
+        { key: "unreliable", title: "Passes only sometimes: set aside as unreliable", cases: lib.unreliable },
+      ];
   const skipped = lib.total - lib.passed - lib.failed;
   return {
     summary: `${plural(lib.total, "saved check")} ran at ${short(lib.commit)}: ${lib.passed} passed, ${lib.failed} failed${skipped ? `, ${skipped} skipped` : ""}.`,
     rows,
     setAside: `${plural(lib.setAside, "check")} set aside as unreliable.`,
     stale: lib.commit !== data.commit ? `These results are from commit ${short(lib.commit)}, not ${short(data.commit)}.` : null,
+    broke,
+    notCompared,
   };
+}
+
+// When the owner overrode a failure that couldn't be compared, in words:
+// "given at 1111111, 29 Nov 2026, 09:00 UTC, for the run at 3f9c2a7". Only
+// what the build checked: the commit they were shown (the run's, or one
+// before it), when they said it, and the run it is on now.
+export function overrideWhen(c, lib) {
+  const o = c.override;
+  return `given at ${short(o.givenAt)}, ${when(o.givenOn)}, for the run at ${short(lib.commit)}`;
 }
 
 // "30 Nov 2026, 14:05 UTC" from an ISO time.

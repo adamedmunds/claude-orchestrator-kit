@@ -870,6 +870,11 @@ function summary(data, verdicts, sha, file, print) {
             : "needs the owner's check"
       }`,
     );
+  // The owner's overrides in force, so they stay in view like owner checks.
+  const overridden = (data.library?.brokeIt ?? []).filter((c) => c.base === null && c.override);
+  print(`The owner's overrides on saved checks that couldn't be compared (${overridden.length})${overridden.length ? ":" : ""}`);
+  for (const c of overridden)
+    print(`  - "${c.test}" (${c.file}): not this ticket, given at ${short(c.override.givenAt)} for the run at ${short(data.library.commit)}: ${JSON.stringify(c.override.note)}`);
   const missing = prReadiness(data, sha);
   if (!missing.length) print(`Ready for a PR at ${at}.`);
   else {
