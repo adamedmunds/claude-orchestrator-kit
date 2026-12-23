@@ -37,6 +37,16 @@ Files adapted from pstack's skills/ folder:
   plugins/orchestrator-kit/agents/verifier.md, "Principles" section
       (which principle groups each agent carries, from the same index)
 
+Rules adapted from pstack's poteto-mode/ folder:
+
+  plugins/orchestrator-kit/agents/orchestrator.md, the "Bug tickets",
+  "Refactors" and "Review comments" rules, and
+  plugins/orchestrator-kit/agents/implementer.md, "Tests" section
+      (from playbooks/bug-fix.md, refactoring.md and babysit.md, and
+      references/bugbot-triage.md)
+  plugins/orchestrator-kit/agents/reviewer.md, "The bar" section
+      (from worker.md)
+
 Files adapted from pstack's show-me-your-work skill:
 
   plugins/orchestrator-kit/scripts/log-decision.mjs
