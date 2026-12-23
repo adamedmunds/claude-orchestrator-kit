@@ -31,6 +31,12 @@ describe("manifests", () => {
     assert.ok(entry, "no marketplace entry for the plugin");
     assert.equal(path.resolve(kit, entry.source), plugin);
   });
+  // Claude Code only fetches a plugin again when its version changes. With no
+  // version it goes by the commit, so every merge to main reaches installs.
+  test("no fixed version: it would keep installed copies on old code", () => {
+    assert.equal(manifest.version, undefined);
+    for (const p of market.plugins) assert.equal(p.version, undefined, p.name);
+  });
   test("the four agents are in agents/, named as the hooks and prompts expect", () => {
     const names = fs
       .readdirSync(path.join(plugin, "agents"))
