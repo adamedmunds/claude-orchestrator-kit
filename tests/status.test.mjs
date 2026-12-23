@@ -219,7 +219,7 @@ describe("the board", () => {
       fs.writeFileSync(path.join(repo.runs, run, "evidence", "library.json"), JSON.stringify({ setAside, ranAt }));
     }
     const out = ok(repo);
-    assert.equal(out, board(repo));
+    assert.equal(out, `${board(repo)}\n2 of 3 tickets in flight.\n`);
     assert.match(out, /^\| ABC-1 \| Pipes \\\| and lines \| 6\. check \| \*\*Waits for the owner:\*\* Try 2 things on your phone \| .* \| 3000 \| #12 \| abc-1-pipes-and-lines \|$/m);
     assert.match(out, /^\| ABC-4 \| Fourth \| 3\. build \| Waits for ABC-1 \|/m);
     assert.match(out, /^- \*\*Default port:\*\* ABC-1$/m);

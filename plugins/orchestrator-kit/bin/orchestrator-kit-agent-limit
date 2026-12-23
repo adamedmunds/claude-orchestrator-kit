@@ -1,0 +1,6 @@
+#!/bin/sh
+# How many tickets the orchestrator may have in flight at once (scripts/agent-limit.mjs):
+#   orchestrator-kit-agent-limit [<number> | default]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-agent-limit.cmd instead.
+exec node "$(dirname "$0")/../scripts/agent-limit.mjs" "$@"

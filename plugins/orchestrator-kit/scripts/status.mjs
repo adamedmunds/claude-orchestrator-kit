@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // Records where a ticket is, and writes the board from every ticket's record:
 //
-//   orchestrator-kit-status                          prints the board
+//   orchestrator-kit-status                          prints the board, and how
+//                                                    many more tickets fit
 //   orchestrator-kit-status <ticket> [options]       changes one ticket
 //
 // <ticket> is a key (abc-123) or a run folder's name, for a ticket with more
 // than one. See USAGE for the options, and status-lib.mjs for the file.
 // Exit 1, with nothing written, when a change can't be made.
 import fs from "node:fs";
-import { ASK_MAX, changeStatus, doingOf, HOLDS, kitRepo, StatusError, STEPS, WORKERS, writeBoard } from "./status-lib.mjs";
+import { ASK_MAX, changeStatus, doingOf, HOLDS, inFlight, kitRepo, limitOf, StatusError, STEPS, WORKERS, writeBoard } from "./status-lib.mjs";
 import { LinkError, WriteError } from "./kit-lib.mjs";
 
 const USAGE = `Usage: orchestrator-kit-status
@@ -92,16 +93,20 @@ try {
   const { id, change } = parse(argv);
   if (!id && Object.keys(change).length) throw new StatusError(`Which ticket?\n${USAGE}`);
   const repo = kitRepo(process.cwd());
+  const room = () => console.log(`${inFlight(repo)} of ${limitOf(repo).limit} tickets in flight.`);
   const moved = (file) => `board.md had been written by hand, so that copy is now ${file}. Cut it down to what the tickets' status files have no place for.`;
   if (!id) {
     const { board, adopted } = writeBoard(repo);
     console.log(fs.readFileSync(board, "utf8").trimEnd());
-    if (adopted) console.log(`\n${moved(adopted)}`);
+    console.log("");
+    room();
+    if (adopted) console.log(moved(adopted));
   } else {
     if (!Object.keys(change).length) throw new StatusError(`Nothing to change for ${id}.\n${USAGE}`);
     if (process.env.CLAUDE_CODE_SESSION_ID) change.session = process.env.CLAUDE_CODE_SESSION_ID;
     const { status, run, exists, adopted } = changeStatus(repo, id, change);
     console.log(`${status.ticket}: ${doingOf(status)}${status.waiting ? " (waits for the owner)" : ""}.${exists ? "" : ` New run folder: ${run}.`}`);
+    if (["queued", "agree", "merged", "dropped"].includes(change.step)) room();
     if (adopted) console.log(moved(adopted));
   }
 } catch (e) {

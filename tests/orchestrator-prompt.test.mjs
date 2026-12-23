@@ -317,6 +317,12 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(steps[12], /`orchestrator-kit-status '<ticket>' --answered`, stop the ticket's app[\s\S]*`orchestrator-kit-status '<ticket>' --step merged`/);
     assert.doesNotMatch(orch, /(update|add it to) the board/i);
   });
+  test("how many tickets at once: the number the status command prints, which only the owner changes", () => {
+    const several = section(orch, "Several tickets at once");
+    assert.match(several, /up to the owner's limit\. `orchestrator-kit-status` prints it/);
+    assert.match(several, /with `\/agent-limit`; never change it yourself\. Queue the tickets there's no room for/);
+    assert.doesNotMatch(orch, /maxTickets/); // the config's number isn't the limit once the owner has set one
+  });
   test("owner answers go in the draft, never in evidence.json", () => {
     const owner = steps[9];
     assert.match(owner, /Record each answer in the verifier's draft/);

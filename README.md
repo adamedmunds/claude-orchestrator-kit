@@ -14,7 +14,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
                    │     ├─▶ verifier   (Opus)  proves the done-checklist on the running app (one at a time)
                    │     └─▶ you: owner checks (one at a time) ─▶ PR with its evidence ─▶ you approve the merge
                    ├── ticket B ── .claude/worktrees/abc-2 (same steps, in parallel)
-                   └── ticket C ── ...                      (up to maxTickets, default 3)
+                   └── ticket C ── ...                      (3 at once, or your /agent-limit)
 ```
 
 ## Requirements
@@ -78,7 +78,7 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 
 | Part | What it does |
 | --- | --- |
-| `orchestrator` agent | The main session: understand, decide, worktree, brief with a done-checklist, build slice by slice, verify, whole-branch review, owner check, PR, merge on your say-so. Runs up to `maxTickets` tickets at once, records each ticket's step on a board and hands out the shared resources one at a time. Start it with `claude --agent orchestrator` in the main checkout. |
+| `orchestrator` agent | The main session: understand, decide, worktree, brief with a done-checklist, build slice by slice, verify, whole-branch review, owner check, PR, merge on your say-so. Runs up to three tickets at once, or [as many as you set](#parallel-tickets), records each ticket's step on a board and hands out the shared resources one at a time. Start it with `claude --agent orchestrator` in the main checkout. |
 | `implementer` agent | Opus. Builds one slice in its ticket's worktree, tests first for bugs and pure logic, commits, and ends its report with `WORKTREE: <path>`. |
 | `reviewer` agent | Opus, read-only. Reviews the diff in the ticket's worktree and ranks findings 🔴/🟡/🟢. A 🔴 or 🟡 needs a reproducing command or a concrete trace, or it drops to 🟢. |
 | `verifier` agent | Opus. Proves the done-checklist on the ticket's own dev server: Playwright acceptance scripts, real API requests, read-only SQL. Writes only `acceptance/` and the ticket's evidence folder. Marks what it can't drive as an owner check. |
@@ -102,6 +102,7 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 | `/kit-migrate` | Move a repo from the old per-repo kit to the plugin. |
 | `/kit-verify-guide`, `/kit-maintain-guide` | Write and prove the repo's verification guide; re-check it against the live app. |
 | `/factory` | Open the factory page; `/factory on` and `/factory off` put this repo on it and take it off. |
+| `/agent-limit` | How many tickets are worked on at once, each with one agent building it: `/agent-limit 20` sets it for this repo on this computer. |
 | `/refine` | Turn a ticket into one that's ready to start, with its done-checklist. |
 | `/how`, `/why`, `/teach` | Explain how part of the code works and why it is that way, with citations; explain a body of work plainly. |
 | `/blast-radius` | What a change could break beyond its diff, each risk rated on a 1–5 confidence scale. |
@@ -146,7 +147,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 | `verifyCommand` | non-empty string | What the implementer stop gate runs, in the implementer's worktree. |
 | `maxVerifyBounces` | whole number, 0 or more | How many times the stop gate sends an implementer back before letting it stop. |
 | `worktreesDir` | non-empty string | One worktree per ticket, inside the main checkout; must be gitignored. |
-| `maxTickets` | whole number, 1 or more | Tickets in flight at once. The orchestrator reads it; nothing enforces it. |
+| `maxTickets` | whole number, 1 or more | Tickets in flight at once, for everyone who hasn't set their own number with `/agent-limit`. The orchestrator is told it; nothing enforces it. |
 | `worktreeCopy` | list of non-empty strings | Gitignored files copied from the main checkout into a new worktree, never printed. |
 | `worktreeSetup` | list of strings or `{ "dir": string, "command": string }` | Run in a new worktree, for example `{ "dir": "apps/web", "command": "npm ci" }`. |
 | `ticketPattern` | non-empty string (a regular expression) | Ticket keys, matched lowercased; also the worktree folder name. |
@@ -158,7 +159,9 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 
 ## Parallel tickets
 
-**Starting.** Run one orchestrator session in the main checkout, which stays on `main` (the first protected branch). Hand it tickets as they come; it runs up to `maxTickets` at once and queues the rest. For each ticket it runs `orchestrator-kit-wt add <ticket> <slug>`, which fetches, creates `.claude/worktrees/<ticket>` on `feat/<ticket>-<slug>` from `origin/main` (or `--base <epic>`), copies `worktreeCopy`, runs `worktreeSetup` and unsets the upstream, so a bare `git push` never targets `main`. After the merge it runs `orchestrator-kit-wt remove <ticket>`, which refuses while the worktree has uncommitted changes, commits that aren't on the remote, or gitignored files in its notes folder.
+**Starting.** Run one orchestrator session in the main checkout, which stays on `main` (the first protected branch). Hand it tickets as they come; it runs up to `maxTickets` at once (3 by default) and queues the rest. For each ticket it runs `orchestrator-kit-wt add <ticket> <slug>`, which fetches, creates `.claude/worktrees/<ticket>` on `feat/<ticket>-<slug>` from `origin/main` (or `--base <epic>`), copies `worktreeCopy`, runs `worktreeSetup` and unsets the upstream, so a bare `git push` never targets `main`. After the merge it runs `orchestrator-kit-wt remove <ticket>`, which refuses while the worktree has uncommitted changes, commits that aren't on the remote, or gitignored files in its notes folder.
+
+**More at once.** `/agent-limit 20` lets 20 tickets be in flight, each with one agent building it, and `/agent-limit default` goes back to `maxTickets`. It counts straight away, also for a session that is already running. The number is kept in the git settings of your copy of the repo, so there is nothing to commit and nobody else gets it. Building and reviewing speed up with it; the shared things below still go one ticket at a time, so with many tickets they queue there. Each ticket also costs a full copy of the repo with its packages, and its share of your Claude usage. Claude Code itself runs 64 agents per session at most (`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` changes that).
 
 **What's shared.** Everything not in git lives once, in the main checkout: the notes folder (`<notesDir>/runs/board.md` lists every ticket in flight, written by `orchestrator-kit-status`; briefs, ledgers, evidence and mockups are per ticket), the local stack and the database. The orchestrator hands these out **one at a time**:
 
