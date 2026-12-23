@@ -15,6 +15,12 @@
 // report without the line may stop: there's nothing to verify yet, and the
 // orchestrator re-runs verify itself.
 //
+// A folder in another repo (a ticket that spans repos) can't be checked from
+// here, so the implementer may stop the first time, loudly: the scope
+// warnings file says its changes weren't checked (stop-gate.mjs's
+// warnLoudly). It's still sent back when its brief names a worktree of this
+// repo and not that folder.
+//
 // Before verify, it checks the implementer left the verifier's files alone,
 // by any tool (Bash and PowerShell included; see scope.mjs): nothing changed
 // under acceptance/ in its folder since it started, and none of its
@@ -25,14 +31,14 @@
 // (not a kit repo) it lets the implementer stop. In a kit repo, if the gate itself can't tell (git gives no
 // answer, orchestrator-kit.json exists but can't be used, a state file can't
 // be read or written), it sends the implementer back instead of letting it
-// stop, within the same budget.
+// stop, within the same budget, and then lets it stop loudly.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULTS, findConfigRoot, IMPLEMENTER, loadConfig, projectRoot, readStdin } from "./config.mjs";
 import { inAcceptance, judge, settle } from "./scope.mjs";
-import { blocked, namedCheckouts, reports, sendBack, spawnPrompt, warnLoudly, worktreeLine } from "./stop-gate.mjs";
-import { fromBashPath, GitUnknown, mainRoot, samePath, spawnRetry, worktrees } from "./worktrees.mjs";
+import { blocked, elsewhereWarning, namedCheckouts, reports, sendBack, spawnPrompt, warnLoudly, worktreeLine } from "./stop-gate.mjs";
+import { fromBashPath, GitUnknown, inOtherRepo, mainRoot, samePath, spawnRetry, worktrees } from "./worktrees.mjs";
 
 const STDERR_LINES = 40; // tail of verify's stderr shown in the bounce message
 
@@ -89,8 +95,18 @@ try {
 // (stop_hook_active) stops it bouncing forever. A BLOCKED report without a
 // WORKTREE line may still stop, as it can when the gate works.
 function failed(e) {
+  const why = e?.message ?? e;
   const texts = reports(input);
-  if (blocked(texts) && !worktreeLine(texts)) process.exit(0);
+  // Lets it stop, loudly: nothing was checked.
+  const stopLoudly = (line) => {
+    let notesDir = DEFAULTS.notesDir;
+    try {
+      notesDir = loadConfig(kitRoot)?.notesDir ?? notesDir;
+    } catch {}
+    warnLoudly({ main: kitRoot, notesDir, agent: IMPLEMENTER, agentId: id, worktree: worktreeLine(texts), lines: [line] });
+  };
+  if (blocked(texts) && !worktreeLine(texts))
+    stopLoudly(`its report is BLOCKED with no WORKTREE line, and the stop check couldn't run: ${why}`);
   let bounces = input.stop_hook_active ? maxBounces : 0;
   try {
     if (counterFile && fs.existsSync(counterFile))
@@ -100,7 +116,7 @@ function failed(e) {
     try {
       if (counterFile) fs.rmSync(counterFile, { force: true });
     } catch {}
-    process.exit(0);
+    stopLoudly(`sent back ${bounces} time(s), and it's still so: the stop check couldn't run: ${why}`);
   }
   // The count only rises if the write worked; if it didn't, the counter can't
   // end the bouncing, so the loop guard must.
@@ -111,9 +127,9 @@ function failed(e) {
       saved = true;
     }
   } catch {}
-  if (!saved && input.stop_hook_active) process.exit(0);
+  if (!saved && input.stop_hook_active) stopLoudly(`the stop check couldn't run: ${why}`);
   sendBack(
-    `The stop check failed (${e?.message ?? e}); try again (attempt ${bounces + 1} of ${maxBounces}). Keep the \`WORKTREE:\` line at the end of your report.`,
+    `The stop check failed (${why}); try again (attempt ${bounces + 1} of ${maxBounces}). Keep the \`WORKTREE:\` line at the end of your report.`,
   );
 }
 
@@ -204,19 +220,24 @@ function gate() {
   loud = { main, notesDir: config.notesDir, worktree: claimed ?? null };
 
   // The worktrees it was sent to, if its spawn prompt names any.
-  const given = namedCheckouts(spawnPrompt(input), all.slice(1));
+  const prompt = spawnPrompt(input);
+  const given = namedCheckouts(prompt, all.slice(1));
   let dir = null;
+  let elsewhere = null; // the folder it worked in, when that's in another repo
   if (claimed) {
     const want = path.resolve(main, fromBashPath(claimed));
-    dir = all.find((w) => samePath(w, want));
-    if (!dir)
+    dir = all.find((w) => samePath(w, want)) ?? null;
+    if (!dir && inOtherRepo(want, main)) elsewhere = want;
+    if (!dir && !elsewhere)
       bounce(
         `Your report says WORKTREE: ${want}, which isn't a checkout of this repo ({n}). Use the absolute path of the worktree you were given. Checkouts: ${all.join(", ")}`,
+        `its WORKTREE line names ${want}, which isn't a checkout, so nothing was checked`,
       );
-    if (lineClaim && given.length && !given.some((g) => samePath(g, dir)))
+    const sentThere = dir ? given.some((g) => samePath(g, dir)) : namedCheckouts(prompt, [elsewhere]).length > 0;
+    if (lineClaim && given.length && !sentThere)
       bounce(
-        `Your report says WORKTREE: ${dir}, but you were sent to ${given.join(", ")} ({n}). Work in the worktree you were given and name it on the WORKTREE line; if you changed files somewhere else by mistake, say so in your report.`,
-        `its WORKTREE line names ${dir}, but its brief names ${given.join(", ")}`,
+        `Your report says WORKTREE: ${want}, but you were sent to ${given.join(", ")} ({n}). Work in the worktree you were given and name it on the WORKTREE line; if you changed files somewhere else by mistake, say so in your report.`,
+        `its WORKTREE line names ${want}, but its brief names ${given.join(", ")}`,
       );
   } else if (blockedNoLine) {
     // Nothing to verify; the scope check judges the worktree it was given (if
@@ -224,11 +245,13 @@ function gate() {
     dir = given.length === 1 ? given[0] : null;
   } else if (all.length > 1) {
     bounce(
-      `End your report with a line \`WORKTREE: <absolute path>\` naming the folder you worked in, so verify runs there ({n}). Checkouts: ${all.join(", ")}`,
+      `End your report with a line \`WORKTREE: <absolute path>\` naming the folder you worked in, so verify runs there ({n}). Checkouts: ${all.join(", ")}. If you were sent to another repo, name your folder there.`,
+      "its report has no WORKTREE line, so nothing was checked",
     );
   } else dir = main;
-  if (dir && folderFile) fs.writeFileSync(folderFile, dir);
-  loud.worktree = dir ?? loud.worktree;
+  const folder = dir ?? elsewhere;
+  if (folder && folderFile) fs.writeFileSync(folderFile, folder);
+  loud.worktree = folder ?? loud.worktree;
 
   // The verifier's files, changed by any tool since the implementer started
   // (scope.mjs): acceptance/ in its folder and in the main checkout, and the
@@ -265,6 +288,12 @@ function gate() {
     warnings.push(
       `acceptance/ files changed during the run, but ${recorded ? "they already had uncommitted changes when it started, so they may not be its doing" : "whose they are is unknown"}: ${unsure.map(where).join(", ")}`,
     );
+  // Nothing in the other repo can be judged, and evidence that changed here
+  // meanwhile may be another ticket's verifier at work: reported, not blamed.
+  if (elsewhere) {
+    if (evidence.length) warnings.push(`ticket evidence changed during the run (whose doing is unknown): ${evidence.join(", ")}`);
+    pass([elsewhereWarning(elsewhere), ...warnings]);
+  }
   if (mine.length || evidence.length) {
     const byDir = {};
     for (const f of mine) (byDir[f.dir] ??= []).push(f.path);

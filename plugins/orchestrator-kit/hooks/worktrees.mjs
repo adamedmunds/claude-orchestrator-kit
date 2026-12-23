@@ -92,6 +92,14 @@ export function mainRoot(from) {
   return common ? path.dirname(path.resolve(common)) : null;
 }
 
+// Whether `dir` is in a git repo, and not the one whose main checkout is
+// `main`. False for a folder that doesn't exist or isn't in a repo; throws
+// GitUnknown if git can't tell.
+export function inOtherRepo(dir, main) {
+  const its = mainRoot(dir);
+  return its !== null && !samePath(realPath(its), realPath(main));
+}
+
 // Every checkout of the repo (main checkout first), as resolved absolute paths.
 // Empty outside a git repo; throws GitUnknown if git can't tell.
 export function worktrees(from) {
