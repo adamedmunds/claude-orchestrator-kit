@@ -1,0 +1,6 @@
+#!/bin/sh
+# The factory view, a local page of what is being worked on (scripts/factory.mjs):
+#   orchestrator-kit-factory [on | off [<repo folder>]] [--no-open]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-factory.cmd instead.
+exec node "$(dirname "$0")/../scripts/factory.mjs" "$@"

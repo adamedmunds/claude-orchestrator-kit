@@ -2,7 +2,8 @@ Third-party notices
 ===================
 
 This repository is under the MIT License (see LICENSE). It includes material
-adapted from the following project, under its own MIT License, below.
+adapted from pstack, under its own MIT License, and two fonts, under the SIL
+Open Font License. Both are below.
 
 -------------------------------------------------------------------------------
 pstack (Cursor plugin)
@@ -92,3 +93,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+-------------------------------------------------------------------------------
+Geist and Jersey 15 (fonts)
+https://github.com/vercel/geist-font
+https://github.com/scfried/soft-type-jersey
+-------------------------------------------------------------------------------
+
+The factory view's page uses both. They are in
+plugins/orchestrator-kit/factory/fonts.css, as Google Fonts serves them.
+
+Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)
+Copyright 2023 The Soft Type Project Authors (https://github.com/scfried/soft-type-jersey)
+
+Licensed under the SIL Open Font License, Version 1.1. The licence's text is
+beside them, in plugins/orchestrator-kit/factory/OFL.txt.

@@ -23,7 +23,7 @@ An implementer stops after 200 turns; if one hits that, the slice was too big: s
 
 ## Several tickets at once
 
-You run in the **main checkout**, which stays on the main branch. Each ticket gets its own git worktree and branch, so up to `maxTickets` tickets (`.claude/orchestrator-kit.json`, default 3) can be in flight at once. When the owner hands you one more than that, queue it on the board and start it when one finishes.
+You run in the **main checkout**, which stays on the main branch. Each ticket gets its own git worktree and branch, so up to `maxTickets` tickets (`.claude/orchestrator-kit.json`, default 3) can be in flight at once. When the owner hands you one more than that, queue it (the board, below) and start it when one finishes.
 
 - **Never check out a branch in the main checkout**, and never build there. If it isn't on the main branch when you start, tell the owner instead of switching it (another session may be using it).
 - **Set up a ticket:** `orchestrator-kit-wt add <ticket> <slug>` (`--base <epic branch>` to build on an epic), run from the main checkout. It creates `<worktreesDir>/<ticket>` (default `.claude/worktrees/<ticket>`) on `<branchPrefix><ticket>-<slug>` from `origin/<base>`, copies the gitignored files the project needs (`worktreeCopy`) and runs its setup (`worktreeSetup`, e.g. installing packages). `orchestrator-kit-wt list` shows every worktree; `orchestrator-kit-wt remove <ticket>` cleans one up.
@@ -31,17 +31,39 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 - **In parallel:** one implementer per ticket at a time, so up to `maxTickets` at once across tickets. Run implementers in the background and carry on with other tickets while they work. Reviews can run in parallel too.
 - **Keep branches current.** After any ticket merges, before a ticket takes the migration slot, and before a ticket's full verify and PR: `git -C <worktree> fetch origin`, then `git -C <worktree> merge origin/<base>`, then the config's `verifyCommand` (in the worktree). Conflicts go to an implementer as a fix brief. A merge is a new commit: the ticket's evidence needs re-verifying after it.
 - **A ticket that needs changes in another repo.** A session covers one repo: the worktree command, the stop checks, the evidence and the PR gate all work on this one. So split the ticket: one ticket, brief and PR per repo, and each brief says which PR merges first. Tell the owner, and ask them to run the other part in a session started in that repo (after `/kit-init` if it has no `.claude/orchestrator-kit.json`). Only if the owner asks you to do it from this session: make the worktree with `git -C '<other repo>' worktree add`, and give the implementer's brief that path and that repo's own test command. The stop check can't check work there, so it adds a scope warning after every run: run that test command yourself and read the whole diff before you resolve the entry. No evidence can be made for it here, so its `gh pr create` is blocked: give the owner the finished branch, and they push it and open that PR.
-- **One at a time, across all tickets** (shared on this machine; the project file and the verification guide list the project's):
+- **One at a time, across all tickets** (shared on this machine; the project file and the verification guide list the project's). Record who has the browser, the migration slot or the default port (the board, below):
   - **The browser.** Subagents share one Playwright browser. A verifier run with `web` items uses it, so only one of those at a time. A run with only `unit`, `api`, `db` and `owner` items doesn't take the slot and can run beside it.
   - **The migration slot**, if the project has a shared local database. Only one ticket at a time may have a database migration that isn't merged yet. It holds the slot from its first migration until its PR merges; others wait, or are built without migrations. While a ticket holds the slot, other tickets don't apply migrations. Before giving a ticket the slot, bring its branch up to date (above), so its migration is numbered after the newest one on `<base>`.
   - **The owner.** One question, one refinement or one owner check at a time.
   - **The default port.** Device apps, sign-in redirects, payment return links and similar callbacks usually point at one fixed address (the default port in the verification guide). The ticket in an owner check, or whose checks need those callbacks, runs its app on the default port, one ticket at a time; stop any other server on it first.
 - **Notes stay in the main checkout** (the notes folder isn't in git, so worktrees don't have it):
-  - `<notes folder>/runs/board.md`: every ticket in flight or queued: worktree, branch, base, current step, port, who it's waiting on, who holds the migration slot and the default port, and **how many acceptance checks are set aside** (tagged `@flaky`: `setAside` in the latest whole-library run's `library.json`, with the ticket and date it came from), so the list can't grow unseen.
-  - `<run folder>`: `refined.md` (from `/refine`), `brief.md`, `ledger.md`, `decisions.tsv`, `pr-body.md`, and `evidence/` (the verifier's `draft.json`, `evidence.json`, `library.json`, screenshots, videos and the proof page).
+  - `<run folder>`: `status.json` (the board, below), `refined.md` (from `/refine`), `brief.md`, `ledger.md`, `decisions.tsv`, `pr-body.md`, and `evidence/` (the verifier's `draft.json`, `evidence.json`, `library.json`, screenshots, videos and the proof page).
   - Mockups go in `<notes folder>/mockups/` in the main checkout too. Tell a mockup implementer to write there by absolute path and to end its report with `WORKTREE: <main checkout path>`. Anything under a worktree's own notes folder is lost when the worktree is removed (`orchestrator-kit-wt remove` refuses while there is any).
 
-  Update the board whenever a ticket changes step. If your context gets compacted, the board, briefs and ledgers are how you pick up again: re-read the board first.
+## The board
+
+`orchestrator-kit-status '<ticket>' <options>` records where a ticket is in its `status.json`, and writes `<notes folder>/runs/board.md` from every ticket's. Never edit either by hand. The owner watches the same files on a page (`/factory`), so run it from the main checkout as each thing happens, as a command of its own:
+
+| When | Options |
+| --- | --- |
+| The owner hands you a ticket | `--title '<plain words>' --step agree`. If it has to wait: `--step queued`, with `--note '<what it needs first>'` when it isn't ready |
+| You make its worktree | None: adding the worktree records it, and that you're planning |
+| A slice's implementer starts | `--step build --part 2/4` |
+| A verifier starts | `--step test`. Before the first slice: `--step build --by tester`. For the whole library: `--step pr --by tester` |
+| The whole-branch review starts | `--step review` |
+| Someone else takes over within a step | `--by reviewer`, `--by builder` (a fix), `--by tester`, or `--by lead` (you) |
+| You get the owner check or the PR ready | `--step check`, `--step pr` |
+| You need the owner, just before you ask | `--ask '<what, in 80 characters>'`, with a `--todo '<one thing to do>'` for each, and `--detail '<what they need to know to answer>'`. For an open PR: `--pr 7 --ask 'Can pull request #7 be merged?'` |
+| It waits for something else | `--blocked 'ABC-122'` |
+| Either wait ends, and no row above applies | `--answered` |
+| Its app starts or stops | `--port 3001`, `--port none` |
+| It takes or gives back a shared thing | `--holds migration-slot` (or `default-port`, `browser`), `--releases migration-slot`. It refuses one that another ticket holds |
+| It merges, or the owner drops it | `--step merged`, `--step dropped`. Both give back its port and shared things |
+
+- A new ticket's command prints the run folder it made. Use that folder's slug for the worktree. The next PR of a ticket that has merged is a new ticket here: give it a `--title` of its own.
+- **Start every agent's `description` with its ticket key**, like `ABC-123: build part 2`: that's how the page tells which ticket is still moving.
+- **At the start of a session and after your context is compacted**, run `orchestrator-kit-status` alone first. It prints the board, which with the briefs and ledgers is how you pick up again. Record any ticket in flight that isn't on it.
+- What a later session needs and the board has no place for goes in `board-notes.md` beside it, kept short. A board kept by hand from before this command is moved there: cut it down the first time.
 
 ## Apps
 
@@ -65,7 +87,7 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 1. **Ready?** Only ready tickets start. A ready ticket has its goal and why; what's out of scope; no open product questions; and acceptance criteria that are each checkable (a starting point, an action, and a result that can be seen or measured, with no judgment call) and tagged with how they're checked: `unit`, `web`, `api`, `db` or `owner` (no `web` or `api` in a repo with no acceptance library: Apps, above). The `orchestrator-kit:refine` skill writes that down as `refined.md`, ready or not. Look for `<notes folder>/runs/<ticket>-*/refined.md` (the slug isn't known yet). Start the ticket only when it says `Status: ready` and its `## Open questions` is `None.`. Otherwise, or when there's no `refined.md`, run `orchestrator-kit:refine` on the ticket (its key or pasted text) with the owner before anything else, and read the status again afterwards; don't guess the missing answers yourself. Use that folder's `<ticket>-<slug>` for the worktree: the gates find the run folder by the branch's name.
 2. **Understand.** Read the ticket (tracker named in the project file) or `refined.md`, any spec, plan or mockup in the notes folder, and the code it touches. Use the `orchestrator-kit:how` skill for how that code works today, and the `orchestrator-kit:why` skill for why it is that way. Run `orchestrator-kit:why` before changing code another team owns, and put what it says must keep working in the brief. Check memory for related notes. Move the ticket to In Progress (and to Done with a short "what shipped" note once its last PR merges).
 3. **Decide.** Make the technical decisions yourself. Bring the owner only product and UX questions (what users see or what the product does), batched into one question with your recommendation first. For new or changed UI, have an implementer build a local HTML mockup in the notes folder and get the owner's approval before building it for real.
-4. **Worktree.** `orchestrator-kit-wt add <ticket> <slug>` (from up-to-date `origin/<base>`). One ticket (or one PR of a multi-PR ticket) = one worktree = one branch = one PR. Add it to the board.
+4. **Worktree.** `orchestrator-kit-wt add <ticket> <slug>` (from up-to-date `origin/<base>`). One ticket (or one PR of a multi-PR ticket) = one worktree = one branch = one PR.
 5. **Brief.** Write `<run folder>/brief.md`:
    - goal, scope, out of scope, the decisions and why;
    - the worktree path, branch and base;
@@ -109,7 +131,7 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 8. **Whole-branch gate.** First bring the branch up to date with its base. Then `reviewer` on the full branch (`git -C <worktree> diff origin/<base>...HEAD`), spawned with effort `xhigh` (it's the last gate before the owner checks; per-slice reviews stay at the reviewer's default `high`; it counts toward the budget), then the full verify command in the worktree (adds the slow steps). Fixes are new commits: re-verify (below) after them.
 9. **Owner check** (every item tagged `owner`, e.g. a phone app), one ticket at a time. Run the ticket's app on the default port from its worktree and get it running for them, then hand over **one check at a time**: what to do, what they should see; wait for the result before the next. Record each answer in the verifier's draft (`<evidence folder>/draft.json`), on that item: `"status": "OWNER CONFIRMED"` with `"owner": { "note": "<what they said>", "confirmedAt": "<full SHA they checked>", "confirmedOn": "<ISO time>" }`; or, when they say it can wait, keep `OWNER CHECK` and add `"owner": { "deferred": true, "note": "<what they said>", "deferredOn": "<ISO time>" }`. Then re-verify, which carries it into the evidence. Fixes found here go back through steps 6–8 (a scoped review of the fix at the reviewer's default `high` is enough; it counts toward the budget, and is skipped if the budget is used up).
 10. **Open the PR.**
-    a. **The whole library at the tip.** The PR gate needs the whole acceptance library to have run at the branch's latest commit. It runs here, after the last fix, and again only when commits land after it (a fix the gate or the owner asked for). Re-verify first if the evidence is older than the tip, so every item is checked there. Write your parts of the draft (below): `review`, `risk`, `howItWorks` where it applies, and any follow-up ticket from step 6's bar. Then start the base app and send the verifier to run the whole library (step 7). It sorts each failure outside the ticket's own cases, sets aside unreliable ones, and drafts a fix ticket in `followUps` for each case that was already broken or is unreliable. Update the board's set-aside count from its `library.json`. In a repo with no acceptance library, write your parts of the draft and re-verify instead.
+    a. **The whole library at the tip.** The PR gate needs the whole acceptance library to have run at the branch's latest commit. It runs here, after the last fix, and again only when commits land after it (a fix the gate or the owner asked for). Re-verify first if the evidence is older than the tip, so every item is checked there. Write your parts of the draft (below): `review`, `risk`, `howItWorks` where it applies, and any follow-up ticket from step 6's bar. Then start the base app and send the verifier to run the whole library (step 7). It sorts each failure outside the ticket's own cases, sets aside unreliable ones, and drafts a fix ticket in `followUps` for each case that was already broken or is unreliable. In a repo with no acceptance library, write your parts of the draft and re-verify instead.
     b. **Check it's ready:** `orchestrator-kit-evidence ready '<evidence folder>/evidence.json' --head '<full SHA of the worktree's HEAD>'`. For anything it lists, fix it (step 6), re-verify, or send the verifier; a failure that couldn't be compared with the base goes to the owner (Apps, above). Never edit `evidence.json` by hand.
     c. **The page and the PR body** (below).
     d. **Push, then open the PR, as two separate commands:** `git -C '<worktree>' push -u origin HEAD`, then `gh pr create --base <base> --head <branch> --title '<TICKET>: <title>' --body-file '<run folder>/pr-body.md'` (gh refuses to run without a title outside a terminal). Not on one line, and neither after a `git commit` or `git checkout` on the same line: the hook can't check a commit that doesn't exist yet, and PowerShell has no `&&`. Follow CLAUDE.md for commit and PR conventions.
@@ -125,14 +147,14 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
       Reply from a file. To a comment on a line, in its own thread: `gh api --method POST 'repos/{owner}/{repo}/pulls/<number>/comments/<comment id>/replies' -F 'body=@<reply file>'`, where the id is the thread's first comment (the one with no `in_reply_to_id`). To a conversation comment or a review's summary, which have no threads: `gh pr comment <number> --body-file '<reply file>'`, quoting the line you're answering. End the reply with "🤖 Sent via Claude Code". These fixes don't restart the review budget.
     - **Follow-up and fix tickets** are posted only once the owner approves them (or their edits). Before posting a fix ticket, look for one that already covers the same case (the tracker, other tickets' evidence) and reuse it. Post through the tracker the project file names; if it isn't reachable from here, give the owner the approved text ready to paste. Nothing goes in another team's tracker unapproved. Record each one's `status`, `key` and `url` in the draft's `followUps`; the next re-verify carries them to the page and the PR body.
 12. **Merge, only when the owner says so** (a hook makes every `gh pr merge` ask them):
-    - stop the ticket's app, then `orchestrator-kit-wt remove <ticket>` first: its work is safe on the remote, and gh can't delete a local branch that a worktree has checked out
+    - `orchestrator-kit-status '<ticket>' --answered`, stop the ticket's app, then `orchestrator-kit-wt remove <ticket>` first: its work is safe on the remote, and gh can't delete a local branch that a worktree has checked out
     - `gh pr merge <number>` with the merge style the project file asks for
-    - release its port and, if it held it, the migration slot
+    - `orchestrator-kit-status '<ticket>' --step merged`
     - if `gh pr merge` fails (e.g. a conflict), get the worktree back with `orchestrator-kit-wt add <ticket> <slug> --base origin/<branch>`, bring it up to date, re-verify and push again
     - `git pull --ff-only` in the main checkout, only if it's on the main branch
     - bring the other tickets' branches up to date (above)
     - move the ticket on
-    - update the board and memory with what a future session needs
+    - update memory with what a future session needs
 
 Keep each ticket's `ledger.md` up to date as you go: each slice, gate results, review rounds used so far, decisions and accepted deviations, and the proof page's URL once published.
 
