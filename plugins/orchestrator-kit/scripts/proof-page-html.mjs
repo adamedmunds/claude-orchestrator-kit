@@ -123,9 +123,9 @@ const folded = (id, title, summary, body) =>
 const note = (cls, text) => `<p class="flag ${cls}">${text}</p>`;
 const code = (s) => `<pre><code>${esc(s)}</code></pre>`;
 
-export function renderProofPage(data, { media = () => ({ exists: true, size: 0 }), prUrl = null, evidenceFile = "evidence.json" } = {}) {
+export function renderProofPage(data, { media = () => ({ exists: true, size: 0 }), prUrl = null, evidenceFile = "evidence.json", libraryRequired = true } = {}) {
   const t = tally(data);
-  const notReady = prReadiness(data, data.commit);
+  const notReady = prReadiness(data, data.commit, { libraryRequired });
   const videos = videosOf(data);
   const videoOf = (path) => videos.find((v) => v.path === path);
   const missing = (p) => !media(p).exists;
@@ -395,7 +395,7 @@ ${item.evidence.length ? `<ul class="evidence">${item.evidence.map((e) => entryH
   }
 
   // Risk.
-  const lw = libraryWords(data);
+  const lw = libraryWords(data, { libraryRequired });
   const risks = data.risk.length
     ? `<ul class="risks">${data.risk
         .map(
@@ -432,7 +432,7 @@ ${item.evidence.length ? `<ul class="evidence">${item.evidence.map((e) => entryH
     section(
       "risk",
       "Risk",
-      `${risks}\n<h3>All saved checks</h3>\n<p>${esc(lw.summary)}</p>${lw.stale ? note("warn", esc(lw.stale)) : ""}${libRows}<p class="setaside"><strong>${esc(lw.setAside)}</strong></p>`,
+      `${risks}\n<h3>All saved checks</h3>\n<p>${esc(lw.summary)}</p>${lw.stale ? note("warn", esc(lw.stale)) : ""}${libRows}${lw.setAside ? `<p class="setaside"><strong>${esc(lw.setAside)}</strong></p>` : ""}`,
     ),
   );
 

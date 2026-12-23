@@ -196,6 +196,9 @@ describe("the rest of the skill", () => {
     for (const kind of ["api", "db"])
       assert.match(skill, new RegExp(`^\\| \`${kind}\` \\| [^|]*that the product defines or that already exists`, "m"), kind);
   });
+  test("a repo with no acceptance library gets no web or api criteria", () => {
+    assert.match(skill, /In a repo whose `\.claude\/orchestrator-kit\.json` has `"acceptance": false`, only `unit`, `db` or `owner`/);
+  });
   test("tags owner only for the project file's owner-only checks, or what truly needs a person", () => {
     assert.ok(step(1).includes("`## Owner-only checks` lists what only the owner can check."));
     assert.match(skill, /^\| `owner` \| a check that the project file's `## Owner-only checks` lists, or that truly needs a person/m);

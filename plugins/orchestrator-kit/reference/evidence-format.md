@@ -31,7 +31,7 @@ Check a file with `orchestrator-kit-evidence check '<file>'`, and whether it is 
 | `checklist` | array | The done-checklist, one entry per item, in the brief's order. At least one. See **Checklist items**. |
 | `changedCases` | object or `null` | Changes to existing acceptance cases. `null` only before the changed-cases check has run. See **Changed cases**. |
 | `testsFailBefore` | object or `null` | The tests-fail-before check. `null` only before it has run; when the ticket adds or changes no unit or integration tests, it is an object with `tests: []`, so the check is still pinned to a commit. See **Tests that prove it**. |
-| `library` | object or `null` | The last run of the whole acceptance library. `null` until it has run. See **Library**. |
+| `library` | object or `null` | The last run of the whole acceptance library. `null` until it has run, and always in a repo with no library (`"acceptance": false` in its kit config). See **Library**. |
 | `decisions` | array | Rows from the ticket's decision log (`decisions.tsv`), oldest first. May be empty. |
 | `review` | object or `null` | Code review summary; `null` before review. |
 | `risk` | array | Blast-radius risks. May be empty. |
@@ -201,10 +201,12 @@ The last run of the whole acceptance library, with failures outside this ticket'
 3. every item is `PASS` checked at `<head>`, `OWNER CONFIRMED` (at any commit), or `OWNER CHECK` with `owner.deferred`;
 4. `changedCases` is present, taken at `<head>`, and every flagged change has a reason;
 5. `testsFailBefore` is present and was run with the test files from `<head>` (`tests: []` when there are none);
-6. `library` is present, every case in its `brokeIt` is one that couldn't be compared (`base: null`) and that the owner overrode (none that was compared, and none without an `override`), `ticketFailed` is 0, and every failure is sorted (it may have run at an earlier commit: the whole library re-runs before the PR opens and again only when a base merge touches the ticket's areas).
+6. `library` is present, every case in its `brokeIt` is one that couldn't be compared (`base: null`) and that the owner overrode (none that was compared, and none without an `override`), `ticketFailed` is 0, and every failure is sorted (it may have run at an earlier commit: the whole library re-runs before the PR opens and again only when a base merge touches the ticket's areas). In a repo whose kit config says `"acceptance": false`, a `null` `library` is enough; a run that is there is still judged.
 
 It lists everything that falls short, not just the first.
 
 The file can't show that its checklist is the whole of the brief's: an item left out is simply missing. So the PR gates (the command guard) also compare the checklist ids against the ticket's brief (`<notes folder>/runs/<ticket>-<slug>/brief.md`, the list under its `Done checklist` heading).
 
-The gates add two rules of their own. **Opening a PR** (`gh pr create`) needs the whole library to have run at `<head>` itself, and origin's copy of the branch to be at `<head>`. **Pushing to a branch with an open PR** accepts a library run at `<head>` or a commit before it on the branch (owner's decision, 2026-11-30: a review fix needn't re-run the whole library). Both quote the text they take from this file in their messages, since an agent wrote it. `ready` checks neither.
+The gates add two rules of their own. **Opening a PR** (`gh pr create`) needs the whole library to have run at `<head>` itself, and origin's copy of the branch to be at `<head>`. **Pushing to a branch with an open PR** accepts a library run at `<head>` or a commit before it on the branch (owner's decision, 2026-11-30: a review fix needn't re-run the whole library). Both quote the text they take from this file in their messages, since an agent wrote it. `ready` checks neither. In a repo whose kit config says `"acceptance": false`, neither needs a library run; every other rule holds.
+
+That config is the main checkout's, never the ticket branch's own copy, so a branch can't waive its own check. `ready` finds it from the folder the evidence file is in; without one, or with one it can't read, the library is needed.

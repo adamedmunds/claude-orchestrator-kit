@@ -8,7 +8,8 @@
 //       exit 0 when the file is valid; otherwise exit 1 and list each problem
 //   orchestrator-kit-evidence ready <evidence.json> --head <sha>
 //       exit 0 when the file is enough to open or update a PR at commit
-//       <sha> (full SHA); otherwise exit 1 and list what's missing
+//       <sha> (full SHA); otherwise exit 1 and list what's missing. The
+//       repo's kit config says whether a library run is needed
 //   orchestrator-kit-evidence draft-format
 //       prints the draft's format (reference/evidence-draft.md)
 //   orchestrator-kit-evidence build --draft <draft.json> --worktree <dir>
@@ -40,6 +41,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { needsLibraryAt } from "../hooks/config.mjs";
 import { EVIDENCE_FILE, planBuild, tally, writeBuild } from "./evidence-build.mjs";
 import { prReadiness, readEvidence } from "./evidence-format.mjs";
 
@@ -103,7 +105,7 @@ if (cmd === "ready") {
     console.log(`Not ready: ${errors[0]}`);
     process.exit(1);
   }
-  const missing = prReadiness(data, head);
+  const missing = prReadiness(data, head, { libraryRequired: needsLibraryAt(path.dirname(path.resolve(args[0]))) });
   if (missing.length) {
     console.log(`Not ready for a PR at ${head.slice(0, 7)}:`);
     for (const m of missing) console.log(`  - ${m}`);

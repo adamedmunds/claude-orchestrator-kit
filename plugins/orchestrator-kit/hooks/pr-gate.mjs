@@ -4,7 +4,8 @@
 //     evidence.json covers the branch's latest commit and is ready for a PR
 //     (prReadiness in scripts/evidence-format.mjs), the whole acceptance
 //     library ran at that commit, and the evidence's checklist has the same
-//     item ids as the brief's done-checklist.
+//     item ids as the brief's done-checklist. A repo whose config says it has
+//     no library ("acceptance": false) needs no run of it.
 //   - `git push` to a ticket branch with an open PR is blocked unless the
 //     evidence covers the commit being pushed, in the same way, except that
 //     the library may have run at an earlier commit on the branch (owner's
@@ -21,6 +22,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { prReadiness, readEvidence } from "../scripts/evidence-format.mjs";
+import { needsLibrary } from "./config.mjs";
 import { gitYesNo, mainRoot, spawnRetry } from "./worktrees.mjs";
 
 const short = (sha) => sha.slice(0, 7);
@@ -141,11 +143,11 @@ const files = (main, config, run) => {
 // a list of plain-words shortfalls ([] when it covers it). `library` is
 // "head" (the whole library must have run at `head`) or "ancestor" (at
 // `head` or a commit before it on the branch). Git questions run in `dir`.
-function shortfalls({ file, briefFile, branch, head, base, library, dir }) {
+function shortfalls({ file, briefFile, branch, head, base, library, dir, config }) {
   const { data, errors } = readEvidence(file);
   // The reason names the file, which the message already gives.
   if (!data) return [`the evidence file can't be used: ${quoted(errors[0].replace(file, "it"))}`];
-  const missing = prReadiness(data, head, { quote: true });
+  const missing = prReadiness(data, head, { quote: true, libraryRequired: needsLibrary(config) });
   if (missing.length === 1 && missing[0].startsWith("the evidence file isn't valid")) return missing;
   if (data.branch !== branch) missing.push(`the evidence is for the branch ${quoted(data.branch)}, not ${branch}`);
   if (base !== undefined && data.base !== base)
@@ -231,7 +233,7 @@ export function prCreateGate({ branch, base, dir, config, moved, pushed }) {
       reason: `There's no local branch ${branch} here to check against its evidence (${evidence}). Open the PR from the repo that has the branch.`,
     };
   const head = tip.out;
-  const missing = shortfalls({ file: evidence, briefFile: brief, branch, head, base, library: "head", dir });
+  const missing = shortfalls({ file: evidence, briefFile: brief, branch, head, base, library: "head", dir, config });
   // What origin will have when the PR opens: what a push earlier on this
   // line sends, or else what origin has now.
   if (pushed !== undefined) {
@@ -266,7 +268,7 @@ export function pushGate({ branch, sha, dir, config, moved, deps = {} }) {
   // Ready evidence for this exact commit needs no gh lookup.
   let missing = null;
   if (sha && !moved && has) {
-    missing = shortfalls({ file: evidence, briefFile: brief, branch, head: sha, library: "ancestor", dir });
+    missing = shortfalls({ file: evidence, briefFile: brief, branch, head: sha, library: "ancestor", dir, config });
     if (!missing.length) return null;
   }
   let pr;

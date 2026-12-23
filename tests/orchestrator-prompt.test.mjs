@@ -154,7 +154,7 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(apps, /made with an older `acceptance\/_kit\/ac\.ts`, or answered on a local port that isn't one of the `--app-url`s or `--service-url`s/);
     assert.match(apps, /A refusal names its cause: a tracked file written after the app started .*or HEAD's log written after the app started .*The fix is the same: restart, run again, build\./);
     assert.match(apps, /`--app-url 'none'`, alone, only when the ticket has no acceptance results and no library run at HEAD/);
-    assert.match(section(orch, "Re-verifying"), /Give `--app-url '<another app process URL>'` again for each other app process the tests reach .*the first `--app-url` is the one the acceptance cases run against/);
+    assert.match(section(orch, "Re-verifying"), /[Gg]ive `--app-url '<another app process URL>'` again for each other app process the tests reach .*the first `--app-url` is the one the acceptance cases run against/);
     assert.match(section(orch, "Re-verifying"), /Add `--service-url '<each shared-stack service URL the verification guide lists>'`, once per service/);
     assert.doesNotMatch(orch + verifier, /"[^"]*was started before the latest commit[^"]*"/, "an old refusal message quoted word for word");
     assert.match(verifier, /one `--app-url` per app process the tests reach, the ticket's URL first/);
@@ -163,6 +163,19 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(verifier, /made with an older `acceptance\/_kit\/ac\.ts`, or that talked to a local port that isn't one of the `--app-url`s or `--service-url`s/);
     assert.match(verifier, /a test that calls another local app process needs that process's URL given too, restarted like the rest/);
     assert.match(verifier, /Give the build `--app-url 'none'`, alone, only when the ticket has no acceptance results and no library run at HEAD/);
+  });
+  test("a repo with no acceptance library: only the library run goes, and only the owner says so", () => {
+    const rule = /^- \*\*A repo with no acceptance library\*\*.*$/m.exec(section(orch, "Apps"))?.[0] ?? "";
+    assert.match(rule, /`"acceptance": false` in `\.claude\/orchestrator-kit\.json`/);
+    assert.match(rule, /skip the whole-library run, its sort and the base app; everything else in the flow stays, the tests-fail-before and changed-cases checks included/);
+    assert.match(rule, /`--app-url 'none'`, alone, unless the ticket's tests reach an app/);
+    assert.match(rule, /items there are `unit`, `db` or `owner`/);
+    assert.match(rule, /Never change it yourself: it decides what a PR needs/);
+    assert.match(steps[1], /no `web` or `api` in a repo with no acceptance library/);
+    assert.match(steps[7], /on every run, that the repo has no acceptance library/);
+    assert.match(steps[10], /In a repo with no acceptance library, write your parts of the draft and re-verify instead/);
+    assert.match(section(orch, "Re-verifying"), /no acceptance results, and no library run at HEAD, give `--app-url 'none'`, alone, instead/);
+    assert.match(section(verifier, "Inputs"), /\*\*no acceptance library\*\* .*no whole-library run or sort .*its items are `unit`, `db` or `owner`, and the build takes `--app-url 'none'` and no `--acceptance` or `--library`/);
   });
   test("the base app: a worktree of origin/<base>, its URL and commit to the verifier, the migration-slot exception", () => {
     const apps = section(orch, "Apps");

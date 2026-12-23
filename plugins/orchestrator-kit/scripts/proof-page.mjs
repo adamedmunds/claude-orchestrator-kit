@@ -27,6 +27,7 @@
 // usage error.
 import fs from "node:fs";
 import path from "node:path";
+import { needsLibraryAt } from "../hooks/config.mjs";
 import { readEvidence } from "./evidence-format.mjs";
 import { githubPrUrl } from "./evidence-text.mjs";
 import { PUBLISH_LIMIT, referencedFiles, renderProofPage } from "./proof-page-html.mjs";
@@ -130,7 +131,7 @@ for (const { path: p, what } of referencedFiles(data)) {
 const evidenceName = path.basename(evidenceFile);
 publish[evidenceName] = evidenceFile;
 
-const html = renderProofPage(data, { media, prUrl: githubPrUrl(dir, data.pr), evidenceFile: evidenceName });
+const html = renderProofPage(data, { media, prUrl: githubPrUrl(dir, data.pr), evidenceFile: evidenceName, libraryRequired: needsLibraryAt(dir) });
 
 // Written atomically: a temp file next to it, then renamed over it.
 const tmp = `${out}.${process.pid}.tmp`;
