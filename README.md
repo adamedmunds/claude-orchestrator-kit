@@ -78,7 +78,7 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 
 | Part | What it does |
 | --- | --- |
-| `orchestrator` agent | The main session: understand, decide, worktree, brief with a done-checklist, build slice by slice, verify, whole-branch review, owner check, PR, merge on your say-so. Runs up to `maxTickets` tickets at once, keeps a board and hands out the shared resources one at a time. Start it with `claude --agent orchestrator` in the main checkout. |
+| `orchestrator` agent | The main session: understand, decide, worktree, brief with a done-checklist, build slice by slice, verify, whole-branch review, owner check, PR, merge on your say-so. Runs up to `maxTickets` tickets at once, records each ticket's step on a board and hands out the shared resources one at a time. Start it with `claude --agent orchestrator` in the main checkout. |
 | `implementer` agent | Opus. Builds one slice in its ticket's worktree, tests first for bugs and pure logic, commits, and ends its report with `WORKTREE: <path>`. |
 | `reviewer` agent | Opus, read-only. Reviews the diff in the ticket's worktree and ranks findings 🔴/🟡/🟢. A 🔴 or 🟡 needs a reproducing command or a concrete trace, or it drops to 🟢. |
 | `verifier` agent | Opus. Proves the done-checklist on the ticket's own dev server: Playwright acceptance scripts, real API requests, read-only SQL. Writes only `acceptance/` and the ticket's evidence folder. Marks what it can't drive as an owner check. |
@@ -88,6 +88,8 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 | PR gates | Part of the command guard. `gh pr create` for a ticket branch is blocked until the ticket's evidence covers the branch's tip and the whole acceptance library ran there (a repo with `"acceptance": false` has none to run; the rest still holds). A push to a ticket branch with an open PR needs evidence for the commit it pushes. |
 | Stop gates | When an implementer stops, verify runs in its worktree, and it is sent back (up to twice) while verify fails. Both agents are sent back if they changed files outside their scope. When one stops without its changes being checked, you see a message and the orchestrator gets an entry in `<notesDir>/runs/scope-warnings.md`. |
 | `orchestrator-kit-wt` | `add <ticket> <slug>`, `list`, `remove <ticket>`: one worktree per ticket, with env files copied and packages installed; `remove` refuses while anything would be lost. |
+| `orchestrator-kit-status` | `<ticket> --step build --part 2/4`, and so on: records where a ticket is, who has it and what it waits for, in the ticket's `status.json`, and writes `board.md` from every ticket's. On its own it prints the board. The orchestrator runs it at each step. |
+| Factory page | A local web page of every ticket in flight, in the repos you switch it on for. Off until you type `/factory on`: see [The factory page](#the-factory-page). |
 | Evidence commands | `orchestrator-kit-prove-tests` (do the ticket's new tests fail without its change?), `-changed-cases` (which acceptance changes alter agreed behaviour), `-classify-library` (whose fault is each library failure), `-evidence` (the `evidence.json` format, building and checking it), `-reverify` (after a new commit), `-proof-page` and `-pr-body`. |
 | `orchestrator-kit-log-decision` | Appends a row to a ticket's decision log, with the principle that shaped the decision. |
 
@@ -99,6 +101,7 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 | `/kit-init` | Set up a repo for the kit. |
 | `/kit-migrate` | Move a repo from the old per-repo kit to the plugin. |
 | `/kit-verify-guide`, `/kit-maintain-guide` | Write and prove the repo's verification guide; re-check it against the live app. |
+| `/factory` | Open the factory page; `/factory on` and `/factory off` put this repo on it and take it off. |
 | `/refine` | Turn a ticket into one that's ready to start, with its done-checklist. |
 | `/how`, `/why`, `/teach` | Explain how part of the code works and why it is that way, with citations; explain a body of work plainly. |
 | `/blast-radius` | What a change could break beyond its diff, each risk rated on a 1–5 confidence scale. |
@@ -157,7 +160,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 
 **Starting.** Run one orchestrator session in the main checkout, which stays on `main` (the first protected branch). Hand it tickets as they come; it runs up to `maxTickets` at once and queues the rest. For each ticket it runs `orchestrator-kit-wt add <ticket> <slug>`, which fetches, creates `.claude/worktrees/<ticket>` on `feat/<ticket>-<slug>` from `origin/main` (or `--base <epic>`), copies `worktreeCopy`, runs `worktreeSetup` and unsets the upstream, so a bare `git push` never targets `main`. After the merge it runs `orchestrator-kit-wt remove <ticket>`, which refuses while the worktree has uncommitted changes, commits that aren't on the remote, or gitignored files in its notes folder.
 
-**What's shared.** Everything not in git lives once, in the main checkout: the notes folder (`<notesDir>/runs/board.md` lists every ticket in flight; briefs, ledgers, evidence and mockups are per ticket), the local stack and the database. The orchestrator hands these out **one at a time**:
+**What's shared.** Everything not in git lives once, in the main checkout: the notes folder (`<notesDir>/runs/board.md` lists every ticket in flight, written by `orchestrator-kit-status`; briefs, ledgers, evidence and mockups are per ticket), the local stack and the database. The orchestrator hands these out **one at a time**:
 
 - **The verifier**: subagents in one session share one Playwright browser.
 - **The owner**: one question or one owner check at a time, each prefixed with its ticket key.
@@ -167,6 +170,17 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 Branches are kept current: after any merge, before a ticket takes the migration slot, and before its PR, the orchestrator merges `origin/main` into the ticket branch and re-runs verify.
 
 **Recovery.** If `gh pr merge` fails after `orchestrator-kit-wt remove` (a conflict, say), `orchestrator-kit-wt add <ticket> <slug> --base origin/feat/<ticket>-<slug>` brings the worktree back from the pushed branch.
+
+## The factory page
+
+`/factory on` puts the repo you're in on a local web page, and opens it at `http://localhost:4680`. One page covers every repo that is switched on, with three views of the same tickets: a workshop for a quick look, a board, and a timeline. Orange always means a ticket needs you. Click a ticket to see what it needs, how far it is, what was decided without asking you, and its PR and proof page. The **?** explains the symbols.
+
+- `/factory off` takes the repo off the page, and stops the page when no other repo is on it. `/factory` opens it again.
+- Nothing runs until the first `/factory on`. After a restart of the computer, `/factory` starts the page again.
+- It answers on this computer only, asks other sites for nothing, and changes nothing. You still answer in Claude Code.
+- A ticket shows once the orchestrator has recorded it with `orchestrator-kit-status`, so a session that started before you updated the plugin needs starting again.
+- "Gone quiet" means nothing in the ticket's session has changed for 15 minutes. Often it waits for you to allow a command.
+- The list of repos is in `~/.claude/orchestrator-kit/factory/` (or the same place under `CLAUDE_CONFIG_DIR`). If port 4680 is taken, the command says which port it used.
 
 ## Things learned the hard way
 
