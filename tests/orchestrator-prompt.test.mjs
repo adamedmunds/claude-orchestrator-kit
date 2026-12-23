@@ -285,6 +285,16 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(verifier, /after every commit, always in this order: \(1\) restart every process the guide starts for the ticket's app, from the worktree, on the same ports; \(2\) run the ticket's cases \(or the whole library and the sort, for the run before the PR\) against them; \(3\) build\./);
     assert.match(section(orch, "Apps"), /after every commit the order is always: restart every app process from the worktree, run the cases against them \(a re-verify runs them itself; before the PR, the whole library and its sort\), then build/);
   });
+  test("a ticket that spans repos: one part per repo, each in its own session; from here only if the owner asks, and they open that PR", () => {
+    const rule = /^- \*\*A ticket that needs changes in another repo\.\*\* (.*)$/m.exec(section(orch, "Several tickets at once"))?.[1] ?? "";
+    assert.match(rule, /one ticket, brief and PR per repo/);
+    assert.match(rule, /a session started in that repo \(after `\/kit-init` if it has no `\.claude\/orchestrator-kit\.json`\)/);
+    assert.match(rule, /Only if the owner asks you to do it from this session:/);
+    assert.match(rule, /run that test command yourself and read the whole diff before you resolve the entry/);
+    assert.match(rule, /they push it and open that PR/);
+    assert.match(orch, /a report with no usable `WORKTREE:` line, or work in another repo\. Each entry/);
+    assert.match(read("implementer"), /sent to a worktree in another repo, the hook can't check it: run the test command your brief gives instead/);
+  });
   test("the board shows how many checks are set aside", () => {
     assert.match(orch, /\*\*how many acceptance checks are set aside\*\* \(tagged `@flaky`: `setAside` in the latest whole-library run's `library\.json`/);
   });

@@ -65,6 +65,12 @@ export function namedCheckouts(text, candidates) {
   });
 }
 
+// The warning for an agent that worked in `dir`, a folder in another repo.
+// This repo's stop checks can't judge it there (no start record, another
+// verify command), and sending the agent back can't change that.
+export const elsewhereWarning = (dir) =>
+  `${dir} is in another repo, so its changes there weren't checked and verify didn't run: read the diff there and run that repo's own checks`;
+
 // Keeps the agent working and hands it `reason` as its next
 // instruction: {"decision":"block","reason"} on stdout, exit 0, nothing on
 // stderr. Not exit 2 with the reason on stderr: Claude Code reads an exit 2

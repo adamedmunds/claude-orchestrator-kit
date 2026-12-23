@@ -11,7 +11,9 @@
 // ticket worktree it checked (read like the implementer's: its final message
 // or its SubagentHandback report). The line is required, must name a ticket
 // worktree (not the main checkout), and, when its spawn prompt names
-// worktrees, one of those.
+// worktrees, one of those. A folder in another repo can't be checked from
+// here: the verifier may stop the first time, loudly, unless its prompt names
+// a worktree of this repo and not that folder.
 //
 // What happens:
 //   - a path it changed from a clean state: sent back with how to put it
@@ -32,8 +34,8 @@ import os from "node:os";
 import path from "node:path";
 import { ACCEPTANCE_DIR, DEFAULTS, findConfigRoot, loadConfig, projectRoot, readStdin, VERIFIER } from "./config.mjs";
 import { inAcceptance, judge, settle } from "./scope.mjs";
-import { namedCheckouts, reports, sendBack, spawnPrompt, warnLoudly, worktreeLine } from "./stop-gate.mjs";
-import { fromBashPath, GitUnknown, mainRoot, samePath, worktrees } from "./worktrees.mjs";
+import { elsewhereWarning, namedCheckouts, reports, sendBack, spawnPrompt, warnLoudly, worktreeLine } from "./stop-gate.mjs";
+import { fromBashPath, GitUnknown, inOtherRepo, mainRoot, samePath, worktrees } from "./worktrees.mjs";
 
 let input = {};
 try {
@@ -122,25 +124,28 @@ function gate() {
 
   const tickets = all.slice(1);
   // The worktrees it was sent to, if its spawn prompt names any.
-  const given = namedCheckouts(spawnPrompt(input), tickets);
+  const prompt = spawnPrompt(input);
+  const given = namedCheckouts(prompt, tickets);
   if (!claimed)
     bounce(
       `End your report with a line \`WORKTREE: <absolute path>\` naming the ticket worktree you checked, so the stop check can confirm you changed nothing outside ${ACCEPTANCE_DIR}/ there ({n}). ${given.length ? `You were given: ${given.join(", ")}` : `Ticket worktrees: ${tickets.join(", ") || "none"}`}`,
       "its report has no WORKTREE line, so nothing was checked",
     );
   const want = path.resolve(main, fromBashPath(claimed));
-  const dir = tickets.find((w) => samePath(w, want));
-  if (!dir)
+  const dir = tickets.find((w) => samePath(w, want)) ?? null;
+  const elsewhere = !dir && inOtherRepo(want, main) ? want : null; // the folder it checked, when that's in another repo
+  if (!dir && !elsewhere)
     bounce(
       `Your report says WORKTREE: ${want}, which isn't a ticket worktree of this repo ({n}). Name the worktree you were given (not the main checkout). ${given.length ? `You were given: ${given.join(", ")}` : `Ticket worktrees: ${tickets.join(", ") || "none"}`}`,
       `its WORKTREE line names ${want}, which isn't a ticket worktree, so nothing was checked`,
     );
-  if (given.length && !given.some((g) => samePath(g, dir)))
+  const sentThere = dir ? given.some((g) => samePath(g, dir)) : namedCheckouts(prompt, [elsewhere]).length > 0;
+  if (given.length && !sentThere)
     bounce(
-      `Your report says WORKTREE: ${dir}, but you were sent to ${given.join(", ")} ({n}). Check the worktree you were given, and name it on the WORKTREE line; if you worked somewhere else by mistake, say so in your report.`,
-      `its WORKTREE line names ${dir}, but its brief names ${given.join(", ")}; checked neither`,
+      `Your report says WORKTREE: ${want}, but you were sent to ${given.join(", ")} ({n}). Check the worktree you were given, and name it on the WORKTREE line; if you worked somewhere else by mistake, say so in your report.`,
+      `its WORKTREE line names ${want}, but its brief names ${given.join(", ")}; checked neither`,
     );
-  loud.worktree = dir;
+  loud.worktree = want;
 
   const { recorded, findings, heads } = judge({
     root,
@@ -148,7 +153,7 @@ function gate() {
     main,
     notesDir: config.notesDir,
     checks: [
-      { dir, allowed: inAcceptance },
+      ...(dir ? [{ dir, allowed: inAcceptance }] : []),
       { dir: main, allowed: () => false, uncommittedOnly: true },
     ],
   });
@@ -158,7 +163,7 @@ function gate() {
   const inMain = findings.filter((f) => samePath(f.dir, main));
   const mine = findings.filter((f) => f.before === "clean" && !samePath(f.dir, main));
   const unsure = findings.filter((f) => f.before !== "clean" && !samePath(f.dir, main));
-  const warnings = [];
+  const warnings = elsewhere ? [elsewhereWarning(elsewhere)] : [];
   if (!recorded) warnings.push("no start record (SubagentStart didn't record one), so commits weren't checked and uncommitted files couldn't be told apart");
   if (inMain.length)
     warnings.push(

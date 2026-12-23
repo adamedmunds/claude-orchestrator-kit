@@ -2446,3 +2446,129 @@ describe("guards: both paths, and network paths", () => {
     }
   });
 });
+
+// A session's stop checks know one repo: its verify command, its checkouts,
+// its start records. An agent sent to another repo can't be checked, and
+// sending it back can't change that, so it stops the first time, loudly.
+describe("stop gates: work in another repo", () => {
+  // The session's repo with a ticket worktree, and another repo (no kit config) with a worktree of its own.
+  const repos = () => {
+    const { d, w } = scopeRepo();
+    const other = mkrepo(`scope-other-${scopeRepos++}`, { config: false });
+    const ow = path.join(tmp, `scope-other-wt-${scopeRepos++}`);
+    g(["worktree", "add", "-q", ow, "-b", "feat/abc-1-x"], other);
+    // Verify fails everywhere: a run that is let go was not verified by accident.
+    for (const dir of [d, w, other, ow]) fs.writeFileSync(path.join(dir, "FAIL"), "verify ran");
+    return { d, w, other, ow };
+  };
+  const agent = (d, type, prompt) => {
+    const id = agentId();
+    silent(startHook(d, type, id));
+    const file = type === VERIFIER ? "verifier-stop.mjs" : "implementer-stop.mjs";
+    return (msg, extra = {}) =>
+      stopHook(file, d, { agent_type: type, agent_id: id, last_assistant_message: msg, ...(prompt ? { agent_transcript_path: prompt } : {}), ...extra });
+  };
+
+  for (const type of [IMPLEMENTER, VERIFIER]) {
+    test(`${type} stops the first time, with a scope warning that names the folder`, () => {
+      const { d, ow } = repos();
+      const r = agent(d, type, sentTo(ow))(`Done.\nWORKTREE: ${ow}`);
+      assert.equal(gate(r), "stop", r.stdout);
+      assert.ok(loudMessage(r).includes(`${ow} is in another repo`), r.stdout);
+      assert.match(loudMessage(r), /its changes there weren't checked/);
+      assert.ok(scopeWarnings(d).includes(`${ow} is in another repo`), scopeWarnings(d));
+    });
+    test(`${type}: a brief that names this repo's worktree too, for reference, changes nothing`, () => {
+      const { d, w, ow } = repos();
+      const prompt = transcript(JSON.stringify({ type: "user", message: { role: "user", content: `Your worktree: ${ow}\nThe other half is in ${w}` } }));
+      const r = agent(d, type, prompt)(`Done.\nWORKTREE: ${ow}`);
+      assert.match(loudMessage(r), /is in another repo/);
+    });
+    test(`${type}: sent to this repo's worktree but naming another repo is sent back, then stops loudly`, () => {
+      const { d, w, ow } = repos();
+      const stop = agent(d, type, sentTo(w));
+      for (const n of [1, 2]) {
+        const r = stop(`Done.\nWORKTREE: ${ow}`);
+        assert.equal(gate(r), "block");
+        assert.ok(gateReason(r).includes(`but you were sent to ${w} (attempt ${n} of 2)`), gateReason(r));
+      }
+      assert.match(loudMessage(stop(`Done.\nWORKTREE: ${ow}`)), /sent back 2 time\(s\), and it's still so: its WORKTREE line names/);
+    });
+    test(`${type}: a folder inside this repo's own checkout isn't another repo`, () => {
+      const { d, w } = repos();
+      const r = agent(d, type)(`Done.\nWORKTREE: ${path.join(w, "src")}`);
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /isn't a (checkout|ticket worktree) of this repo/);
+    });
+    test(`${type}: if git can't tell whose folder it is, it's sent back`, () => {
+      const { d } = repos();
+      const r = agent(d, type)(`Done.\nWORKTREE: ${corrupt}`);
+      assert.equal(gate(r), "block");
+      assert.match(gateReason(r), /The stop check failed .*git didn't run/);
+    });
+    test(`${type}: this repo's main checkout is still checked`, () => {
+      const { d, ow } = repos();
+      const stop = agent(d, type, sentTo(ow));
+      fs.writeFileSync(path.join(d, "acceptance", "old.spec.ts"), "// changed\n");
+      assert.match(loudMessage(stop(`Done.\nWORKTREE: ${ow}`)), /is in another repo[\s\S]*main checkout[\s\S]*acceptance\/old\.spec\.ts/);
+    });
+  }
+
+  test("implementer: a resumed run that doesn't repeat the line isn't asked for it", () => {
+    const { d, ow } = repos();
+    const stop = agent(d, IMPLEMENTER);
+    const t = transcript(brief, handback(`Done.${NL}WORKTREE: ${ow}`), toolResult);
+    assert.match(loudMessage(stop(closing, { agent_transcript_path: t })), /is in another repo/);
+    fs.appendFileSync(t, `${NL}${coordinator("One question: which file?")}`);
+    assert.match(loudMessage(stop("src/a.cs.", { agent_transcript_path: t })), /is in another repo/);
+  });
+  test("implementer: evidence that changed meanwhile is reported, not blamed on it", () => {
+    const { d, ow } = repos();
+    const stop = agent(d, IMPLEMENTER, sentTo(ow));
+    const e = path.join(d, "docs", "agents", "runs", "abc-2-other", "evidence");
+    fs.mkdirSync(e, { recursive: true });
+    fs.writeFileSync(path.join(e, "evidence.json"), "{}"); // another ticket's verifier at work
+    const r = stop(`Done.\nWORKTREE: ${ow}`);
+    assert.equal(gate(r), "stop", r.stdout);
+    assert.match(loudMessage(r), /ticket evidence changed during the run[^\n]*abc-2-other/);
+  });
+});
+
+// Giving up is never silent: the orchestrator is told to expect an entry in
+// the scope warnings file whenever a stop check lets an agent go unchecked.
+describe("implementer stop gate: letting an unchecked agent go is loud", () => {
+  const thirdTry = (d, msg, run = (input) => stopHook("implementer-stop.mjs", d, input)) => {
+    const id = agentId();
+    const input = { agent_type: IMPLEMENTER, agent_id: id, last_assistant_message: msg, cwd: d };
+    for (const _ of [1, 2]) assert.equal(gate(run(input)), "block");
+    return loudMessage(run(input));
+  };
+  test("no WORKTREE line", () => {
+    const { d } = scopeRepo();
+    assert.match(thirdTry(d, "Done."), /sent back 2 time\(s\), and it's still so: its report has no WORKTREE line, so nothing was checked/);
+    assert.match(scopeWarnings(d), /has no WORKTREE line/);
+  });
+  test("a WORKTREE line naming no checkout at all", () => {
+    const { d } = scopeRepo();
+    assert.match(thirdTry(d, `Done.\nWORKTREE: ${path.join(tmp, "nope")}`), /it's still so: its WORKTREE line names .*nope, which isn't a checkout, so nothing was checked/);
+    assert.match(scopeWarnings(d), /isn't a checkout/);
+  });
+  test("the check itself keeps failing", () => {
+    const { d } = scopeRepo();
+    fs.writeFileSync(cfgFile(d), "{ not json");
+    assert.match(thirdTry(d, "Done."), /it's still so: the stop check couldn't run: .*orchestrator-kit\.json can't be used/);
+    assert.match(scopeWarnings(d), /the stop check couldn't run/);
+  });
+  test("a BLOCKED report without the line, when the check fails", () => {
+    const { d } = scopeRepo();
+    fs.writeFileSync(cfgFile(d), "{ not json");
+    const input = { agent_type: IMPLEMENTER, agent_id: agentId(), last_assistant_message: "BLOCKED: which colour?", cwd: d };
+    assert.match(loudMessage(stopHook("implementer-stop.mjs", d, input)), /its report is BLOCKED with no WORKTREE line, and the stop check couldn't run: .*orchestrator-kit\.json can't be used/);
+    assert.match(scopeWarnings(d), /is BLOCKED with no WORKTREE line/);
+  });
+  test("a verify that keeps failing stays quiet: the orchestrator runs verify itself", () => {
+    const { d, w } = scopeRepo();
+    fs.writeFileSync(path.join(w, "FAIL"), "");
+    assert.equal(thirdTry(d, `Done.\nWORKTREE: ${w}`), "");
+  });
+});
