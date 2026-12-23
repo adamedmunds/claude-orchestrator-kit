@@ -186,7 +186,7 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 - **Hooks fail closed** (`onFailure: block`, Claude Code v2.1.295+) for the guards: if one crashes, times out or fails to load, the action is blocked. The stop gate has no `onFailure` (it has no effect on SubagentStop hooks); if it crashes the implementer may stop, and the orchestrator re-runs verify itself. When it works, it sends the implementer back with a JSON `{"decision": "block", "reason": ...}` on stdout, not exit 2. Its timeout is 1200s, because several worktrees may run verify at once.
 - **`.env` deny rules only cover Claude's file tools**, not `cat .env` in a shell. The agents are told never to print secrets; `orchestrator-kit-wt add` copies env files without printing them.
 - **Superpowers** (if installed) injects a "use a skill on any 1% chance" rule that fights the orchestrator, so `/kit-init` switches it off for the repo (`conflictingPlugins`).
-- **Review budget**: 1–3 review rounds per ticket, 5 at most, and every reviewer run counts; past 5, the orchestrator stops and tells you. 🟢 findings stay in the ticket's ledger instead of being fixed on the branch. Reviewers always find *something*.
+- **Review budget**: 1–2 review rounds per ticket, 3 at most, and every reviewer run counts; past 3, the orchestrator stops and tells you. 🟢 findings stay in the ticket's ledger instead of being fixed on the branch. Reviewers always find *something*.
 - After the first ticket, run `/usage` to see what each agent costs, and `/fewer-permission-prompts` to cut the prompts you kept approving.
 
 ## Working on the kit
