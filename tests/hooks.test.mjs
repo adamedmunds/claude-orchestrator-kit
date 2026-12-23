@@ -8,7 +8,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check } from "../plugins/orchestrator-kit/hooks/command-rules.mjs";
-import { DEFAULTS, IMPLEMENTER, loadConfig, ORCHESTRATOR, VERIFIER } from "../plugins/orchestrator-kit/hooks/config.mjs";
+import { DEFAULTS, IMPLEMENTER, loadConfig, needsLibrary, ORCHESTRATOR, VERIFIER } from "../plugins/orchestrator-kit/hooks/config.mjs";
 import { startFile } from "../plugins/orchestrator-kit/hooks/scope.mjs";
 import { spawnRetry } from "../plugins/orchestrator-kit/hooks/worktrees.mjs";
 
@@ -1228,6 +1228,16 @@ describe("orchestrator-kit.json: a missing file means not a kit repo, a broken o
     assert.deepEqual(Object.keys(example).sort(), Object.keys(DEFAULTS).sort());
     const d = withConfig("readme-example", example);
     assert.doesNotThrow(() => loadConfig(d));
+  });
+  test("a repo has no acceptance library only when its config says false; a config without the key doesn't say", () => {
+    assert.equal(DEFAULTS.acceptance, null);
+    const load = (name, value) => loadConfig(withConfig(name, value));
+    assert.equal(load("acc-none", { notesDir: "docs/agents/" }).acceptance, null);
+    assert.equal(needsLibrary(load("acc-unsaid", {})), true);
+    assert.equal(needsLibrary(load("acc-true", { acceptance: true })), true);
+    assert.equal(needsLibrary(load("acc-false", { acceptance: false })), false);
+    assert.equal(needsLibrary(null), true);
+    for (const [i, bad] of [null, "false", 0].entries()) assert.throws(() => load(`acc-bad-${i}`, { acceptance: bad }), /`acceptance` must be true or false/);
   });
   test("loadConfig: proofPages is local or publish; a config without it means local", () => {
     assert.equal(DEFAULTS.proofPages, "local");

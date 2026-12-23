@@ -365,6 +365,17 @@ describe("prReadiness", () => {
     assert.deepEqual(prReadiness(full((d) => (d.library = null)), HEAD), ["the full set of saved acceptance checks hasn't been run"]);
   });
 
+  test("a repo with no acceptance library: only the missing run is waived", () => {
+    const none = { libraryRequired: false };
+    assert.deepEqual(prReadiness(full((d) => (d.library = null)), HEAD, none), []);
+    assert.deepEqual(prReadiness(full((d) => (d.library = null)), HEAD, { libraryRequired: true }), ["the full set of saved acceptance checks hasn't been run"]);
+    const rest = prReadiness(full((d) => Object.assign(d, { library: null, changedCases: null, testsFailBefore: null }) && (d.checklist[0].status = "FAIL")), HEAD, none);
+    assert.equal(rest.length, 3, rest.join("\n"));
+    // A run that is there is still judged.
+    assert.deepEqual(prReadiness(full((d) => Object.assign(d.library, { passed: 4, failed: 2, ticketFailed: 1 })), HEAD, none), [
+      "1 of this ticket's own acceptance checks failed when the full set ran",
+    ]);
+  });
   test("tests-fail-before with no tests is ready, but must be from this commit", () => {
     assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore.tests = [])), HEAD), []);
     assert.deepEqual(prReadiness(full((d) => (d.testsFailBefore.commit = OTHER)), HEAD), [
@@ -482,6 +493,19 @@ describe("the command", () => {
     assert.equal(no.status, 1);
     assert.match(no.stdout, /^Not ready for a PR at bbbbbbb:\n {2}- the checks were run at commit 3f9c2a7/);
     assert.equal(run("ready", path.join(tmp, "nope.json"), "--head", HEAD).status, 1);
+  });
+  test("ready: the kit config above the file says whether the library is needed; one that can't be used doesn't", () => {
+    const repo = path.join(tmp, "repo");
+    const f = path.join(repo, "docs", "agents", "runs", "abc-1-x", "evidence", "evidence.json");
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".claude"));
+    fs.writeFileSync(f, JSON.stringify(full((d) => (d.library = null))));
+    for (const [config, status] of [['{ "acceptance": false }', 0], ["{}", 1], ['{ "acceptance": true }', 1], ['{ "acceptance": "no" }', 1], ["{", 1]]) {
+      fs.writeFileSync(path.join(repo, ".claude", "orchestrator-kit.json"), config);
+      const r = run("ready", f, "--head", HEAD);
+      assert.equal(r.status, status, `${config}: ${r.stdout}${r.stderr}`);
+      if (status) assert.match(r.stdout, /the full set of saved acceptance checks hasn't been run/, config);
+    }
   });
   test("usage errors exit 2", () => {
     for (const args of [[], ["nope"], ["check"], ["check", "a", "b"], ["format", "x"], ["ready", fullFile], ["ready", fullFile, "--head", "3f9c2a7"], ["ready", "--head", HEAD]]) {

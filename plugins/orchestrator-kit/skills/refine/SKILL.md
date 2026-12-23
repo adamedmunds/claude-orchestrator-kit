@@ -103,7 +103,7 @@ Check the draft against every rule before you show it. A ticket is **ready** onl
 - Every AC's starting point is one the checks can reach (see "Checkable ACs").
 - No AC contains "should", "fast", "properly", "correctly", "user-friendly", "etc." or a result left to judgment.
 - No AC fixes how it's built: storage, schema, internal endpoints or libraries.
-- Every AC has exactly one tag: `unit`, `web`, `api`, `db` or `owner`.
+- Every AC has exactly one tag: `unit`, `web`, `api`, `db` or `owner`. In a repo whose `.claude/orchestrator-kit.json` has `"acceptance": false`, only `unit`, `db` or `owner`: `web` and `api` are checked in the acceptance library, which it doesn't have.
 - The ids run `AC1`, `AC2`, `AC3`, ... in order, and no id is used twice.
 - Out of scope is stated, even if the owner named nothing ("Nothing named.").
 - There are no open product questions.

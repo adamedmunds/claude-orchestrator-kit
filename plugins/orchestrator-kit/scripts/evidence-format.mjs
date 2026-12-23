@@ -494,7 +494,11 @@ export const CHANGE_WORDS = {
 // names, the base) is shown as a quoted JSON string: the gates' messages go
 // to an agent, and the file is agent-written, so where its text starts and
 // ends must be plain.
-export function prReadiness(data, head, { quote = false } = {}) {
+//
+// `libraryRequired: false` is for a repo with no acceptance library
+// (needsLibrary in hooks/config.mjs): a missing run isn't a shortfall. A run
+// that is there is judged all the same.
+export function prReadiness(data, head, { quote = false, libraryRequired = true } = {}) {
   const t = quote ? show : (s) => s; // text shown bare
   const tq = quote ? show : (s) => `"${s}"`; // text shown in quotes
   const errors = validateEvidence(data);
@@ -521,8 +525,9 @@ export function prReadiness(data, head, { quote = false } = {}) {
   if (!tfb) missing.push(`the new tests haven't been run without the change, to show they fail on ${t(data.base)}`);
   else if (tfb.commit !== head) missing.push(`the new tests were run without the change as they were at commit ${short(tfb.commit)}, not ${latest}`);
   const lib = data.library;
-  if (!lib) missing.push("the full set of saved acceptance checks hasn't been run");
-  else {
+  if (!lib) {
+    if (libraryRequired) missing.push("the full set of saved acceptance checks hasn't been run");
+  } else {
     // A failure that couldn't be compared counts as this ticket's, unless
     // the owner said it isn't (its override).
     for (const c of lib.brokeIt)

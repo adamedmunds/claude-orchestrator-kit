@@ -26,8 +26,9 @@
 //     on the base branch (with @playwright/test in its devDependencies);
 //     @playwright/test resolves from the repo root and its Chromium starts
 //     headless (launched and closed at once) (each FAIL when the config has
-//     "acceptance": true, WARN when the library isn't set up yet); the
-//     library itself isn't run (it needs the app running)
+//     "acceptance": true, WARN when the library isn't set up yet, not
+//     checked when it says false: the repo has none); the library itself
+//     isn't run (it needs the app running)
 //   - the config's conflictingPlugins are switched off for this repo (WARN)
 //   - machine setup is done (WARN)
 //
@@ -694,7 +695,11 @@ else {
 // Set up, not run: the library needs the app running, so the doctor only
 // checks its files and npm script are there and that Playwright resolves.
 // A config with "acceptance": true (what kit-init writes) makes a missing
-// piece a FAIL; an older config without it only warns.
+// piece a FAIL; an older config without it only warns. "acceptance": false
+// says the repo has no library: nothing to check, unless there is one after
+// all, whose runs the PR gates then don't ask for.
+const NO_LIBRARY = config?.acceptance === false;
+const NOT_USED = 'not used ("acceptance": false)';
 {
   const LIB = "Acceptance library";
   const PW = "Playwright";
@@ -710,12 +715,17 @@ else {
     if (!["ac.ts", "ac.mjs", "ac.js"].some((f) => fs.existsSync(path.join(root, "acceptance", "_kit", f)))) missing.push("the helper acceptance/_kit/ac.ts");
     if (typeof readJsonFile(path.join(root, "package.json")).data?.scripts?.acceptance !== "string") missing.push('the "acceptance" npm script');
     const FIX = "run orchestrator-kit-init: it adds what's missing and keeps what's there";
-    if (!missing.length) pass(LIB, `acceptance/${configs[0]}, the helper and the "acceptance" npm script are there`);
+    const holdsOne = missing.filter((m) => m.includes("acceptance/")).length < 2;
+    if (NO_LIBRARY && holdsOne)
+      warn(LIB, 'the config says this repo has none ("acceptance": false), but acceptance/ holds one, and PRs open without running it', 'set "acceptance": true in .claude/orchestrator-kit.json, or delete the library');
+    else if (NO_LIBRARY) pass(LIB, NOT_USED);
+    else if (!missing.length) pass(LIB, `acceptance/${configs[0]}, the helper and the "acceptance" npm script are there`);
     else if (required) failed(LIB, `the config says this repo has the acceptance library ("acceptance": true), but it's missing ${missing.join(", ")}`, FIX);
     else if (missing.length === 3) warn(LIB, "not set up yet: no acceptance/ library", `${FIX}, then set "acceptance": true in .claude/orchestrator-kit.json`);
     else warn(LIB, `partly set up: missing ${missing.join(", ")}`, FIX);
 
-    if (!required && missing.length === 3) warn(PW, "not checked: no acceptance library yet", `set up the library first, then ${INSTALL}`);
+    if (NO_LIBRARY) pass(PW, NOT_USED);
+    else if (!required && missing.length === 3) warn(PW, "not checked: no acceptance library yet", `set up the library first, then ${INSTALL}`);
     else {
       const pw = playwrightAt(root);
       const bad = (detail, fix) => (required ? failed : warn)(PW, detail, fix);
@@ -782,6 +792,7 @@ function playwrightAt(dir) {
   const base = config?.protectedBranches?.[0];
   const here = fs.statSync(path.join(root, "acceptance"), { throwIfNoEntry: false })?.isDirectory();
   if (!config) warn(label, ...NEEDS_CONFIG);
+  else if (NO_LIBRARY) pass(label, NOT_USED);
   else if (!config.acceptance && !here) warn(label, "not checked: no acceptance library yet", "set up the library first (orchestrator-kit-init)");
   else if (!base) warn(label, "not checked: protectedBranches is empty, so there's no base branch", "add your main branch to protectedBranches");
   else {

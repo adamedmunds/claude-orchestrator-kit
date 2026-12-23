@@ -253,6 +253,14 @@ describe("escaping agent-written text", () => {
     assert.ok(at(/^> \[!WARNING\]/) < at(/^## Release notes/));
     assert.ok(at(/No reason given/) < at(/^## Release notes/));
   });
+  test("a repo with no acceptance library: no saved checks, and nothing missing", () => {
+    const d = full();
+    d.library = null;
+    const { text } = renderPrBody(valid(d), { page: { url: URL }, libraryRequired: false });
+    assert.match(text, /- This repo keeps no saved acceptance checks, so there are none to run\.\n/);
+    assert.doesNotMatch(text, /Not ready|hasn't run yet|not known until|\blibrary\b/);
+    assert.match(body(d).text, /Not ready for a PR yet/);
+  });
   test("a not-ready file with several shortfalls reads without kit words", () => {
     const d = flaggedNoReason();
     d.checklist[1].status = "FAIL";

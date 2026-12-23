@@ -251,6 +251,19 @@ describe("risk", () => {
   });
 });
 
+describe("a repo with no acceptance library", () => {
+  const d = full();
+  d.library = null;
+  d.checklist[4].owner.confirmedAt = d.commit;
+  const html = render(d, { libraryRequired: false });
+  test("nothing is missing, and the page says there are no saved checks instead of that they haven't run", () => {
+    assert.ok(!ids(html).includes("not-ready"));
+    assert.match(visible(sectionOf(html, "risk")), /This repo keeps no saved acceptance checks, so there are none to run\./);
+    assert.doesNotMatch(visible(html), /hasn't run yet|not known until the full set runs|\blibrary\b/);
+  });
+  test("a run that is there is shown as usual", () => assert.match(visible(sectionOf(render(full(), { libraryRequired: false }), "risk")), /6 saved checks ran at 3f9c2a7/));
+});
+
 describe("tests that prove it", () => {
   test("three groups shown separately with counts; passing on the base is said not to prove the change", () => {
     const s = visible(sectionOf(render(full()), "tests"));

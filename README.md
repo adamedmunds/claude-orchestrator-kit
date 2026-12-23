@@ -46,10 +46,11 @@ The plugin does nothing in a repo until that repo is set up: every hook checks f
 
 ## Set up a repo
 
-Run `/kit-init` in the repo's main checkout. It asks two things:
+Run `/kit-init` in the repo's main checkout. It asks two things, and a third when the repo has no web app or API:
 
 - **Just for me** (the default) or **whole repo**. Just for me keeps the kit config and the project file on your machine (in `.git/info/exclude`) and switches conflicting plugins off in `.claude/settings.local.json`, so teammates are unaffected. Whole repo commits everything.
 - **Work or personal.** A work repo publishes each ticket's proof page as a private claude.ai page to share with teammates; a personal one keeps it in the notes folder.
+- **No acceptance library?** Asked only when it finds no web app or HTTP API to drive (a command-line tool, a package, a server plugin). On your yes it runs `orchestrator-kit-init` with `--no-acceptance`, which writes `"acceptance": false` and leaves out `acceptance/`, its npm script and Playwright.
 
 It then writes:
 
@@ -84,7 +85,7 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 | Orchestrator guard | Blocks the orchestrator's Edit and Write outside the notes folder, its scratchpad and its memory folder. |
 | Implementer and verifier guards | While ticket worktrees exist, keep the implementer out of the main checkout, `acceptance/` and the evidence folders, and keep the verifier's file tools inside `acceptance/` and the evidence folders. |
 | Command guard | Blocks the repo's never-run commands, pushes to protected branches, commits and merges on them, and squash merges, and makes every `gh pr merge` ask you. Parses the command line, so text that only *mentions* a command passes, and follows `cd`, `pushd`, subshells and `git -C` to the branch a git command really touches. |
-| PR gates | Part of the command guard. `gh pr create` for a ticket branch is blocked until the ticket's evidence covers the branch's tip and the whole acceptance library ran there. A push to a ticket branch with an open PR needs evidence for the commit it pushes. |
+| PR gates | Part of the command guard. `gh pr create` for a ticket branch is blocked until the ticket's evidence covers the branch's tip and the whole acceptance library ran there (a repo with `"acceptance": false` has none to run; the rest still holds). A push to a ticket branch with an open PR needs evidence for the commit it pushes. |
 | Stop gates | When an implementer stops, verify runs in its worktree, and it is sent back (up to twice) while verify fails. Both agents are sent back if they changed files outside their scope. When one stops without its changes being checked, you see a message and the orchestrator gets an entry in `<notesDir>/runs/scope-warnings.md`. |
 | `orchestrator-kit-wt` | `add <ticket> <slug>`, `list`, `remove <ticket>`: one worktree per ticket, with env files copied and packages installed; `remove` refuses while anything would be lost. |
 | Evidence commands | `orchestrator-kit-prove-tests` (do the ticket's new tests fail without its change?), `-changed-cases` (which acceptance changes alter agreed behaviour), `-classify-library` (whose fault is each library failure), `-evidence` (the `evidence.json` format, building and checking it), `-reverify` (after a new commit), `-proof-page` and `-pr-body`. |
@@ -148,7 +149,7 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 | `ticketPattern` | non-empty string (a regular expression) | Ticket keys, matched lowercased; also the worktree folder name. |
 | `branchPrefix` | string | Ticket branches are `<branchPrefix><ticket>-<slug>`. |
 | `conflictingPlugins` | list of non-empty strings | Plugins with their own workflow, which `/kit-init` switches off for the repo. Default: `["superpowers@claude-plugins-official"]`. |
-| `acceptance` | true/false | `true`: the repo has the acceptance library, so the doctor fails without it or without Playwright. Default `false` (the doctor only warns); `/kit-init` and `/kit-migrate` write `true`. |
+| `acceptance` | true/false | `true`: the repo has the acceptance library, so the doctor fails without it or without Playwright. `false`: the repo has none (no web app or API to drive), so a PR doesn't need the library run; everything else the PR gates ask for stays. Left out: not said, so a PR still needs the run and the doctor only warns. `/kit-init` writes `true`, or `false` with `--no-acceptance`; `/kit-migrate` keeps the old config's value, or writes `true`. The main checkout's copy decides, not a ticket branch's. |
 | `proofPages` | `"local"` or `"publish"` | Where a ticket's proof page goes. `"local"`, the default, keeps it in the notes folder, and the PR body gives its path. `"publish"` also publishes it as a private claude.ai page to share with teammates, for work repos. `/kit-init` asks which. |
 | `legacyPrs` | list of `{ "number": whole number, "branch": string }` | PRs opened before the PR gates. Pushes to their branches aren't checked against evidence. `/kit-migrate` fills it; default `[]`. |
 

@@ -154,9 +154,13 @@ export function caveats(data) {
 // broke, notCompared }. `broke` are the failures this ticket broke (compared
 // with the base); `notCompared` the ones that fail on the branch but
 // couldn't be compared, which count as this ticket's unless the owner
-// overrode them. Their row is there only when it has cases.
-export function libraryWords(data) {
+// overrode them. Their row is there only when it has cases. In a repo with
+// no acceptance library (`libraryRequired: false`) there is no run to wait
+// for, and `setAside` is null.
+export function libraryWords(data, { libraryRequired = true } = {}) {
   const lib = data.library;
+  if (!lib && !libraryRequired)
+    return { summary: "This repo keeps no saved acceptance checks, so there are none to run.", rows: [], setAside: null, stale: null, broke: [], notCompared: [] };
   if (!lib)
     return {
       summary: "The full set of saved checks hasn't run yet.",

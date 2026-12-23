@@ -5,7 +5,7 @@
 // check again what a script can, and rebuild the evidence at the new HEAD,
 // without sending the verifier back for what doesn't need it.
 //
-//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <url> ...]
+//   orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url | none> [--app-url <url> ...]
 //       [--service-url <url> ...]
 //       (--runner node-test | --command '<template>')
 //       [--library <library.json>] [--decisions <decisions.tsv>]
@@ -37,7 +37,10 @@
 //     front of the app (Docker's, say) is recognisable. Then each app must
 //     answer HTTP at its URL. --service-url names a service of the shared
 //     local stack (as the build takes it: trusted, never the ticket's app);
-//     it's passed to the build, and a port given as both is refused;
+//     it's passed to the build, and a port given as both is refused.
+//     --app-url none, on its own, is for a ticket with no app checks (as the
+//     build takes it): no app is looked for, and evidence that has
+//     acceptance results is refused;
 //   - Playwright isn't installed, or there's no shell for the queries.
 // It also stops with nothing written when none of the ticket's acceptance
 // cases ran at all, when changed-cases can't run or prove-tests can't start,
@@ -111,6 +114,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { needsLibraryAt } from "../hooks/config.mjs";
 import { checkApp, REVERIFY_WORDS } from "./app-check.mjs";
 import { answers, CONFIG, CouldNotRun, findPlaywright } from "./classify-library.mjs";
 import { checkDraft, checkSource, EVIDENCE_FILE, findResults, idKey, IMAGE_EXTS, planBuild, stepItemId, writeBuild } from "./evidence-build.mjs";
@@ -118,7 +122,7 @@ import { KINDS, meetsExpect, needsVerifier, prReadiness, readEvidence, validateE
 import { excerptOf, readReport, ReportError, resultsForFile } from "./test-report.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url> [--app-url <another app's URL> ...]
+export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --evidence-dir <dir> --app-url <url, or none> [--app-url <another app's URL> ...]
            [--service-url <a shared local stack service's URL> ...]
            (--runner node-test | --command '<template with {file} and {report}>')
            [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]
@@ -635,14 +639,15 @@ export function parseArgs(argv) {
       return false;
     }
   };
-  for (const u of opts.appUrls) if (!isUrl(u, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL, not "${u}".` };
+  if (opts.appUrls.includes("none") && opts.appUrls.length > 1) return { error: "--app-url none can't be given with another --app-url." };
+  for (const u of opts.appUrls) if (u !== "none" && !isUrl(u, ["http:", "https:"])) return { error: `--app-url must be an http(s) URL or none, not "${u}".` };
   for (const u of opts.serviceUrls) if (!isUrl(u, ["http:", "https:", "ws:", "wss:"])) return { error: `--service-url must be an http(s) or ws(s) URL, not "${u}".` };
   const portOfUrl = (u) => {
     const p = new URL(u);
     return Number(p.port || (p.protocol === "https:" || p.protocol === "wss:" ? 443 : 80));
   };
   for (const u of opts.appUrls) {
-    const clash = opts.serviceUrls.find((s) => portOfUrl(s) === portOfUrl(u));
+    const clash = opts.serviceUrls.find((s) => u !== "none" && portOfUrl(s) === portOfUrl(u));
     if (clash) return { error: `--app-url ${u} and --service-url ${clash} name the same port: a service of the shared stack isn't the ticket's app.` };
   }
   if (!!opts.runner === !!opts.command) return { error: "Give one of --runner node-test or --command '<template>'." };
@@ -708,17 +713,20 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
 
   // The app: on this machine, started after the latest commit, and answering.
   const appUrls = opts.appUrls ?? [opts.appUrl];
-  for (const url of appUrls) {
+  const hasAcceptance = old.checklist.some((i) => (i.evidence ?? []).some((e) => e.type === "acceptance"));
+  if (appUrls.includes("none") && hasAcceptance)
+    throw new Refused("--app-url none is only for a ticket with no app checks, but its evidence has acceptance results: start the ticket's app (as the verification guide says) and pass its URL with --app-url");
+  const running = appUrls.filter((u) => u !== "none");
+  for (const url of running) {
     const { problem: stale } = checkApp(url, worktree, REVERIFY_WORDS);
     if (stale) throw new Refused(stale);
   }
-  for (const url of appUrls)
+  for (const url of running)
     if (!(await answers(url))) throw new Refused(`nothing answers at ${url}: start the ticket's app (as the verification guide says), then run this again`);
 
   const oldById = new Map(old.checklist.map((i) => [i.id, i]));
   const items = draft.checklist.filter(isObj);
   const judged = items.filter((i) => i.kind !== "owner" && !String(i.status).startsWith("OWNER"));
-  const hasAcceptance = old.checklist.some((i) => (i.evidence ?? []).some((e) => e.type === "acceptance"));
   // The draft's entries are evidence.json's (the drift check above), so these
   // are the queries and tests evidence.json already has.
   const queries = judged.flatMap((i) => (i.evidence ?? []).filter((e) => isObj(e) && e.type === "query"));
@@ -832,21 +840,22 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
     if (invalid.length) throw new Refused(`the rebuilt evidence wouldn't be valid: ${invalid.join("; ")}`);
 
     const lib = data.library;
-    if (!lib) say("Library: the whole library hasn't run for this ticket yet.");
+    const libraryRequired = needsLibraryAt(evidenceDir);
+    if (!lib) say(libraryRequired ? "Library: the whole library hasn't run for this ticket yet." : 'Library: this repo has none ("acceptance": false).');
     else {
       const n = lib.commit === sha ? 0 : Number(git(["rev-list", "--count", `${lib.commit}..${sha}`], worktree).out);
       say(`Library: ${opts.library ? `from ${opts.library}` : "kept from the evidence"}; it ran at ${short(lib.commit)}, ${n === 0 ? "which is HEAD" : `${plural(n, "commit")} before HEAD`}.`);
     }
 
     writeBuild({ data, copies }, evidenceDir);
-    summary(data, verdicts, sha, file, print);
+    summary(data, verdicts, sha, file, print, libraryRequired);
     return 0;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-function summary(data, verdicts, sha, file, print) {
+function summary(data, verdicts, sha, file, print, libraryRequired) {
   const at = short(sha);
   const pick = (v) => data.checklist.filter((i) => verdicts.get(i.id)?.verdict === v);
   const passed = pick("pass");
@@ -875,7 +884,7 @@ function summary(data, verdicts, sha, file, print) {
   print(`The owner's overrides on saved checks that couldn't be compared (${overridden.length})${overridden.length ? ":" : ""}`);
   for (const c of overridden)
     print(`  - "${c.test}" (${c.file}): not this ticket, given at ${short(c.override.givenAt)} for the run at ${short(data.library.commit)}: ${JSON.stringify(c.override.note)}`);
-  const missing = prReadiness(data, sha);
+  const missing = prReadiness(data, sha, { libraryRequired });
   if (!missing.length) print(`Ready for a PR at ${at}.`);
   else {
     print(`Not ready for a PR at ${at}:`);

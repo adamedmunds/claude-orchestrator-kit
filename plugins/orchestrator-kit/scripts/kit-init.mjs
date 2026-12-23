@@ -2,7 +2,7 @@
 // Repo setup for the orchestrator kit, run inside the repo (its main
 // checkout):
 //
-//   orchestrator-kit-init [--mode just-me|whole-repo] [--proof-pages local|publish] [--dry-run] [--force]
+//   orchestrator-kit-init [--mode just-me|whole-repo] [--proof-pages local|publish] [--no-acceptance] [--dry-run] [--force]
 //   orchestrator-kit-init --guide-only [--dry-run]
 //
 // --guide-only copies the verification guide template's missing files into
@@ -14,6 +14,11 @@
 // notes folder) or publish (a work repo: also published as a private
 // claude.ai page to share with teammates). An existing config is kept as it
 // is; when it says otherwise, the report says how to change it.
+//
+// --no-acceptance is for a repo with no web app or HTTP API to drive (a
+// server plugin, a package, a CLI): the config says "acceptance": false, so
+// PRs don't need the acceptance library to have run, and acceptance/ and its
+// npm script aren't added. A later run goes by the config, flag or not.
 //
 // Both modes write:
 //   .claude/orchestrator-kit.json        the kit config (its presence switches the hooks on),
@@ -49,7 +54,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ConfigError, loadConfig } from "../hooks/config.mjs";
+import { ConfigError, loadConfig, needsLibrary } from "../hooks/config.mjs";
 import {
   BOM,
   branchExists,
@@ -397,8 +402,9 @@ export function oldKitFiles(root) {
 // mode's settings file unreadable, a file where the acceptance library needs
 // a folder, a symlink or junction on the way, or the guide's own problems.
 // kit-migrate runs the same checks before it changes anything.
+// `acceptance: false` leaves the library out (accFiles is then empty).
 // { problems, pkg, settingsRel, settings, ignoreRel, accFiles }
-export function setupProblems(root, mode) {
+export function setupProblems(root, mode, { acceptance = true } = {}) {
   const abs = (rel) => path.join(root, ...rel.split("/"));
   const problems = [];
   const pkg = readJsonFile(abs("package.json"));
@@ -412,8 +418,8 @@ export function setupProblems(root, mode) {
     mode === "just-me"
       ? path.relative(root, path.resolve(root, git(["rev-parse", "--git-path", "info/exclude"], root) ?? ".git/info/exclude")).split(path.sep).join("/")
       : ".gitignore";
-  const accFiles = acceptanceFiles().map((f) => `${ACCEPTANCE_REL}/${f}`);
-  for (const rel of [ACCEPTANCE_REL, ...new Set(accFiles.map((f) => path.posix.dirname(f)))]) {
+  const accFiles = acceptance ? acceptanceFiles().map((f) => `${ACCEPTANCE_REL}/${f}`) : [];
+  for (const rel of new Set(accFiles.flatMap((f) => [ACCEPTANCE_REL, path.posix.dirname(f)]))) {
     const st = fs.statSync(abs(rel), { throwIfNoEntry: false });
     if (st && !st.isDirectory()) problems.push(`${rel} exists but isn't a folder, so the acceptance library can't go there. Move it aside first.`);
   }
@@ -438,17 +444,19 @@ export function setupProblems(root, mode) {
 // --- main ------------------------------------------------------------------------
 
 function main() {
-  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--proof-pages local|publish] [--dry-run] [--force]\n       orchestrator-kit-init --guide-only [--dry-run]";
+  const USAGE = "Usage: orchestrator-kit-init [--mode just-me|whole-repo] [--proof-pages local|publish] [--no-acceptance] [--dry-run] [--force]\n       orchestrator-kit-init --guide-only [--dry-run]";
   const argv = process.argv.slice(2);
   let mode = "just-me";
   let proofPages = null;
   let dryRun = false;
   let force = false;
   let guideOnly = false;
+  let noAcceptance = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--dry-run") dryRun = true;
     else if (a === "--guide-only") guideOnly = true;
+    else if (a === "--no-acceptance") noAcceptance = true;
     else if (a === "--force") force = true;
     else if (a === "--mode") mode = argv[++i];
     else if (a.startsWith("--mode=")) mode = a.slice(7);
@@ -456,12 +464,12 @@ function main() {
     else if (a.startsWith("--proof-pages=")) proofPages = a.slice(14);
     else if (a === "--help" || a === "-h") {
       console.log(
-        `${USAGE}\n  --proof-pages  local (default): proof pages stay in the notes folder; publish: also published as private claude.ai pages (work repos)\n  --force       replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced\n  --guide-only  copies only the verification guide template's missing files into ${GUIDE_REL}/; writes nothing else`,
+        `${USAGE}\n  --proof-pages  local (default): proof pages stay in the notes folder; publish: also published as private claude.ai pages (work repos)\n  --no-acceptance  this repo has no web app or HTTP API to drive: no acceptance library, and PRs don't need one to have run\n  --force       replaces .claude/orchestrator-kit.json only if it can't be used (the old file is kept as a .bak); files that work are never replaced\n  --guide-only  copies only the verification guide template's missing files into ${GUIDE_REL}/; writes nothing else`,
       );
       return 0;
     } else return fail(`Unknown option: ${a}\n${USAGE}`);
   }
-  if (guideOnly && (force || argv.some((a) => a.startsWith("--mode") || a.startsWith("--proof-pages")))) return fail(`--guide-only takes only --dry-run.\n${USAGE}`);
+  if (guideOnly && (force || noAcceptance || argv.some((a) => a.startsWith("--mode") || a.startsWith("--proof-pages")))) return fail(`--guide-only takes only --dry-run.\n${USAGE}`);
   if (!["just-me", "whole-repo"].includes(mode)) return fail(`--mode must be just-me or whole-repo, not ${mode ?? "nothing"}.\n${USAGE}`);
   if (proofPages !== null && !["local", "publish"].includes(proofPages))
     return fail(`--proof-pages must be local or publish, not ${proofPages || "nothing"}.\n${USAGE}`);
@@ -524,9 +532,11 @@ function main() {
   const configText = fs
     .readFileSync(path.join(templates, "orchestrator-kit.json"), "utf8")
     .replace(/"protectedBranches": \[[^\]]*\]/, `"protectedBranches": [${protectedBranches.map((b) => JSON.stringify(b)).join(", ")}]`)
-    .replace(/"proofPages": "[a-z]*"/, `"proofPages": "${proofPages ?? "local"}"`);
+    .replace(/"proofPages": "[a-z]*"/, `"proofPages": "${proofPages ?? "local"}"`)
+    .replace(/"acceptance": true/, `"acceptance": ${!noAcceptance}`);
   config ??= JSON.parse(configText);
-  const setup = setupProblems(root, mode);
+  const acceptance = !noAcceptance && needsLibrary(config);
+  const setup = setupProblems(root, mode, { acceptance });
   problems.push(...setup.problems);
   const { pkg, settingsRel, settings, ignoreRel, accFiles } = setup;
   if (problems.length) {
@@ -581,7 +591,7 @@ function main() {
   } else if (fs.existsSync(abs(CONFIG_REL))) did("skipped", CONFIG_REL, "exists and works; kept");
   else {
     put(CONFIG_REL, configText);
-    did("wrote", CONFIG_REL, `protectedBranches: ${protectedBranches.join(", ")}${branches.source ? ` (default branch from ${branches.source})` : ""}; proofPages: ${proofPages ?? "local"}`);
+    did("wrote", CONFIG_REL, `protectedBranches: ${protectedBranches.join(", ")}${branches.source ? ` (default branch from ${branches.source})` : ""}; proofPages: ${proofPages ?? "local"}${noAcceptance ? "; acceptance: false" : ""}`);
     if (branches.warning) warnings.push(branches.branch ? branches.warning : `${branches.warning} For now it's ["main"].`);
   }
 
@@ -617,7 +627,8 @@ function main() {
     warnings.push(`Test-like npm scripts not used for verify: ${detected.unused.join(", ")}. Add them to ${VERIFY_REL} if they should run.`);
 
   // The acceptance library: each template file not already there.
-  {
+  if (!acceptance) did("skipped", `${ACCEPTANCE_REL}/`, `this repo has no acceptance library${config.acceptance === false ? ': "acceptance": false' : ""}`);
+  else {
     const wrote = [];
     const kept = [];
     for (const f of accFiles) {
@@ -642,8 +653,8 @@ function main() {
       if (scripts.verify === undefined) add.push(["verify", "node scripts/verify.mjs"]);
       if (scripts["verify:full"] === undefined) add.push(["verify:full", "node scripts/verify.mjs --full"]);
     }
-    if (scripts.acceptance === undefined) add.push(["acceptance", ACCEPTANCE_SCRIPT]);
-    else if (!String(scripts.acceptance).includes("acceptance/playwright.config"))
+    if (acceptance && scripts.acceptance === undefined) add.push(["acceptance", ACCEPTANCE_SCRIPT]);
+    else if (acceptance && !String(scripts.acceptance).includes("acceptance/playwright.config"))
       warnings.push(
         `package.json already has an acceptance script (${JSON.stringify(scripts.acceptance)}); it's left alone. The kit's acceptance library runs with \`${ACCEPTANCE_SCRIPT}\`.`,
       );
@@ -652,7 +663,7 @@ function main() {
       const note = put("package.json", text);
       did("updated", "package.json", `added npm scripts: ${add.map((a) => a[0]).join(", ")}${note}`);
       if (reformatted) warnings.push("package.json couldn't be edited in place, so it was rewritten as plain JSON; check the diff.");
-    } else did("skipped", "package.json", ownVerify ? "has its own verify script, and an acceptance script" : "has the verify, verify:full and acceptance scripts");
+    } else did("skipped", "package.json", ownVerify ? `has its own verify script${acceptance ? ", and an acceptance script" : ""}` : `has the verify${acceptance ? ", verify:full and acceptance" : " and verify:full"} scripts`);
   }
 
   // Ignore lines.
@@ -718,7 +729,7 @@ function main() {
     `Linter: ignore ${config.worktreesDir.replace(/\/*$/, "")}/** (ESLint flat config: globalIgnores([".claude/worktrees/**"])), and the same for any tool that globs the whole repo.`,
     ".dockerignore: add .claude, if the repo has a Docker build.",
   ];
-  {
+  if (acceptance) {
     const deps = pkg.exists ? { ...(pkg.data.dependencies ?? {}), ...(pkg.data.devDependencies ?? {}) } : {};
     const steps = deps["@playwright/test"] ? PLAYWRIGHT_INSTALL.slice(1) : PLAYWRIGHT_INSTALL;
     left.push(
@@ -728,6 +739,8 @@ function main() {
   // A kept config that says otherwise than --proof-pages isn't changed.
   if (proofPages && existedBefore && !replaceConfig && (config.proofPages ?? "local") !== proofPages)
     left.push(`Proof pages: ${CONFIG_REL} was kept, and it says "proofPages": "${config.proofPages ?? "local"}". To use ${proofPages}, set "proofPages": "${proofPages}" in it.`);
+  if (noAcceptance && needsLibrary(config))
+    left.push(`No acceptance library: ${CONFIG_REL} was kept, and it doesn't say so. Set "acceptance": false in it, or PRs still need the library to have run.`);
   if (!pkg.exists)
     left.push(`No package.json: set verifyCommand in ${CONFIG_REL} to the repo's check command (e.g. "node scripts/verify.mjs"), and worktreeSetup to its install step.`);
   console.log(`\nLeft for you:\n${left.map((l, i) => `  ${i + 1}. ${l}`).join("\n")}`);

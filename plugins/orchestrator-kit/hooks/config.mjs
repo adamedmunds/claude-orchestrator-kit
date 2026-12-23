@@ -121,9 +121,11 @@ export const DEFAULTS = {
   // switches them off for the repo (enabledPlugins: false).
   conflictingPlugins: ["superpowers@claude-plugins-official"],
   // true: the repo has the acceptance library (acceptance/, added by repo
-  // setup), and the doctor fails without it. Configs from before it existed
-  // lack the key, so the default is false (the doctor only warns).
-  acceptance: false,
+  // setup), and the doctor fails without it. false: it has none (no web app
+  // to drive), so its PRs don't need the library to have run. Configs from
+  // before it existed lack the key: null, "not said", which waives nothing
+  // (the doctor only warns). See needsLibrary.
+  acceptance: null,
   // Where a ticket's proof page goes: "local" keeps it in the notes folder
   // (personal repos); "publish" also publishes it as a private claude.ai
   // page to share with teammates (work repos). Configs from before it
@@ -133,6 +135,23 @@ export const DEFAULTS = {
   // their branches aren't gated on evidence. Each { "number": 12, "branch": "feat/abc-12-x" }.
   legacyPrs: [],
 };
+
+// Whether a ticket's evidence needs a run of the whole acceptance library:
+// yes, unless the config says the repo has none.
+export const needsLibrary = (config) => config?.acceptance !== false;
+
+// The same, from the config that applies to `dir` (the evidence folder, so
+// the main checkout's config, which the PR gates read too). One that isn't
+// there or can't be used says nothing, so yes.
+export function needsLibraryAt(dir) {
+  try {
+    const root = findConfigRoot(dir);
+    return needsLibrary(root && loadConfig(root));
+  } catch (e) {
+    if (e instanceof ConfigError) return true;
+    throw e;
+  }
+}
 
 export function projectRoot(input) {
   return process.env.CLAUDE_PROJECT_DIR || input?.cwd || process.cwd();

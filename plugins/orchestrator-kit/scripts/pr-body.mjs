@@ -21,6 +21,7 @@
 // usage error.
 import fs from "node:fs";
 import path from "node:path";
+import { needsLibraryAt } from "../hooks/config.mjs";
 import { readEvidence } from "./evidence-format.mjs";
 import { repoRoot } from "./evidence-text.mjs";
 import { MAX_LINES, renderPrBody } from "./pr-body-md.mjs";
@@ -71,7 +72,7 @@ else {
   page = { path: (root && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : file).split(path.sep).join("/") };
 }
 
-const { text, lines, over } = renderPrBody(data, { page });
+const { text, lines, over } = renderPrBody(data, { page, libraryRequired: needsLibraryAt(path.dirname(evidenceFile)) });
 if (over)
   console.error(
     `warning: the PR body is ${lines.length} lines, over ${MAX_LINES}. Its failing checks, owner checks, changes to agreed behaviour and not-ready list alone need that many, and none of them is dropped.`,

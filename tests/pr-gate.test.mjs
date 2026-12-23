@@ -229,6 +229,31 @@ describe("gh pr create", () => {
     withBroke({ ...broke, override: WORD });
     assert.match(judge(CREATE).reason, /isn't valid .*brokeIt\[0\]\.override: a failure that was compared with the base can't be overridden/);
   });
+  test("no library run: allowed only when the config says the repo has no library, for the PR and a push", () => {
+    evidence((d) => (d.library = null));
+    const { acceptance, ...unsaid } = config;
+    const PUSH = `git -C ${W} push origin HEAD`;
+    for (const [cfg, want] of [
+      [{ ...config, acceptance: false }, "allow"],
+      [{ ...config, acceptance: true }, "deny"],
+      [{ ...config, acceptance: null }, "deny"], // what loadConfig gives a config without the key
+      [unsaid, "deny"],
+    ]) {
+      assert.equal(judge(CREATE, main, { cfg }).decision, want, JSON.stringify(cfg.acceptance));
+      assert.equal(judge(PUSH, main, { cfg, openPr: prOpen(7) }).decision, want, JSON.stringify(cfg.acceptance));
+    }
+  });
+  test("no library in the config, but a run is in the evidence: it still counts", () => {
+    const cfg = { ...config, acceptance: false };
+    evidence((d) => {
+      d.library.failed += 1;
+      d.library.total += 1;
+      d.library.brokeIt.push({ file: "acceptance/x/y.spec.ts", test: "lists payments", branch: { passed: 0, runs: 3 }, base: { passed: 3, runs: 3 }, fixTicket: null });
+    });
+    assert.match(judge(CREATE, main, { cfg }).reason, /this ticket broke "lists payments"/);
+    evidence((d) => (d.library.commit = EARLIER));
+    assert.match(judge(CREATE, main, { cfg }).reason, /last ran at commit/);
+  });
   test("the whole library ran at an earlier commit: blocked (opening a PR needs it at the tip)", () => {
     evidence((d) => (d.library.commit = EARLIER));
     assert.match(judge(CREATE).reason, /last ran at commit .{7}, not the latest commit, .{7}: run it again before the PR opens/);

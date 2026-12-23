@@ -970,6 +970,57 @@ describe("kit-init: the acceptance library", () => {
   });
 });
 
+describe("kit-init: --no-acceptance, for a repo with no web app", () => {
+  const nothingAdded = (dir, r) => {
+    ok(r);
+    assert.ok(!fs.existsSync(path.join(dir, "acceptance")));
+    assert.equal(json(dir, "package.json").scripts.acceptance, undefined);
+    assert.equal(json(dir, "package.json").scripts.verify, "node scripts/verify.mjs");
+    assert.doesNotMatch(r.stdout, /playwright (install|test)|ACCEPTANCE_BASE_URL|npm i -D/);
+  };
+  test("writes \"acceptance\": false, and no library, npm script or install step", () => {
+    const dir = repo();
+    const r = init(dir, "--no-acceptance");
+    nothingAdded(dir, r);
+    assert.equal(json(dir, ".claude/orchestrator-kit.json").acceptance, false);
+    assert.equal(loadConfig(dir).acceptance, false);
+    assert.match(r.stdout, /^ {2}skipped +acceptance\/ \(this repo has no acceptance library: "acceptance": false\)$/m);
+  });
+  test("a later run without the flag goes by the config", () => {
+    const dir = repo();
+    ok(init(dir, "--no-acceptance"));
+    nothingAdded(dir, init(dir));
+  });
+  test("a file named acceptance isn't in the way", () => {
+    const dir = repo();
+    fs.writeFileSync(path.join(dir, "acceptance"), "mine\n");
+    ok(init(dir, "--no-acceptance"));
+    assert.equal(read(dir, "acceptance"), "mine\n");
+  });
+  test("a kept config that says otherwise isn't changed: the report says how", () => {
+    const dir = repo();
+    ok(init(dir));
+    const before = snapshot(dir);
+    const r = init(dir, "--no-acceptance");
+    ok(r);
+    assert.deepEqual(changes(before, snapshot(dir)), { added: [], removed: [], changed: [] });
+    assert.match(r.stdout, /No acceptance library: \.claude\/orchestrator-kit\.json was kept, and it doesn't say so\. Set "acceptance": false in it/);
+  });
+  test("whole-repo: a .gitignore hiding acceptance/ doesn't matter", () => {
+    const dir = repo();
+    fs.appendFileSync(path.join(dir, ".gitignore"), "acceptance/\n");
+    commitAll(dir);
+    const r = init(dir, "--mode", "whole-repo", "--no-acceptance");
+    ok(r);
+    assert.doesNotMatch(r.stdout, /git add -f [^\n]*acceptance/);
+  });
+  test("--guide-only doesn't take it, and --help names it", () => {
+    const dir = repo();
+    assert.equal(init(dir, "--guide-only", "--no-acceptance").status, 1);
+    assert.match(init(dir, "--help").stdout, /--no-acceptance/);
+  });
+});
+
 // Where proof pages go (the owner's decision, 2026-11-30): published as
 // private claude.ai pages in a work repo, kept in the notes folder in a
 // personal one.
@@ -1029,6 +1080,11 @@ describe("kit-init: proofPages", () => {
 // branch, so the owner commits it, or the agent does on chore/kit-setup.
 describe("kit-init skill: committing the setup", () => {
   const skill = fs.readFileSync(path.join(plugin, "skills", "kit-init", "SKILL.md"), "utf8");
+  test("--no-acceptance only on the user's yes, for a repo with no web app or API", () => {
+    assert.match(skill, /no web app or API to drive.*On a yes, add `--no-acceptance` in step 2\. Never add it without that yes, and never for a repo that has an app/);
+    assert.match(skill, /Skip this step when the config says `"acceptance": false`/);
+    assert.match(skill, /leave `acceptance` out of the lines below too/);
+  });
   const step7 = skill.slice(skill.indexOf("7. **Run the doctor**"));
   const blocks = [...step7.matchAll(/^ {5}```\r?\n([\s\S]*?)^ {5}```$/gm)].map((m) => m[1].split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
   // The skill's lines with this repo's paths in place of the placeholders.

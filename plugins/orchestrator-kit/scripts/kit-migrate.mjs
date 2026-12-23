@@ -767,7 +767,7 @@ export function gather(root, { mode, proofPages, branch }) {
   }
   // kit-init's own checks, so a plan never stops part way through --apply
   // on something kit-init would refuse.
-  for (const p of setupProblems(root, mode).problems) if (!problems.includes(p)) problems.push(p);
+  for (const p of setupProblems(root, mode, { acceptance: newConfig.acceptance }).problems) if (!problems.includes(p)) problems.push(p);
 
   // The CLAUDE.md section's facts.
   const section = workflowSection(root);

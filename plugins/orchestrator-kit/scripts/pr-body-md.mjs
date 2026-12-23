@@ -2,10 +2,11 @@
 // the command; this module only turns data into lines, so the tests can call
 // it directly.
 //
-//   renderPrBody(data, { page }) -> { text, lines, over, applied }
+//   renderPrBody(data, { page, libraryRequired }) -> { text, lines, over, applied }
 //
 // `page` is where the proof page is: { url } once published, or { path }
 // (relative to the repo) while it is only in the notes folder.
+// `libraryRequired` is false in a repo with no acceptance library.
 //
 // Everything from the evidence is agent-written text, so none of it becomes
 // Markdown or HTML on GitHub: plain text goes through mdText (escaped, one
@@ -153,11 +154,11 @@ function flaggedLine(f) {
 
 // The body's lines with the given shortening steps applied: `collapse` is
 // how many passing checks are folded into one line; the rest are booleans.
-function layout(data, page, { collapse = 0, topRisks = false, followUpCount = false, tight = false, compactSummary = false, releaseOnPage = false }) {
+function layout(data, page, libraryRequired, { collapse = 0, topRisks = false, followUpCount = false, tight = false, compactSummary = false, releaseOnPage = false }) {
   const sections = [];
   const add = (lines) => lines.length && sections.push(lines);
 
-  const notReady = prReadiness(data, data.commit);
+  const notReady = prReadiness(data, data.commit, { libraryRequired });
   if (notReady.length) add(["**Not ready for a PR yet.** What's missing:", ...notReady.map((m) => `- ${mdText(m)}`)]);
 
   const s = data.summary;
@@ -190,7 +191,7 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
   // The library line, in Markdown pieces joined by spaces: plain text through
   // mdText, the owner's words in a code span, so nothing in them can pass for
   // the line's own wording.
-  const lw = libraryWords(data);
+  const lw = libraryWords(data, { libraryRequired });
   const lib = [mdText(lw.summary)];
   if (data.library) {
     const l = data.library;
@@ -212,7 +213,7 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
     }
     if (lw.stale) lib.push(mdText(lw.stale));
   }
-  lib.push(mdText(lw.setAside));
+  if (lw.setAside) lib.push(mdText(lw.setAside));
   add([
     "## Risk",
     ...risks.map((r) => `- ${mdText(r.risk)} (${confidenceWords(r.confidence)})`),
@@ -272,14 +273,14 @@ function layout(data, page, { collapse = 0, topRisks = false, followUpCount = fa
   return sections.flatMap((lines, i) => (i === 0 || (tight && /^[#>]/.test(lines[0])) ? lines : ["", ...lines]));
 }
 
-export function renderPrBody(data, { page }) {
+export function renderPrBody(data, { page, libraryRequired = true }) {
   const passing = data.checklist.filter((i) => i.status === "PASS").length;
   const opts = {};
-  const fits = () => layout(data, page, opts).length <= MAX_LINES;
+  const fits = () => layout(data, page, libraryRequired, opts).length <= MAX_LINES;
   if (!fits()) opts.tight = true;
   // Folding one passing line into one line saves nothing: start at 2.
   for (let k = 2; !fits() && k <= passing; k++) opts.collapse = k;
   for (const step of ["topRisks", "followUpCount", "compactSummary", "releaseOnPage"]) if (!fits()) opts[step] = true;
-  const lines = layout(data, page, opts);
+  const lines = layout(data, page, libraryRequired, opts);
   return { lines, text: `${lines.join("\n")}\n`, over: lines.length > MAX_LINES, applied: opts };
 }

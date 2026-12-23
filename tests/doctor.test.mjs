@@ -97,9 +97,9 @@ module.exports = { chromium: {
 // verification guide filled in, Playwright stood in for (see
 // fakePlaywright), and what verify, the guide and the acceptance library
 // need committed to main.
-function setUp({ mode = "just-me", fill = true, guide = true, commit = true, playwright = true } = {}) {
+function setUp({ mode = "just-me", fill = true, guide = true, commit = true, playwright = true, acceptance = true } = {}) {
   const dir = fixtureRepo(path.join(tmp, `r${n++}`));
-  const r = runScript("kit-init.mjs", ["--mode", mode], dir);
+  const r = runScript("kit-init.mjs", ["--mode", mode, ...(acceptance ? [] : ["--no-acceptance"])], dir);
   assert.equal(r.status, 0, r.stderr);
   const project = path.join(dir, ".claude", "orchestrator-kit", "project.md");
   if (fill) fs.writeFileSync(project, fs.readFileSync(project, "utf8").replaceAll("<fill in>", "none"));
@@ -871,9 +871,26 @@ describe("doctor: the acceptance library", () => {
     only(doctor(dir, ["--skip-verify"]), { Playwright: "WARN", "Acceptance library on base branch": "WARN", Verify: "WARN" });
   });
 
-  test('"acceptance": false with only part of it there warns', () => {
+  test('"acceptance": false with no library: nothing to check, so all three pass', () => {
+    const dir = setUp({ playwright: false, acceptance: false });
+    assert.ok(!fs.existsSync(file(dir, "acceptance")));
+    const r = doctor(dir, ["--skip-verify"]);
+    only(r, { Verify: "WARN" });
+    for (const label of ["Acceptance library", "Playwright", "Acceptance library on base branch"])
+      assert.match(r.out, new RegExp(`^PASS  ${label}: not used \\("acceptance": false\\)$`, "m"));
+  });
+
+  test('"acceptance": false with a library there warns: PRs would open without running it', () => {
     const dir = setUp();
     editConfig(dir, (c) => ({ ...c, acceptance: false }));
+    const r = doctor(dir, ["--skip-verify"]);
+    only(r, { "Acceptance library": "WARN", Verify: "WARN" });
+    assert.match(r.out, /the config says this repo has none \("acceptance": false\), but acceptance\/ holds one, and PRs open without running it[\s\S]*fix: set "acceptance": true/);
+  });
+
+  test("a config from before the library, with only part of it there, warns", () => {
+    const dir = setUp();
+    editConfig(dir, (c) => ({ ...c, acceptance: undefined }));
     fs.rmSync(file(dir, "acceptance/playwright.config.ts"));
     const r = doctor(dir, ["--skip-verify"]);
     only(r, { "Acceptance library": "WARN", Verify: "WARN" });
