@@ -10,7 +10,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
                    │
                    ├── ticket A ── .claude/worktrees/abc-1 (feat/abc-1-...)
                    │     ├─▶ implementer (Opus)  builds a slice there ── hook: verify must pass in that worktree
-                   │     ├─▶ reviewer   (Opus)  fresh, read-only review ── 🔴/🟡 go back, 1–3 rounds, 5 max
+                   │     ├─▶ reviewer   (Opus)  fresh, read-only review ── 🔴/🟡 go back, 1–2 rounds, 3 max
                    │     ├─▶ verifier   (Opus)  proves the done-checklist on the running app (one at a time)
                    │     └─▶ you: owner checks (one at a time) ─▶ PR with its evidence ─▶ you approve the merge
                    ├── ticket B ── .claude/worktrees/abc-2 (same steps, in parallel)
