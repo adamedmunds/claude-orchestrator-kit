@@ -39,7 +39,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
    /plugin install orchestrator-kit --marketplace adamedmunds/claude-orchestrator-kit
    ```
 
-3. Turn on auto-update: in `/plugin`, open the Marketplaces tab, pick `orchestrator-kit` and enable auto-update. Marketplaces other than Anthropic's start with it off.
+3. Turn on auto-update: in `/plugin`, open the Marketplaces tab, pick `orchestrator-kit` and enable auto-update. Marketplaces other than Anthropic's start with it off. The plugin has no version number, so each merge to `main` counts as a new one: Claude Code fetches it when it next starts. To get it sooner, run `claude plugin marketplace update orchestrator-kit`, then `claude plugin update orchestrator-kit@orchestrator-kit`, and restart.
 4. Run `/kit-machine-setup`. A plugin can't set these, so it writes them into your user settings (`~/.claude/settings.json`), showing the change before it writes: the Fable effort level for the orchestrator session (`claude --agent orchestrator` ignores an agent's `effort:` line), and deny rules so Claude's file tools can't read real `.env` files.
 
 The plugin does nothing in a repo until that repo is set up: every hook checks for `.claude/orchestrator-kit.json` first.
