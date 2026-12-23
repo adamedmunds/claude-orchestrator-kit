@@ -1,0 +1,7 @@
+#!/bin/sh
+# Records where a ticket is, and prints the board (scripts/status.mjs):
+#   orchestrator-kit-status
+#   orchestrator-kit-status <ticket> --step <step> [--part 2/4] [--ask '<words>'] ...
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-status.cmd instead.
+exec node "$(dirname "$0")/../scripts/status.mjs" "$@"

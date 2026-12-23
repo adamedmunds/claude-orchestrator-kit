@@ -22,6 +22,8 @@
 // `add` fetches, creates <branchPrefix><ticket>-<slug> from origin/<first
 // protected branch> (or --base), copies the gitignored files in worktreeCopy
 // (contents are never printed) and runs the worktreeSetup commands in it.
+// It also records the branch and worktree in the ticket's status file, and
+// `remove` takes the worktree out of it (status-lib.mjs).
 // `remove` refuses while the worktree has uncommitted changes, commits that
 // aren't on the remote, or gitignored files in its notes folder.
 import { spawnSync } from "node:child_process";
@@ -29,6 +31,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ConfigError, configPath, findConfigRoot, loadConfig } from "../hooks/config.mjs";
 import { branchOf, GitUnknown, inside, samePath, worktrees } from "../hooks/worktrees.mjs";
+import { changeStatus, readStatus, subfolders, ticketOf } from "./status-lib.mjs";
 
 function fail(msg) {
   console.error(msg);
@@ -70,6 +73,7 @@ try {
   fail(`ticketPattern in orchestrator-kit.json isn't a valid regular expression: ${config.ticketPattern}`);
 }
 const wtRoot = path.resolve(main, config.worktreesDir);
+const runs = path.join(main, config.notesDir, "runs");
 const defaultBase = config.protectedBranches?.[0] ? `origin/${config.protectedBranches[0]}` : null;
 const setup = (config.worktreeSetup ?? []).map((e) =>
   typeof e === "string" ? { dir: ".", command: e } : { dir: e.dir ?? ".", command: e.command },
@@ -128,6 +132,11 @@ function add() {
   // Don't track the base: a bare `git push` must never target a protected branch.
   git(["branch", "--unset-upstream", branch], main, { quiet: true });
   console.log(`worktree: ${dir}\nbranch:   ${branch} (from ${base})`);
+  const run = `${ticket}-${slug}`;
+  const step = statusOf(run)?.step;
+  record(run, { branch, worktree: rel, base, ...(!step || step === "queued" || step === "agree" ? { step: "plan" } : {}) });
+  const twin = subfolders(runs).find((f) => f !== run && ticketOf(f, config.ticketPattern) === ticket && statusOf(f)?.step === "queued");
+  if (twin) console.warn(`warning: ${ticket} is also queued on the board as ${twin}. If that's this work, delete that run folder, or remove this worktree and add it again with the slug ${twin.slice(ticket.length + 1)}.`);
 
   const copied = [];
   for (const f of config.worktreeCopy ?? []) {
@@ -216,6 +225,24 @@ function remove() {
     console.log(del.status === 0 ? `deleted local branch ${branch}` : `kept branch ${branch}`);
   }
   console.log(`removed ${dir}`);
+  if (branch) {
+    const run = branch.slice((config.branchPrefix ?? "").length);
+    if (statusOf(run)) record(run, { worktree: null, port: null });
+  }
+}
+
+// The board follows the worktree, but never stops one being made or removed.
+function statusOf(run) {
+  return readStatus(path.join(runs, run)).status ?? null;
+}
+function record(run, change) {
+  try {
+    const session = process.env.CLAUDE_CODE_SESSION_ID;
+    const { adopted } = changeStatus({ main, config, runs }, run, { ...change, ...(session ? { session } : {}) });
+    if (adopted) console.log(`board:    the one kept by hand is now ${adopted}`);
+  } catch (e) {
+    console.warn(`warning: the board wasn't updated: ${e.message}`);
+  }
 }
 
 function list() {

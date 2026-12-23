@@ -308,8 +308,14 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(orch, /a report with no usable `WORKTREE:` line, or work in another repo\. Each entry/);
     assert.match(read("implementer"), /sent to a worktree in another repo, the hook can't check it: run the test command your brief gives instead/);
   });
-  test("the board shows how many checks are set aside", () => {
-    assert.match(orch, /\*\*how many acceptance checks are set aside\*\* \(tagged `@flaky`: `setAside` in the latest whole-library run's `library\.json`/);
+  // status.test.mjs runs every option in this section's table.
+  test("the board: written by the command, first thing read after a compaction, and nothing left that keeps it by hand", () => {
+    const board = section(orch, "The board");
+    assert.match(board, /writes `<notes folder>\/runs\/board\.md` from every ticket's\. Never edit either by hand\./);
+    assert.match(board, /\*\*At the start of a session and after your context is compacted\*\*, run `orchestrator-kit-status` alone first/);
+    assert.match(board, /\*\*Start every agent's `description` with its ticket key\*\*/);
+    assert.match(steps[12], /`orchestrator-kit-status '<ticket>' --step merged`/);
+    assert.doesNotMatch(orch, /(update|add it to) the board/i);
   });
   test("owner answers go in the draft, never in evidence.json", () => {
     const owner = steps[9];
