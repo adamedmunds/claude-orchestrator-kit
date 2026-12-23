@@ -20,6 +20,7 @@
 //   "history": [{ "at", "step", "by", "state", "label" }],   oldest first
 //   "updatedAt": "<ISO time>"
 // }
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -61,6 +62,23 @@ export function kitRepo(from) {
   if (!config) throw new StatusError(`This repo isn't set up for the orchestrator kit: there's no ${configPath(main)}.`);
   return { main, config, runs: path.join(main, config.notesDir, "runs") };
 }
+
+// How many tickets may be in flight at once: { limit, own }. `own` is the
+// number /agent-limit set, or null when the repo's maxTickets counts. It is in
+// the git settings of this copy of the repo: how much runs at once depends on
+// the computer, and a change there leaves nothing to commit.
+const LIMIT = "orchestrator-kit.agent-limit";
+const gitConfig = (main, ...args) => spawnSync("git", ["config", "--local", ...args], { cwd: main, encoding: "utf8" });
+export function limitOf({ main, config }) {
+  const set = (gitConfig(main, "--get", LIMIT).stdout ?? "").trim();
+  const own = /^[1-9]\d{0,2}$/.test(set) ? Number(set) : null;
+  return { limit: own ?? config.maxTickets, own };
+}
+export function setLimit({ main }, limit) {
+  const r = limit === null ? gitConfig(main, "--unset-all", LIMIT) : gitConfig(main, "--replace-all", LIMIT, String(limit));
+  if (r.status !== 0 && !(limit === null && r.status === 5)) throw new StatusError(`Git couldn't save the limit: ${(r.stderr || r.error?.message || "it didn't say why").trim()}`); // 5: there was none
+}
+export const inFlight = ({ runs }) => readAll(runs).tickets.filter((t) => LIVE.includes(t.status.step)).length;
 
 // The ticket key a run folder's name starts with ("abc-123" for
 // "abc-123-part-refunds"), or null.
