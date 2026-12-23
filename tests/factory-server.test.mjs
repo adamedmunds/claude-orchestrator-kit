@@ -226,6 +226,45 @@ describe("what it serves", () => {
     assert.deepEqual(await part("bytes=-3"), [206, "bytes 7-9/10", "789"]);
     assert.deepEqual((await part("bytes=10-")).slice(0, 2), [416, "bytes */10"]);
   });
+  test("a video that is being watched can still be replaced: no file is kept open", async () => {
+    const file = path.join(run, "evidence", "long.webm");
+    const video = Buffer.alloc(9 * 1024 * 1024 + 5, "0123456789");
+    fs.writeFileSync(file, video);
+    const url = (await proof()).replace("index.html", "long.webm");
+    // Browsers that asked and then stopped reading, or went away.
+    const watching = await Promise.all(
+      [{}, { range: "bytes=0-" }, { range: "bytes=5000000-" }, {}].map(
+        (headers, i) =>
+          new Promise((resolve, reject) => {
+            const req = http.get({ host: "127.0.0.1", port, path: url, headers: { host: `localhost:${port}`, ...headers } }, (res) => {
+              res.pause();
+              res.on("error", () => {});
+              if (i === 3) req.destroy();
+              resolve(req);
+            });
+            req.on("error", (e) => i !== 3 && reject(e));
+          }),
+      ),
+    );
+    try {
+      fs.writeFileSync(`${file}.new`, "new");
+      fs.renameSync(`${file}.new`, file); // as writeBuild does, with no second try
+      assert.equal((await ask(port, url)).body.toString(), "new");
+    } finally {
+      for (const req of watching) req.destroy();
+    }
+    // Parts are at most 4 MB, and make the whole video.
+    fs.writeFileSync(file, video);
+    const parts = [];
+    for (let at = 0; at < video.length; ) {
+      const r = await ask(port, url, { headers: { range: `bytes=${at}-` } });
+      assert.deepEqual([r.status, r.headers["content-range"]], [206, `bytes ${at}-${at + r.body.length - 1}/${video.length}`]);
+      assert.ok(r.body.length > 0 && r.body.length <= 4 * 1024 * 1024);
+      parts.push(r.body);
+      at += r.body.length;
+    }
+    assert.ok(Buffer.concat(parts).equals(video));
+  });
   test("nothing outside a ticket's evidence folder, and no other kind of file", async (t) => {
     const secret = path.join(tmp, "secret.txt");
     fs.writeFileSync(secret, "SECRET");

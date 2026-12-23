@@ -31,7 +31,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ConfigError, configPath, findConfigRoot, loadConfig } from "../hooks/config.mjs";
 import { branchOf, GitUnknown, inside, samePath, worktrees } from "../hooks/worktrees.mjs";
-import { changeStatus, readStatus, subfolders, ticketOf } from "./status-lib.mjs";
+import { changeStatus, moveRecord, readStatus } from "./status-lib.mjs";
 
 function fail(msg) {
   console.error(msg);
@@ -133,10 +133,14 @@ function add() {
   git(["branch", "--unset-upstream", branch], main, { quiet: true });
   console.log(`worktree: ${dir}\nbranch:   ${branch} (from ${base})`);
   const run = `${ticket}-${slug}`;
-  const step = statusOf(run)?.step;
-  record(run, { branch, worktree: rel, base, ...(!step || step === "queued" || step === "agree" ? { step: "plan" } : {}) });
-  const twin = subfolders(runs).find((f) => f !== run && ticketOf(f, config.ticketPattern) === ticket && statusOf(f)?.step === "queued");
-  if (twin) console.warn(`warning: ${ticket} is also queued on the board as ${twin}. If that's this work, delete that run folder, or remove this worktree and add it again with the slug ${twin.slice(ticket.length + 1)}.`);
+  onBoard(() => {
+    const from = moveRecord({ main, config, runs }, ticket, run);
+    if (from) console.log(`board:    ${ticket} was recorded in ${from}; its record is now in ${run}`);
+  });
+  const { step, base: was } = statusOf(run) ?? {};
+  // A worktree got back from the ticket's own pushed branch still builds on
+  // what the ticket did before.
+  record(run, { branch, worktree: rel, base: was && base === `origin/${branch}` ? was : base, ...(!step || step === "queued" || step === "agree" ? { step: "plan" } : {}) });
 
   const copied = [];
   for (const f of config.worktreeCopy ?? []) {
@@ -236,10 +240,15 @@ function statusOf(run) {
   return readStatus(path.join(runs, run)).status ?? null;
 }
 function record(run, change) {
-  try {
+  onBoard(() => {
     const session = process.env.CLAUDE_CODE_SESSION_ID;
     const { adopted } = changeStatus({ main, config, runs }, run, { ...change, ...(session ? { session } : {}) });
-    if (adopted) console.log(`board:    the one kept by hand is now ${adopted}`);
+    if (adopted) console.log(`board:    the one written by hand is now ${adopted}`);
+  });
+}
+function onBoard(fn) {
+  try {
+    fn();
   } catch (e) {
     console.warn(`warning: the board wasn't updated: ${e.message}`);
   }

@@ -34,6 +34,20 @@ const read = (repo, run) => {
 };
 const board = (repo) => fs.readFileSync(path.join(repo.runs, "board.md"), "utf8");
 
+// Commands started at the same moment: each one's exit code and what it said.
+const together = (repo, commands) =>
+  Promise.all(
+    commands.map(
+      (args) =>
+        new Promise((resolve) => {
+          const p = spawn(process.execPath, [script("status.mjs"), ...args], { cwd: repo.main });
+          let text = "";
+          for (const s of [p.stdout, p.stderr]) s.on("data", (d) => (text += d));
+          p.on("close", (code) => resolve({ code, text }));
+        }),
+    ),
+  );
+
 describe("recording a ticket", () => {
   test("a new ticket gets a run folder named after its title, and later changes find it by its key", () => {
     const repo = newRepo();
@@ -70,6 +84,10 @@ describe("recording a ticket", () => {
     assert.equal(by("--step", "review"), "reviewer");
     assert.equal(by("--by", "builder"), "builder");
     assert.equal(ok(repo, "ABC-1", "--by", "reviewer"), "ABC-1: Final review, round 3.\n");
+    // Getting the owner's check or the PR ready isn't the reviewer's work.
+    assert.equal(ok(repo, "ABC-1", "--step", "check"), "ABC-1: Getting your check ready.\n");
+    assert.equal(ok(repo, "ABC-1", "--step", "pr"), "ABC-1: Getting the pull request ready.\n");
+    assert.equal(ok(repo, "ABC-1", "--pr", "7"), "ABC-1: Looking after pull request #7.\n");
   });
   test("asking the owner: what, the list and the detail; the wait goes on until something else happens", () => {
     const repo = newRepo();
@@ -137,6 +155,49 @@ describe("recording a ticket", () => {
     ok(repo, "ABC-1", "--step", "test");
     assert.deepEqual([read(repo, "abc-1-first").step, read(repo, "abc-1-second").step], ["merged", "test"]);
   });
+  test("the next PR of a merged ticket is a record of its own, and the merged one stays as it was", () => {
+    const repo = newRepo();
+    ok(repo, "ABC-1", "--title", "Part one", "--step", "pr", "--pr", "7");
+    ok(repo, "ABC-1", "--step", "merged");
+    const merged = read(repo, "abc-1-part-one");
+    refused(repo, ["ABC-1", "--step", "agree"], /ABC-1 is merged\. For another PR of it, give that one a --title of its own.*abc-1-part-one/);
+    refused(repo, ["ABC-1", "--title", "Part one", "--step", "agree"], /ABC-1 is merged/);
+    assert.match(ok(repo, "ABC-1", "--title", "Part two", "--step", "agree"), /New run folder: abc-1-part-two\./);
+    ok(repo, "ABC-1", "--step", "build");
+    assert.deepEqual(read(repo, "abc-1-part-one"), merged);
+    assert.deepEqual([read(repo, "abc-1-part-two").step, read(repo, "abc-1-part-two").pr], ["build", null]);
+    ok(repo, "abc-1-part-one", "--step", "pr"); // by its folder's name, it can be opened again
+    assert.equal(read(repo, "abc-1-part-one").step, "pr");
+  });
+  test("a slot stays taken when the ticket that may hold it can't be read", () => {
+    const repo = newRepo();
+    ok(repo, "ABC-1", "--title", "One", "--step", "build", "--holds", "migration-slot");
+    ok(repo, "ABC-2", "--title", "Two", "--step", "build");
+    const file = path.join(repo.runs, "abc-1-one", "status.json");
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/\}\s*$/, ""));
+    refused(repo, ["ABC-2", "--holds", "migration-slot"], /abc-1-one may hold the migration slot, but its status can't be read/);
+    ok(repo, "ABC-2", "--holds", "browser");
+  });
+  test("commands at the same moment: one gets the slot, and no change is lost", async () => {
+    const repo = newRepo();
+    const keys = [1, 2, 3, 4, 5].map((i) => `ABC-${i}`);
+    for (const k of keys) ok(repo, k, "--title", "X", "--step", "build");
+    const out = await together(repo, [...keys.map((k) => [k, "--holds", "migration-slot"]), ["ABC-1", "--port", "3001"], ["ABC-1", "--pr", "9"], ["ABC-1", "--title", "Y"]]);
+    assert.equal(out.slice(0, 5).filter((o) => o.code === 0).length, 1, out.map((o) => o.text).join(""));
+    assert.equal(keys.filter((k) => read(repo, `${k.toLowerCase()}-x`).holds.length).length, 1);
+    const s = read(repo, "abc-1-x");
+    assert.deepEqual([s.port, s.pr, s.title], [3001, 9, "Y"]);
+    assert.deepEqual(fs.readdirSync(repo.runs).filter((f) => f.startsWith(".")), [], "the lock is gone");
+  });
+  test("a lock left by a command that was stopped doesn't hold up the next for long", () => {
+    const repo = newRepo();
+    const lock = path.join(repo.runs, ".status.lock");
+    fs.writeFileSync(lock, "1");
+    const old = new Date(Date.now() - 11_000);
+    fs.utimesSync(lock, old, old);
+    ok(repo, "ABC-1", "--title", "X", "--step", "build");
+    assert.equal(fs.existsSync(lock), false);
+  });
   test("outside a kit repo it says so", () => {
     const plain = path.join(tmp, "plain");
     fs.mkdirSync(plain);
@@ -181,28 +242,32 @@ describe("the board", () => {
   test("a board kept by hand is moved to board-notes.md, once, and never lost", () => {
     const repo = newRepo();
     fs.writeFileSync(path.join(repo.runs, "board.md"), "# My board\n\nABC-1 is nearly done\n");
-    assert.match(ok(repo, "ABC-1", "--title", "One", "--step", "build"), /kept by hand is now .*board-notes\.md\. Cut it down/);
+    assert.match(ok(repo, "ABC-1", "--title", "One", "--step", "build"), /written by hand, so that copy is now .*board-notes\.md\. Cut it down/);
     assert.equal(fs.readFileSync(path.join(repo.runs, "board-notes.md"), "utf8"), "# My board\n\nABC-1 is nearly done\n");
     assert.match(board(repo), /^\| ABC-1 \|[\s\S]*Notes kept by hand are in `board-notes\.md`/m);
-    assert.doesNotMatch(ok(repo, "ABC-1", "--step", "test"), /kept by hand/);
+    assert.doesNotMatch(ok(repo, "ABC-1", "--step", "test"), /by hand/);
     // A second one, written over the command's: board-notes.md is kept too.
     fs.writeFileSync(path.join(repo.runs, "board.md"), "# Mine again\n");
     ok(repo, "ABC-1", "--step", "review");
     const kept = fs.readdirSync(repo.runs).filter((f) => f.startsWith("board-notes"));
     assert.deepEqual(kept.map((f) => fs.readFileSync(path.join(repo.runs, f), "utf8")).sort(), ["# Mine again\n", "# My board\n\nABC-1 is nearly done\n"]);
   });
-  test("tickets recorded at the same moment are all on it", async () => {
+  test("a line added by hand to the command's own board is kept too", () => {
     const repo = newRepo();
-    const add = (i) =>
-      new Promise((resolve) => {
-        const p = spawn(process.execPath, [script("status.mjs"), `ABC-${i}`, "--title", `Ticket ${i}`, "--step", "build"], { cwd: repo.main, stdio: ["ignore", "ignore", "pipe"] });
-        let err = "";
-        p.stderr.on("data", (d) => (err += d));
-        p.on("close", (code) => resolve(code === 0 ? "" : err));
-      });
-    assert.deepEqual(await Promise.all([1, 2, 3, 4, 5, 6].map(add)), ["", "", "", "", "", ""]);
-    const out = board(repo);
-    for (const i of [1, 2, 3, 4, 5, 6]) assert.match(out, new RegExp(`^\\| ABC-${i} \\|`, "m"));
+    ok(repo, "ABC-1", "--title", "One", "--step", "build");
+    fs.appendFileSync(path.join(repo.runs, "board.md"), "Remember the seed data\n");
+    assert.match(ok(repo), /written by hand, so that copy is now .*board-notes\.md/);
+    assert.match(fs.readFileSync(path.join(repo.runs, "board-notes.md"), "utf8"), /^Remember the seed data$/m);
+    assert.doesNotMatch(board(repo), /seed data/);
+  });
+  test("the first commands in a repo, at the same moment: every ticket is on the board, and the hand-kept one is whole", async () => {
+    const repo = newRepo();
+    fs.writeFileSync(path.join(repo.runs, "board.md"), "# My board\n");
+    const out = await together(repo, [1, 2, 3, 4, 5, 6].map((i) => [`ABC-${i}`, "--title", `Ticket ${i}`, "--step", "build"]));
+    assert.deepEqual(out.map((o) => o.code), [0, 0, 0, 0, 0, 0], out.map((o) => o.text).join(""));
+    for (const i of [1, 2, 3, 4, 5, 6]) assert.match(board(repo), new RegExp(`^\\| ABC-${i} \\|`, "m"));
+    assert.equal(fs.readFileSync(path.join(repo.runs, "board-notes.md"), "utf8"), "# My board\n");
+    assert.deepEqual(fs.readdirSync(repo.runs).filter((f) => f.startsWith("board")).sort(), ["board-notes.md", "board.md"]);
   });
 });
 
@@ -228,14 +293,37 @@ describe("orchestrator-kit-wt keeps the board", () => {
     s = read(repo, "abc-1-login-copy");
     assert.deepEqual([s.step, s.worktree, s.port, s.branch], ["pr", null, null, "feat/abc-1-login-copy"]);
   });
-  test("a worktree got back later doesn't put the ticket back to planning", () => {
+  test("a worktree got back later: the ticket keeps its step and what it builds on", () => {
     const r = wt("add", "ABC-1", "login-copy", "--base", "origin/feat/abc-1-login-copy");
     assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual([read(repo, "abc-1-login-copy").step, read(repo, "abc-1-login-copy").worktree], ["pr", ".claude/worktrees/abc-1"]);
+    const s = read(repo, "abc-1-login-copy");
+    assert.deepEqual([s.step, s.worktree, s.base], ["pr", ".claude/worktrees/abc-1", "origin/main"]);
   });
-  test("add says so when the same ticket is queued under another folder", () => {
+  test("a ticket recorded under its title moves to the worktree's folder, so there is one of it", () => {
     ok(repo, "ABC-2", "--title", "Dark mode", "--step", "queued");
-    assert.match(wt("add", "ABC-2", "night-theme").stderr, /also queued on the board as abc-2-dark-mode/);
+    fs.writeFileSync(path.join(repo.runs, "abc-2-dark-mode", "refined.md"), "Status: ready\n");
+    const r = wt("add", "ABC-2", "night-theme");
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /abc-2 was recorded in abc-2-dark-mode; its record is now in abc-2-night-theme/);
+    assert.deepEqual(fs.readdirSync(path.join(repo.runs, "abc-2-night-theme")).sort(), ["refined.md", "status.json"]);
+    assert.equal(fs.existsSync(path.join(repo.runs, "abc-2-dark-mode")), false);
+    const s = read(repo, "abc-2-night-theme");
+    assert.deepEqual([s.title, s.step, s.history.map((h) => h.step)], ["Dark mode", "plan", ["queued", "plan"]]);
+  });
+  test("...also into a folder that is already there, taking nothing else with it", () => {
+    ok(repo, "ABC-4", "--title", "Refund part of a payment", "--step", "agree");
+    fs.writeFileSync(path.join(repo.runs, "abc-4-refund-part-of-a-payment", "notes.md"), "kept\n");
+    fs.mkdirSync(path.join(repo.runs, "abc-4-partial-refunds"));
+    fs.writeFileSync(path.join(repo.runs, "abc-4-partial-refunds", "refined.md"), "Status: ready\n");
+    assert.equal(wt("add", "ABC-4", "partial-refunds").status, 0);
+    assert.deepEqual(fs.readdirSync(path.join(repo.runs, "abc-4-partial-refunds")).sort(), ["refined.md", "status.json"]);
+    assert.deepEqual(fs.readdirSync(path.join(repo.runs, "abc-4-refund-part-of-a-payment")), ["notes.md"]);
+    assert.equal(ok(repo, "ABC-4", "--step", "build", "--part", "1/2"), "ABC-4: Building part 1 of 2.\n");
+  });
+  test("a ticket's PR that is under way keeps its own record when the next one gets a worktree", () => {
+    ok(repo, "abc-5-first", "--title", "First", "--step", "pr");
+    assert.equal(wt("add", "ABC-5", "second").status, 0);
+    assert.deepEqual([read(repo, "abc-5-first").step, read(repo, "abc-5-second").step], ["pr", "plan"]);
   });
   test("a board that can't be written never stops a worktree being made", () => {
     fs.mkdirSync(path.join(repo.runs, "abc-3-x"));
@@ -257,10 +345,12 @@ describe("the orchestrator's table of options", () => {
     const text = examples.join("\n");
     for (const word of ["--step agree", "--step queued", "--step build", "--step test", "--step review", "--step check", "--step pr", "--step merged", "--step dropped", "--by lead", "--by builder", "--by tester", "--by reviewer"]) assert.ok(text.includes(word), word);
   });
-  for (const example of examples)
+  for (const [i, example] of examples.entries())
     test(example, () => {
-      ok(repo, "ABC-1", "--title", "X", "--step", "plan");
+      const key = `ABC-${i + 1}`;
+      ok(repo, key, "--title", "X", "--step", "plan");
       const words = [...example.matchAll(/'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2]);
-      ok(repo, "ABC-1", ...(/^--(todo|detail)/.test(example) ? ["--ask", "A?"] : []), ...words);
+      ok(repo, key, ...(/^--(todo|detail)/.test(example) ? ["--ask", "A?"] : []), ...words);
+      if (example.includes("--holds")) ok(repo, key, "--releases", words.at(-1));
     });
 });

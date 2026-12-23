@@ -245,6 +245,17 @@ describe("the factory page in Chromium", { skip: pw.skip ?? false }, () => {
       assert.equal(await page.locator(".drawer.open").count(), 0);
       assert.equal(await page.locator(".drawer").isVisible(), false, "a closed panel can't be tabbed into");
     }));
+  test("a ticket's panel is drawn again under you: what you opened stays open, and focus stays on it", () =>
+    on("board", {}, async (page) => {
+      await page.click(ticket("shop-37"));
+      await page.click(".drawer summary");
+      record(day.shop, "shop-37", [[0, { branch: "feat/shop-37-renamed" }]]);
+      await page.waitForFunction(() => document.querySelector(".drawer").textContent.includes("shop-37-renamed"), null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => [document.querySelector(".drawer details").open, document.activeElement.tagName]), [true, "SUMMARY"]);
+      await page.click("[data-close]");
+      await page.click(ticket("shop-37"));
+      assert.equal(await page.evaluate(() => document.querySelector(".drawer details").open), false, "opened again, it starts closed");
+    }));
   test("the ? explains the view you are on, and Escape closes it before the ticket behind it", () =>
     on("shop", {}, async (page) => {
       await page.click(ticket("shop-37"));

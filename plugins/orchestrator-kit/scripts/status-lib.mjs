@@ -20,11 +20,12 @@
 //   "history": [{ "at", "step", "by", "state", "label" }],   oldest first
 //   "updatedAt": "<ISO time>"
 // }
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ConfigError, configPath, findConfigRoot, loadConfig } from "../hooks/config.mjs";
 import { mainRoot } from "../hooks/worktrees.mjs";
-import { isObject, safeWrite } from "./kit-lib.mjs";
+import { findLink, io, isObject, LinkError, safeWrite } from "./kit-lib.mjs";
 
 export const STATUS_FILE = "status.json";
 export const BOARD_FILE = "board.md";
@@ -32,12 +33,13 @@ export const NOTES_FILE = "board-notes.md";
 export const STEPS = ["queued", "agree", "plan", "build", "test", "review", "check", "pr", "merged", "dropped"];
 // The steps of a ticket in flight, in order: step 1 of 7 is "agree".
 export const LIVE = STEPS.slice(1, 8);
+const ENDED = ["merged", "dropped"];
 export const WORKERS = ["lead", "builder", "tester", "reviewer"];
 export const HOLDS = ["migration-slot", "default-port", "browser"];
 export const ASK_MAX = 80;
 
-// Who has a ticket when its step starts. `check` and `pr` keep whoever had it.
-const STARTS_WITH = { queued: "lead", agree: "lead", plan: "lead", build: "builder", test: "tester", review: "reviewer" };
+// Who has a ticket when its step starts.
+const STARTS_WITH = { queued: "lead", agree: "lead", plan: "lead", build: "builder", test: "tester", review: "reviewer", check: "lead", pr: "lead" };
 
 export class StatusError extends Error {}
 
@@ -88,13 +90,20 @@ export function findRun({ config, runs }, id, title = null) {
   const folders = subfolders(runs).filter((f) => ticketOf(f, config.ticketPattern) === ticket);
   if (folders.includes(name)) return at(name);
   if (name !== ticket) return { ...at(name), exists: false };
-  // Several folders for one ticket: one per PR, say. Only one still open counts.
-  const open = folders.length > 1 ? folders.filter((f) => LIVE.concat("queued").includes(readStatus(path.join(runs, f)).status?.step)) : folders;
+  // A ticket can have several, one per PR. One that has ended isn't meant
+  // while another is open, and a title then names a new one.
+  const which = (list) => new StatusError(`${id} has ${list.length} run folders: ${list.join(", ")}. Name the one you mean instead of the ticket key.`);
+  const stepOf = Object.fromEntries(folders.map((f) => [f, readStatus(path.join(runs, f)).status?.step]));
+  const left = folders.filter((f) => !ENDED.includes(stepOf[f]));
+  const open = left.filter((f) => stepOf[f]);
   if (open.length === 1) return at(open[0]);
-  if (folders.length) throw new StatusError(`${id} has ${folders.length} run folders: ${folders.join(", ")}. Name the one you mean instead of the ticket key.`);
+  if (left.length === 1) return at(left[0]);
+  if (left.length) throw which(left);
   const slug = slugOf(title ?? "");
-  if (!slug) throw new StatusError(`${id} has no run folder in ${runs} yet: give its --title, and one is made.`);
-  return { ...at(`${ticket}-${slug}`), exists: false };
+  if (slug) return { ...at(`${ticket}-${slug}`), exists: folders.includes(`${ticket}-${slug}`) };
+  if (folders.length === 1) return at(folders[0]);
+  if (folders.length) throw which(folders);
+  throw new StatusError(`${id} has no run folder in ${runs} yet: give its --title, and one is made.`);
 }
 
 export function subfolders(dir) {
@@ -291,29 +300,100 @@ const structuredCopy = (v) => JSON.parse(JSON.stringify(v));
 // When the ticket got into the state it is in now.
 export const sinceOf = (s) => s.waiting?.since ?? s.blocked?.since ?? s.history.at(-1).at;
 
+// Runs `fn` while no other command changes this repo's status files or
+// board: each reads what is there before it writes. A lock older than
+// STALE_MS was left by a command that was stopped half-way.
+const STALE_MS = 10_000;
+function locked(repo, fn) {
+  const lock = path.join(repo.runs, ".status.lock");
+  const link = findLink(lock, repo.main);
+  if (link) throw new LinkError(`Refusing to write in ${repo.runs}: ${link} is a symlink or junction, and the kit never writes through one.`);
+  fs.mkdirSync(repo.runs, { recursive: true });
+  const giveUp = Date.now() + 2 * STALE_MS;
+  for (;;) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      break;
+    } catch (e) {
+      // Windows says EPERM or EBUSY for one that is just being removed.
+      if (!["EEXIST", "EPERM", "EBUSY", "EACCES"].includes(e.code) || Date.now() > giveUp) throw new StatusError(`Nothing was recorded: ${lock} can't be taken (${e.code}). If no other command is running, delete it.`);
+    }
+    const age = Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+    if (age > STALE_MS) unlock(lock);
+    else io.pause(20);
+  }
+  try {
+    return fn();
+  } finally {
+    unlock(lock);
+  }
+}
+function unlock(lock) {
+  for (let i = 0; i < 10; i++) {
+    try {
+      return fs.rmSync(lock, { force: true });
+    } catch {
+      io.pause(20); // another command is looking at it
+    }
+  }
+}
+
 // Writes a change to a ticket's status file, then the board. Returns
 // { run, dir, status, adopted }; see writeBoard for `adopted`. Throws
 // StatusError, with nothing written, when the change can't be made.
-export function changeStatus(repo, id, change, { now = new Date() } = {}) {
+export const changeStatus = (repo, id, change, options) => locked(repo, () => changeUnlocked(repo, id, change, options));
+function changeUnlocked(repo, id, change, { now = new Date() } = {}) {
   const found = findRun(repo, id, change.title);
   const { status: before, problem } = found.exists ? readStatus(found.dir) : {};
   if (problem) throw new StatusError(`${path.join(found.dir, STATUS_FILE)} can't be read: ${problem}. Fix it, or delete it and record the ticket again.`);
-  const others = readAll(repo.runs).tickets.filter((t) => t.run !== found.run);
+  if (ENDED.includes(before?.step) && change.step && !ENDED.includes(change.step) && String(id).toLowerCase() !== found.run)
+    throw new StatusError(`${before.ticket} is ${before.step}. For another PR of it, give that one a --title of its own. To open this one again, name its run folder: ${found.run}.`);
+  const { tickets, broken } = readAll(repo.runs);
   for (const h of change.holds ?? []) {
-    const holder = others.find((t) => t.status.holds.includes(h));
+    const unsure = broken.find((b) => b.run !== found.run && fs.readFileSync(path.join(repo.runs, b.run, STATUS_FILE), "utf8").includes(`"${h}"`));
+    if (unsure) throw new StatusError(`${unsure.run} may hold the ${words(h)}, but its status can't be read: ${unsure.problem}. Fix that first.`);
+    const holder = tickets.find((t) => t.run !== found.run && t.status.holds.includes(h));
     if (holder) throw new StatusError(`${holder.status.ticket} holds the ${words(h)}. Only one ticket at a time can: wait for it, or release it there first (--releases ${h}).`);
   }
   const status = applyChange(before ?? null, found.ticket, change, now.toISOString());
   const file = path.join(found.dir, STATUS_FILE);
   safeWrite(file, `${JSON.stringify(status, null, 2)}\n`, { stopAt: repo.main });
-  return { ...found, status, ...writeBoard(repo, { now }) };
+  return { ...found, status, ...boardUnlocked(repo, { now }) };
+}
+
+// A ticket recorded before its worktree is made is in a folder named after
+// its title, and the worktree's slug can be another. The PR gate looks for
+// the folder named like the branch, so the record moves to `run`, with
+// everything beside it when `run` doesn't exist yet. Returns the folder it
+// was in, or null when there is nothing to move.
+export function moveRecord(repo, ticket, run) {
+  return locked(repo, () => {
+    const to = path.join(repo.runs, run);
+    if (!readStatus(to).missing) return null;
+    const notStarted = subfolders(repo.runs).filter((f) => {
+      const s = f !== run && ticketOf(f, repo.config.ticketPattern) === ticket ? readStatus(path.join(repo.runs, f)).status : null;
+      return s && ["queued", "agree"].includes(s.step) && !s.branch;
+    });
+    if (notStarted.length !== 1) return null;
+    const from = path.join(repo.runs, notStarted[0]);
+    if (!fs.existsSync(to)) fs.renameSync(from, to);
+    else {
+      fs.renameSync(path.join(from, STATUS_FILE), path.join(to, STATUS_FILE));
+      if (!fs.readdirSync(from).length) fs.rmdirSync(from);
+    }
+    return notStarted[0];
+  });
 }
 
 const words = (hold) => hold.replace("-", " ");
 
 // --- the board ---------------------------------------------------------------
 
-const MARK = "<!-- Written by orchestrator-kit-status from each ticket's status.json. Don't edit it: the next change writes it again. -->";
+// Its first line says who wrote it, with a hash of the rest: a board that
+// doesn't match was written or edited by someone, so it is kept.
+const MARK = "<!-- Written by orchestrator-kit-status from each ticket's status.json. Don't edit it: the next change writes it again.";
+const signed = (body) => `${MARK} ${crypto.createHash("sha256").update(body).digest("hex").slice(0, 12)} -->\n${body}`;
+const isOurs = (text) => text === signed(text.slice(text.indexOf("\n") + 1));
 
 // The newest whole-library run's count of checks set aside (tagged @flaky):
 // { count, ticket, at }, or null when none has run.
@@ -344,7 +424,7 @@ export function renderBoard({ tickets, broken }, { setAside = null, notes = fals
     .filter((t) => t.status.step === "merged")
     .sort((a, b) => Date.parse(sinceOf(b.status)) - Date.parse(sinceOf(a.status)))
     .slice(0, 10);
-  const out = [MARK, "", "# Board: tickets in flight", ""];
+  const out = ["", "# Board: tickets in flight", ""];
   if (live.length)
     out.push(
       ...table(
@@ -371,27 +451,23 @@ export function renderBoard({ tickets, broken }, { setAside = null, notes = fals
   if (queued.length) out.push("", "## Up next", "", ...table(["Ticket", "Title", "State", "Run folder"], queued.map(({ run, status: s }) => [s.ticket, s.title, doingOf(s), run])));
   if (merged.length) out.push("", "## Merged lately", "", ...merged.map(({ status: s }) => `- ${s.ticket} ${cell(s.title)}${s.pr ? ` (#${s.pr})` : ""}, ${day(sinceOf(s))}`));
   if (notes) out.push("", `Notes kept by hand are in \`${NOTES_FILE}\`.`);
-  return `${out.join("\n")}\n`;
+  return signed(`${out.join("\n")}\n`);
 }
 
-// Writes board.md from every status file. A board kept by hand from before
-// this command isn't lost: it is moved to board-notes.md (`adopted` is its
-// new path), where notes the status files have no place for belong.
-export function writeBoard(repo, { now = new Date() } = {}) {
+// Writes board.md from every status file. A board someone wrote or edited by
+// hand isn't lost: it is moved to board-notes.md (`adopted` is its new path),
+// where notes the status files have no place for belong.
+export const writeBoard = (repo, options) => locked(repo, () => boardUnlocked(repo, options));
+function boardUnlocked(repo, { now = new Date() } = {}) {
   const file = path.join(repo.runs, BOARD_FILE);
   const notesFile = path.join(repo.runs, NOTES_FILE);
   let adopted = null;
   const old = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-  if (old !== null && old.trim() && !old.startsWith(MARK)) {
+  if (old !== null && old.trim() && !isOurs(old)) {
     adopted = fs.existsSync(notesFile) ? path.join(repo.runs, `board-notes-${now.toISOString().slice(0, 19).replace(/:/g, "")}.md`) : notesFile;
     fs.renameSync(file, adopted);
   }
-  // Another ticket's change can land while this one writes: go round again
-  // until what's on disk is what the status files say.
-  for (let round = 0; round < 3; round++) {
-    const text = renderBoard(readAll(repo.runs), { setAside: setAsideOf(repo.runs, repo.config.ticketPattern), notes: fs.existsSync(notesFile) });
-    if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === text) break;
-    safeWrite(file, text, { stopAt: repo.main });
-  }
+  const text = renderBoard(readAll(repo.runs), { setAside: setAsideOf(repo.runs, repo.config.ticketPattern), notes: fs.existsSync(notesFile) });
+  if (text !== old) safeWrite(file, text, { stopAt: repo.main });
   return { board: file, adopted };
 }

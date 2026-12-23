@@ -50,13 +50,13 @@ describe("a ticket's state", () => {
     const day = busyDay(path.join(tmp, "day"), { now, session: session(35) });
     const states = Object.fromEntries(Object.values(day).flatMap((r) => stateOf(r).tickets.map((t) => [t.key, [t.state, t.by, t.step, t.doing]])));
     assert.deepEqual(states, {
-      "SHOP-37": ["waiting", "reviewer", 6, "Try 6 things on your phone"],
+      "SHOP-37": ["waiting", "lead", 6, "Try 6 things on your phone"],
       "SHOP-31": ["working", "reviewer", 5, "Final review, round 2"],
       "SHOP-33": ["working", "builder", 3, "Building part 2 of 4"],
       "MAP-42": ["working", "tester", 4, "Testing, 2 of 5 checks passed"],
       "MAP-40": ["quiet", "builder", 3, "Building part 1 of 3"],
       "MAP-41": ["waiting", "lead", 1, "Should blending change tiles you placed by hand?"],
-      "BOT-1": ["waiting", "reviewer", 7, "Can pull request #7 be merged?"],
+      "BOT-1": ["waiting", "lead", 7, "Can pull request #7 be merged?"],
       "BOT-2": ["blocked", "lead", 2, "Waits for BOT-1"],
     });
     const shop = stateOf(day.shop);
@@ -129,6 +129,11 @@ describe("gone quiet", () => {
     assert.equal(ticket(session(1, { a: [30, { description: "ABC-1: build part 1", finished: true }] })).state, "working");
     // ABC-12's agent isn't ABC-1's.
     assert.equal(ticket(session(1, { a: [30, { description: "ABC-12: build" }] })).state, "working");
+  });
+  test("another ticket's agent at work doesn't hide that the session is stuck on this one", () => {
+    assert.equal(ticket(session(40, { b: [1, { description: "ABC-2: build part 1" }] })).state, "quiet");
+    // An agent that says no ticket could be this one's.
+    for (const meta of [null, { description: "Look for the config" }, { description: "Note: not a key" }]) assert.equal(ticket(session(40, { b: [1, meta] })).state, "working", JSON.stringify(meta));
   });
   test("no session files to go by: never called quiet", () => {
     for (const id of ["11111111-0000-0000-0000-000000000000", null, "../../x"]) assert.equal(ticket(id).state, "working", String(id));

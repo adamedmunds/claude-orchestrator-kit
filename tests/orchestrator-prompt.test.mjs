@@ -314,7 +314,7 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(board, /writes `<notes folder>\/runs\/board\.md` from every ticket's\. Never edit either by hand\./);
     assert.match(board, /\*\*At the start of a session and after your context is compacted\*\*, run `orchestrator-kit-status` alone first/);
     assert.match(board, /\*\*Start every agent's `description` with its ticket key\*\*/);
-    assert.match(steps[12], /`orchestrator-kit-status '<ticket>' --step merged`/);
+    assert.match(steps[12], /`orchestrator-kit-status '<ticket>' --answered`, stop the ticket's app[\s\S]*`orchestrator-kit-status '<ticket>' --step merged`/);
     assert.doesNotMatch(orch, /(update|add it to) the board/i);
   });
   test("owner answers go in the draft, never in evidence.json", () => {

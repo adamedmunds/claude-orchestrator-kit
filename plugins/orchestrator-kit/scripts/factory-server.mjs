@@ -93,31 +93,34 @@ function send(req, res, status, headers, body = "") {
   res.end(req.method === "HEAD" ? undefined : body);
 }
 
-// A file, or the part of it asked for (a video is sought by its parts).
+// A file, or the part of it asked for: a video is played and sought by its
+// parts, and gets at most PART at once (the browser asks for the next). It is
+// read and closed before anything is sent. A file kept open while a browser
+// takes its time can't be replaced on Windows, and the ticket's next evidence
+// build replaces its videos.
+const PART = 4 * 1024 * 1024;
 function sendFile(req, res, file, headers) {
-  const size = fs.statSync(file).size;
+  const fd = fs.openSync(file, "r");
+  try {
+    sendFrom(fd, req, res, { "content-type": TYPES[path.extname(file).toLowerCase()], ...headers });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+function sendFrom(fd, req, res, headers) {
+  const size = fs.fstatSync(fd).size;
   const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
   let [from, to] = [0, size - 1];
   if (m && (m[1] || m[2])) {
     from = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
     if (m[1] && m[2]) to = Math.min(to, Number(m[2]));
     if (from > to) return send(req, res, 416, { "content-range": `bytes */${size}` });
+    to = Math.min(to, from + PART - 1);
     headers = { ...headers, "content-range": `bytes ${from}-${to}/${size}` };
   }
-  res.writeHead(headers["content-range"] ? 206 : 200, {
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
-    "cross-origin-resource-policy": "same-origin",
-    "accept-ranges": "bytes",
-    "content-type": TYPES[path.extname(file).toLowerCase()],
-    "content-length": size ? to - from + 1 : 0,
-    ...headers,
-  });
-  if (req.method === "HEAD" || !size) return res.end();
-  fs.createReadStream(file, { start: from, end: to })
-    .on("error", () => res.destroy())
-    .pipe(res);
+  const body = Buffer.alloc(size ? to - from + 1 : 0);
+  if (req.method !== "HEAD") for (let at = 0, n; at < body.length && (n = fs.readSync(fd, body, at, body.length - at, from + at)); ) at += n;
+  send(req, res, headers["content-range"] ? 206 : 200, { "accept-ranges": "bytes", ...headers }, body);
 }
 
 function answer(req, res, port) {

@@ -41,8 +41,10 @@ const mtime = (file) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ??
 const many = (n, one, more = `${one}s`) => `${n} ${n === 1 ? one : more}`;
 
 // When something last happened on a ticket, in ms, or null when its session's
-// files can't be found.
-function lastActivity(status, projects) {
+// files can't be found. An agent's description starts with its ticket's key
+// (agents/orchestrator.md), so one working on another ticket doesn't count:
+// the session can be stuck on this one meanwhile.
+function lastActivity(status, projects, pattern) {
   if (!status.session || !/^[\w-]+$/.test(status.session)) return null;
   const home = subfolders(projects).find((p) => fs.existsSync(path.join(projects, p, `${status.session}.jsonl`)));
   if (!home) return null;
@@ -58,12 +60,13 @@ function lastActivity(status, projects) {
   }
   for (const f of files) {
     const at = mtime(path.join(dir, f));
-    session = Math.max(session, at);
-    // An agent still at work on this ticket: with several tickets in one
-    // session, only its own times say whether this ticket is moving.
-    if (at < since || at <= own) continue;
+    if (at <= session && (at < since || at <= own)) continue;
     const meta = json(path.join(dir, f.replace(/\.jsonl$/, ".meta.json")));
-    if (isObject(meta) && meta.finished !== true && String(meta.description ?? "").toUpperCase().startsWith(`${status.ticket}:`)) own = at;
+    const key = /^\s*([^\s:]+):/.exec(isObject(meta) ? (meta.description ?? "") : "")?.[1].toLowerCase();
+    const mine = key === status.ticket.toLowerCase();
+    if (mine || !key || !new RegExp(pattern).test(key)) session = Math.max(session, at);
+    // While its own agent is at work, only that says whether it is moving.
+    if (mine && meta.finished !== true && at >= since) own = Math.max(own, at);
   }
   return Math.max(own || session, Date.parse(status.updatedAt));
 }
@@ -172,7 +175,7 @@ export function repoState(root, { id, name = path.basename(root), now = Date.now
     if (!LIVE.includes(s.step)) continue;
 
     const state = stateOf(s);
-    const seen = state === "working" ? lastActivity(s, projects) : null;
+    const seen = state === "working" ? lastActivity(s, projects, config.ticketPattern) : null;
     const quiet = seen !== null && now - seen > QUIET_MS;
     const agreed = agreedChecks(dir);
     const checks = checksOf(dir, agreed);

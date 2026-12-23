@@ -226,18 +226,21 @@ function read({ repos }) {
   return all;
 }
 
-/* Puts `html` in `el` only when it changed, keeping the scroll place and the focused button */
+/* Puts `html` in `el` only when it changed, keeping the scroll place, what was opened and what had focus */
 const drawn = new Map();
 function put(el, html) {
   if (drawn.get(el) === html) return;
   drawn.set(el, html);
-  const at = document.activeElement, held = el.contains(at) ? Object.entries(at.dataset)[0] : null;
+  const at = el.contains(document.activeElement) ? document.activeElement : null, held = at && Object.entries(at.dataset)[0];
+  const words = !held && at?.matches("a, summary") ? at.textContent : null, opened = [...el.querySelectorAll("details")].map((d) => d.open);
   const scroller = el.id === "view" ? el.firstElementChild : el, [top, left] = [scroller?.scrollTop, scroller?.scrollLeft];
-  const inTitle = el.contains(at) && at.id === "dt";
+  const inTitle = at?.id === "dt";
   el.innerHTML = html;
+  el.querySelectorAll("details").forEach((d, i) => (d.open = opened[i] ?? false));
   const now = el.id === "view" ? el.firstElementChild : el;
   if (now && top !== undefined) [now.scrollTop, now.scrollLeft] = [top, left];
   if (held) [...el.querySelectorAll(`[data-${held[0]}]`)].find((b) => b.dataset[held[0]] === held[1])?.focus({ preventScroll: true });
+  if (words) [...el.querySelectorAll("a, summary")].find((b) => b.textContent === words)?.focus({ preventScroll: true });
   if (inTitle) $("dt")?.focus({ preventScroll: true });
 }
 function tick() {
@@ -271,6 +274,7 @@ const redraw = () => document.startViewTransition && !calm.matches ? document.st
 
 function openTicket(id) {
   picked = id;
+  put(panel, ""); // nothing opened in the last ticket stays open in this one
   draw();
   panel.scrollTop = 0;
   panel.classList.add("open");

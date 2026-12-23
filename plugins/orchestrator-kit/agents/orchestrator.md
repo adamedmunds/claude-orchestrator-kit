@@ -60,7 +60,7 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
 | It takes or gives back a shared thing | `--holds migration-slot` (or `default-port`, `browser`), `--releases migration-slot`. It refuses one that another ticket holds |
 | It merges, or the owner drops it | `--step merged`, `--step dropped`. Both give back its port and shared things |
 
-- A new ticket's command prints the run folder it made. Use that folder's slug for the worktree.
+- A new ticket's command prints the run folder it made. Use that folder's slug for the worktree. The next PR of a ticket that has merged is a new ticket here: give it a `--title` of its own.
 - **Start every agent's `description` with its ticket key**, like `ABC-123: build part 2`: that's how the page tells which ticket is still moving.
 - **At the start of a session and after your context is compacted**, run `orchestrator-kit-status` alone first. It prints the board, which with the briefs and ledgers is how you pick up again. Record any ticket in flight that isn't on it.
 - What a later session needs and the board has no place for goes in `board-notes.md` beside it, kept short. A board kept by hand from before this command is moved there: cut it down the first time.
@@ -147,7 +147,7 @@ You run in the **main checkout**, which stays on the main branch. Each ticket ge
       Reply from a file. To a comment on a line, in its own thread: `gh api --method POST 'repos/{owner}/{repo}/pulls/<number>/comments/<comment id>/replies' -F 'body=@<reply file>'`, where the id is the thread's first comment (the one with no `in_reply_to_id`). To a conversation comment or a review's summary, which have no threads: `gh pr comment <number> --body-file '<reply file>'`, quoting the line you're answering. End the reply with "🤖 Sent via Claude Code". These fixes don't restart the review budget.
     - **Follow-up and fix tickets** are posted only once the owner approves them (or their edits). Before posting a fix ticket, look for one that already covers the same case (the tracker, other tickets' evidence) and reuse it. Post through the tracker the project file names; if it isn't reachable from here, give the owner the approved text ready to paste. Nothing goes in another team's tracker unapproved. Record each one's `status`, `key` and `url` in the draft's `followUps`; the next re-verify carries them to the page and the PR body.
 12. **Merge, only when the owner says so** (a hook makes every `gh pr merge` ask them):
-    - stop the ticket's app, then `orchestrator-kit-wt remove <ticket>` first: its work is safe on the remote, and gh can't delete a local branch that a worktree has checked out
+    - `orchestrator-kit-status '<ticket>' --answered`, stop the ticket's app, then `orchestrator-kit-wt remove <ticket>` first: its work is safe on the remote, and gh can't delete a local branch that a worktree has checked out
     - `gh pr merge <number>` with the merge style the project file asks for
     - `orchestrator-kit-status '<ticket>' --step merged`
     - if `gh pr merge` fails (e.g. a conflict), get the worktree back with `orchestrator-kit-wt add <ticket> <slug> --base origin/<branch>`, bring it up to date, re-verify and push again

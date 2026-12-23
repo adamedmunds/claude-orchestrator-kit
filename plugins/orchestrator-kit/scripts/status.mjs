@@ -92,7 +92,7 @@ try {
   const { id, change } = parse(argv);
   if (!id && Object.keys(change).length) throw new StatusError(`Which ticket?\n${USAGE}`);
   const repo = kitRepo(process.cwd());
-  const moved = (file) => `The board kept by hand is now ${file}. Cut it down to what the tickets' status files have no place for.`;
+  const moved = (file) => `board.md had been written by hand, so that copy is now ${file}. Cut it down to what the tickets' status files have no place for.`;
   if (!id) {
     const { board, adopted } = writeBoard(repo);
     console.log(fs.readFileSync(board, "utf8").trimEnd());
