@@ -525,6 +525,8 @@ describe("arguments", () => {
 
 const pw = findPlaywright();
 const shell = findShell();
+// tsx, which a repo may load through NODE_OPTIONS for its unit tests, from the same place.
+const hasTsx = !pw.skip && fs.existsSync(path.join(pw.nodeModules, "tsx", "package.json"));
 const skip = pw.skip ?? (shell ? false : "needs a POSIX sh (Git for Windows' on Windows) for the database query");
 
 const TICKET = "SAMPLE-12";
@@ -534,6 +536,12 @@ test("the refunds page", { tag: "@${TICKET}" }, async ({ page }) => {
   await page.goto("/");
   await ac(page, "AC 1: the list is headed Refunds issued", async () => {
     await expect(page.getByRole("heading", { name: "Refunds issued" })).toBeVisible({ timeout: 2000 });
+    // A named function inside the one the page runs.
+    const headings = await page.evaluate(() => {
+      const words = (h: Element) => h.textContent;
+      return [...document.querySelectorAll("h2")].map(words);
+    });
+    expect(headings).toContain("Refunds issued");
   });
 });
 
@@ -694,9 +702,15 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
   before(async () => {
     // Playwright, copied (not linked) where Node finds it from the repos.
     for (const pkg of ["@playwright", "playwright", "playwright-core"]) fs.cpSync(path.join(pw.nodeModules, pkg), path.join(tmp, "node_modules", pkg), { recursive: true });
+    // tsx too, with what it needs.
+    for (const pkg of hasTsx ? ["tsx", "esbuild", "@esbuild", "get-tsconfig", "resolve-pkg-maps"].filter((p) => fs.existsSync(path.join(pw.nodeModules, p))) : [])
+      fs.cpSync(path.join(pw.nodeModules, pkg), path.join(tmp, "node_modules", pkg), { recursive: true });
 
     fs.mkdirSync(repo);
     fixtureRepo(repo, { commit: false });
+    // Not "type": "module", as many repos aren't: only there does tsx compile
+    // the specs in Playwright's place.
+    edit(path.join(repo, "package.json"), (p) => delete p.type);
     fs.cpSync(path.join(plugin, "templates", "acceptance"), path.join(repo, "acceptance"), { recursive: true });
     fs.mkdirSync(path.join(repo, "acceptance", "refunds"));
     fs.writeFileSync(path.join(repo, "acceptance", "refunds", "list.spec.ts"), LIST_SPEC("Issued refunds"));
@@ -800,6 +814,13 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     const accB = item(runs.dataB, "AC1").evidence.find((e) => e.type === "acceptance");
     runs.resultsB = accB && JSON.parse(fs.readFileSync(path.join(evidence, ...accB.results.split("/")), "utf8"));
     runs.readyB = runScript("evidence.mjs", ["ready", file, "--head", sha.B], wt);
+
+    // B again, as a repo whose unit tests need tsx runs it.
+    if (hasTsx) {
+      const dir = copyEvidence("evidence-tsx");
+      runs.tsx = reverify([], { dir, extraEnv: { NODE_OPTIONS: "--import=tsx" } });
+      runs.tsxData = JSON.parse(fs.readFileSync(path.join(dir, "evidence.json"), "utf8"));
+    }
 
     // C: breaks the web check for AC1.
     sha.C = commit("rename the heading again", { "src/app.mjs": appText().replace("<h2>Refunds issued</h2>", "<h2>Refunds made</h2>") });
@@ -1056,6 +1077,12 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
     const acc = item(runs.dataB, "AC1").evidence.find((e) => e.type === "acceptance");
     assert.equal(acc.status, "passed");
     assert.deepEqual([runs.resultsB.commit, runs.resultsB.dirty], [sha.B, false]);
+  });
+
+  test("B, with NODE_OPTIONS=--import=tsx: a case that runs a named function in the page still passes, and so do the unit tests", { skip: hasTsx ? false : "needs tsx beside @playwright/test" }, () => {
+    assert.equal(runs.tsx.status, 0, runs.tsx.stdout + runs.tsx.stderr);
+    const status = (id) => [item(runs.tsxData, id).status, item(runs.tsxData, id).note];
+    assert.deepEqual([status("AC1"), status("AC3")], [["PASS", undefined], ["PASS", undefined]]);
   });
 
   test("C (breaks the web check): AC1 is FAIL at C, saying what failed and that it passed at B", () => {

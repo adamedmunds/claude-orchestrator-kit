@@ -375,6 +375,22 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
     runs.sortedData = read();
     runs.sortedLibrary = read(evidence, "library.json");
 
+    // The same, with a loader and other settings in NODE_OPTIONS. One of them
+    // logs every Node process started: its arguments and its NODE_OPTIONS.
+    // The loader does nothing: only who gets it matters here.
+    const loader = path.join(wt, "node_modules", "ts-node");
+    fs.mkdirSync(loader, { recursive: true });
+    fs.writeFileSync(path.join(loader, "register.js"), "");
+    const nodeLog = path.join(tmp, "node.log");
+    const recorder = path.join(tmp, "record.cjs");
+    fs.writeFileSync(recorder, 'require("fs").appendFileSync(process.env.NODE_LOG, JSON.stringify({ args: [...process.execArgv, ...process.argv.slice(1)], options: process.env.NODE_OPTIONS }) + "\\n");\n');
+    runs.kept = `--max-old-space-size=3000 --require "${recorder.replace(/\\/g, "/")}"`;
+    runs.given = `${runs.kept} -r ts-node/register`;
+    const loaderFlaky = path.join(tmp, "flaky-loader");
+    fs.mkdirSync(loaderFlaky);
+    runs.loader = reverify(["--whole-library", ...base()], { dir: copy("evidence-loader"), extraEnv: { ...broken, FLAKY_DIR: loaderFlaky, NODE_LOG: nodeLog, NODE_OPTIONS: runs.given } });
+    runs.loaderStarted = fs.readFileSync(nodeLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+
     // Stopped while the library runs.
     const from = lines().length;
     runs.stopBefore = snapshot(evidence);
@@ -510,6 +526,21 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
     assert.equal(l.commit, sha.C);
     assert.deepEqual([l.brokeIt, l.alreadyBroken, l.unreliable].map((k) => k.map((c) => c.test)), outside.map((t) => [t]));
     assert.deepEqual(runs.sortedLibrary, l);
+  });
+  test("a TypeScript loader in NODE_OPTIONS: no Playwright run gets it, every one gets the rest, and the unit tests get all of it", () => {
+    exit(runs.loader, 0);
+    assert.doesNotMatch(runs.loader.stderr, /tests-fail-before check didn't run/);
+    const started = (arg) => runs.loaderStarted.filter((p) => p.args.includes(arg));
+    const playwright = runs.loaderStarted.filter((p) => /[\\/](@playwright|playwright)[\\/]/.test(p.args.join(" ")));
+    // The library's run, its listing, and the re-runs on both apps.
+    assert.ok(started("--list").length && started("--repeat-each=3").length > 1 && playwright.some((p) => p.args.includes("test") && !p.args.includes("--reporter=json")));
+    assert.deepEqual([...new Set(playwright.map((p) => p.options))], [runs.kept]);
+    assert.ok(started("--test").length);
+    assert.deepEqual([...new Set(started("--test").map((p) => p.options))], [runs.given]);
+  });
+  test("...and it says so once", () => {
+    assert.equal(runs.loader.stderr.match(/ts-node/g)?.length, 1, runs.loader.stderr);
+    assert.doesNotMatch(runs.sorted.stderr, /NODE_OPTIONS/);
   });
   test("--base-url none and --migration-slot: rebuilt, each failure counted as this ticket's, saying why it couldn't be compared", () => {
     for (const [r, why] of [[runs.baseNone, "no base app was given"], [runs.slot, "this ticket holds the migration slot"]]) {
