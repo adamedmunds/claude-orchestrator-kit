@@ -289,8 +289,13 @@ function netstatListening(): Map<number, string> {
 
 // Windows: each port's last answer in this worker, with what netstat showed
 // just before that lookup. Before, not after: a process that changed while
-// the lookup ran then shows as a difference the next time.
+// the lookup ran then shows as a difference the next time, unless it changed
+// back: so only an answer naming the processes netstat showed is kept.
 const kept = new Map<number, { shown: string; found: Found }>();
+function namesThoseShown(listeners: Listener[], shown: string): boolean {
+  const pids = new Set(shown.split("\n").map((line) => Number(line.trim().split(/\s+/).pop())));
+  return listeners.length === pids.size && listeners.every((l) => pids.has(l.pid));
+}
 // The processes listening on each of `ports` now.
 function lookUp(ports: number[]): Map<number, Found> {
   if (process.platform !== "win32") return new Map(ports.map((p) => [p, listenersOn(p)]));
@@ -300,7 +305,8 @@ function lookUp(ports: number[]): Map<number, Found> {
   const fresh = changed.length ? windowsListenersOn(changed) : new Map<number, Found>();
   for (const [port, found] of fresh) {
     // Not one that failed, or couldn't read when a process started.
-    if (shown.has(port) && "listeners" in found && found.listeners.every((l) => l.started)) kept.set(port, { shown: shown.get(port)!, found });
+    const lines = shown.get(port);
+    if (lines && "listeners" in found && found.listeners.every((l) => l.started) && namesThoseShown(found.listeners, lines)) kept.set(port, { shown: lines, found });
     else kept.delete(port);
   }
   return new Map(ports.map((p) => [p, fresh.get(p) ?? kept.get(p)!.found]));
