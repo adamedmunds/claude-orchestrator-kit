@@ -65,7 +65,7 @@ Then `orchestrator-kit-doctor` checks the setup: the config, the project file an
 
 ### Update a repo's own files
 
-A plugin update never touches what `/kit-init` wrote in a repo: those files are the repo's own. Two of them matter for testing tickets at the same time:
+A plugin update never touches what `/kit-init` wrote in a repo: those files are the repo's own. Three of them matter for testing tickets at the same time:
 
 - **`acceptance/_kit/ac.ts`.** Cases run with a copy from before the shared limit (`/test-limit`) don't count towards it, and the doctor warns about one. If yours has no changes of its own, copy the plugin's `templates/acceptance/_kit/ac.ts` over it. If it has, copy these over from there:
   - the limit: the `acPlace` fixture, its type in `base.extend<…>`, and `acResults`' first argument, which names it; `warnOnce`; everything under the heading "The queue", down to `startTimes`; and the imports they use (`execFile`, `randomBytes`, `promisify`).
@@ -73,6 +73,7 @@ A plugin update never touches what `/kit-init` wrote in a repo: those files are 
 
   Commit it to the main branch first, then bring each open ticket's branch up to date: a branch counts only once it has the new copy.
 - **`.claude/skills/verify-app/`.** A guide that names the Playwright browser tools or `browser_close` is from before each ticket had its own browser. Run `/kit-maintain-guide`.
+- **The ignore lines.** Run `/kit-init` again, in the mode the repo has, and git ignores `.playwright-cli/`, where playwright-cli leaves page snapshots. The line goes in `.gitignore`, to commit, or in just-for-me mode in `.git/info/exclude`.
 
 ### A repo with the old per-repo kit
 
@@ -215,7 +216,7 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 - **ESLint lints nested worktrees.** Worktrees live inside the main checkout, so the main checkout's `npm run lint` also lints every worktree's copy of the code. Ignore `.claude/worktrees/**`; the same goes for any tool that globs the whole repo.
 - **Windows "Filename too long"** on `git worktree remove`: `node_modules` paths are too long for git there. `orchestrator-kit-wt remove` deletes `node_modules` with Node first, and falls back to deleting the already checked folder itself and running `git worktree prune`.
 - **Why not `claude -w` or agent `isolation: worktree`?** `claude -w` means one whole session per ticket: several orchestrators, each with its own view of the shared resources, and nothing handing them out one at a time. `isolation: worktree` gives each agent spawn a fresh worktree from origin, so the implementer's commits, the reviewer's view and the next slice's implementer would all be in different folders. One long-lived worktree per ticket, made by a command, keeps a ticket's agents on the same branch and lets one orchestrator see everything.
-- **One Playwright MCP browser per session.** Subagents share it, so two at once navigate each other's pages. The agents don't use it: `playwright-cli` gives each ticket a browser of its own. Its session names are shared by the whole computer, and `close-all` and `kill-all` stop every ticket's.
+- **One Playwright MCP browser per session.** Subagents share it, so two at once navigate each other's pages. The agents don't use it: `playwright-cli` gives each ticket a browser of its own. Session names must differ between tickets, and `close-all` and `kill-all` stop other tickets' browsers. Every command for a session runs from the folder it was opened in: from another, `close` and `list` can miss the browser and still look fine.
 - **Hooks fail closed** (`onFailure: block`, Claude Code v2.1.295+) for the guards: if one crashes, times out or fails to load, the action is blocked. The stop gate has no `onFailure` (it has no effect on SubagentStop hooks); if it crashes the implementer may stop, and the orchestrator re-runs verify itself. When it works, it sends the implementer back with a JSON `{"decision": "block", "reason": ...}` on stdout, not exit 2. Its timeout is 1200s, because several worktrees may run verify at once.
 - **`.env` deny rules only cover Claude's file tools**, not `cat .env` in a shell. The agents are told never to print secrets; `orchestrator-kit-wt add` copies env files without printing them.
 - **Superpowers** (if installed) injects a "use a skill on any 1% chance" rule that fights the orchestrator, so `/kit-init` switches it off for the repo (`conflictingPlugins`).
