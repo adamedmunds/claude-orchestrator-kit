@@ -146,7 +146,7 @@ The tests-fail-before check: the branch's new and changed test files run against
 
 ## Library
 
-The last run of the whole acceptance library, with failures outside this ticket's checklist re-run 3 times on the branch and on the base.
+The last run of the whole acceptance library (`orchestrator-kit-reverify --whole-library`), with failures outside this ticket's checklist re-run 3 times on the branch and on the base.
 
 ```json
 {
@@ -168,7 +168,7 @@ The last run of the whole acceptance library, with failures outside this ticket'
 - `alreadyBroken`: fails on the base too. `unreliable`: passed sometimes, on either side; tagged `@flaky`.
 - Each case: `file`, `test`, `branch` and `base` (`{ "passed": n, "runs": n }`, or `null` for a side that wasn't run), `fixTicket` (ticket key, or `null` while it's only drafted in `followUps`), and `override` (*optional*, below).
 - `setAside`: how many cases in the whole library are tagged `@flaky`, this ticket's and older ones. The page always shows it.
-- **Failures that couldn't be compared.** `classify-library` can't compare against the base for a ticket holding the migration slot (unless the verification guide gives a separate base database), without a base app (`--base-url none`), or when it can't tell the base app from the branch's. Then every outside failure goes in `brokeIt` with `base: null`, and `baseCommit` is `null`: such a run sorted nothing. A run either compared or didn't, for every failure, and anything else is an error: with `baseCommit` `null`, `alreadyBroken` and `unreliable` are empty and every `brokeIt` case has `base: null`; with `baseCommit` set, no case in any list has `base: null`. The page and the PR body then say nothing could be compared, instead of showing the rows with counts.
+- **Failures that couldn't be compared.** A run can't be compared with the base for a ticket holding the migration slot (unless the verification guide gives a separate base database), without a base app (`--base-url none`), or when the command can't tell the base app from the branch's. Then every outside failure goes in `brokeIt` with `base: null`, and `baseCommit` is `null`: such a run sorted nothing. A run either compared or didn't, for every failure, and anything else is an error: with `baseCommit` `null`, `alreadyBroken` and `unreliable` are empty and every `brokeIt` case has `base: null`; with `baseCommit` set, no case in any list has `base: null`. The page and the PR body then say nothing could be compared, instead of showing the rows with counts.
 
 **`override`**: the owner's word that a failure that couldn't be compared isn't this ticket's: `{ "note": "what they said", "givenAt": "<SHA>", "givenOn": "<time>" }`, as an `OWNER CONFIRMED` item records its `owner`. `givenAt` is the commit of the library run the owner was shown; `givenOn` is when they said it. No other keys.
 - Only on a `brokeIt` case with `base: null`. On a case that was compared (it passes on the base and fails on the branch, so this ticket broke it), or in `alreadyBroken` or `unreliable`, it is an error.
