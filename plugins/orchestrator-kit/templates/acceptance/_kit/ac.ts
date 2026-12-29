@@ -65,14 +65,24 @@
 // Times are from when the page was opened, which is when its video starts
 // (to within a few tens of ms).
 //
+// A limit on running cases, shared by every run on this computer: before its
+// browser context opens, each case takes a place, and gives it back once its
+// results file is written (see "The queue" below). At most half the
+// computer's threads hold one at once, or the number set with the kit's
+// orchestrator-kit-test-limit. Waiting doesn't use up the test's timeout, and
+// `startedAt` and the video start after it. Playwright's own `workers` still
+// limits each run.
+//
 // ACCEPTANCE_BANNER_MS (default 600) holds each banner on screen that long
 // before the step's actions, so even a quick step is readable on video.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as dns from "node:dns";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { test as base, expect, type APIRequestContext, type Page, type TestInfo } from "@playwright/test";
 
 export { expect };
@@ -93,11 +103,28 @@ const RESULTS = "acceptance-results.json";
 const records = new WeakMap<TestInfo, Record>();
 const pages = new WeakMap<Page, PageState>();
 
-export const test = base.extend<{ acResults: Record }>({
+export const test = base.extend<{ acPlace: void; acResults: Record }>({
+  // Always on: the case's place in the queue. Everything else here depends
+  // on it, so it is taken first and given back last. The wait has no timeout
+  // of its own. A limit must not stop tests: a case that can't use the queue
+  // runs anyway.
+  acPlace: [
+    async ({}, use, testInfo) => {
+      let giveBack = async () => {};
+      try {
+        giveBack = await takePlace();
+      } catch (e) {
+        warnOnce(testInfo, `The limit on running acceptance cases isn't kept in this run: can't use ${QUEUE_DIR} (${firstLine(e)}).`);
+      }
+      await use();
+      await giveBack();
+    },
+    { auto: true, timeout: 0 },
+  ],
   // Always on: collects the steps and writes the results file when the test
   // ends (torn down last, after the page and its video are closed).
   acResults: [
-    async ({}, use, testInfo) => {
+    async ({ acPlace: _ }, use, testInfo) => {
       const record: Record = { steps: [], firstPage: null, startedAt: Date.now(), seen: [] };
       records.set(testInfo, record);
       await use(record);
@@ -155,6 +182,187 @@ export const test = base.extend<{ acResults: Record }>({
     await use(noted);
   },
 });
+
+// ---------------------------------------------------------------- The queue
+// Each case that waits or runs has a file in QUEUE_DIR, named
+// <number>-<process id>-<random>. Files are ordered by number, then by the
+// rest of the name. There is no lock:
+//   1. make a file numbered one above the highest there;
+//   2. list the folder again: with any file ordered after mine, delete mine
+//      and start again;
+//   3. run when fewer files than the limit are ordered before mine, and until
+//      then keep looking;
+//   4. delete my file when the case ends.
+// So of any two cases, either the earlier sees the later in step 2 and starts
+// again, or the later counts the earlier each time it looks.
+//
+// A name must never be used twice. Whoever sees a file whose process is gone
+// deletes it, perhaps a while after it looked: with plain numbers as names,
+// that could delete the file of a live case that had got the same number.
+//
+// Known limits. A process id that was used again is told by its start time
+// against its file's time, so setting this computer's clock back by more than
+// CLOCK_MARGIN_MS can free a live case's place early. Sharing the folder with
+// a container or WSL isn't supported: each side takes the other's processes
+// for gone.
+const QUEUE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "orchestrator-kit", "acceptance");
+const LOOK_MS = 200;
+const OWNER_CHECK_MS = 30_000;
+const CLOCK_MARGIN_MS = 10_000;
+type Place = { name: string; number: number; pid: number };
+
+// The number the kit's orchestrator-kit-test-limit set, or half this
+// computer's threads (scripts/test-limit.mjs works it out the same way).
+function caseLimit(): number {
+  let set = "";
+  try {
+    set = fs.readFileSync(path.join(QUEUE_DIR, "limit"), "utf8").trim();
+  } catch {}
+  if (/^[1-9]\d{0,2}$/.test(set)) return Number(set);
+  return Math.max(1, Math.floor((os.availableParallelism?.() ?? os.cpus().length) / 2));
+}
+
+// Places this process has finished with, whose file couldn't be deleted yet.
+const finished = new Set<string>();
+const inOrder = (a: Place, b: Place): number => a.number - b.number || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+// Deletes a place's file. False when it is still there, as when another
+// program has it open on Windows.
+function removePlace(name: string): boolean {
+  try {
+    fs.unlinkSync(path.join(QUEUE_DIR, name));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  finished.delete(name);
+  return true;
+}
+async function givePlaceBack(name: string): Promise<void> {
+  finished.add(name);
+  for (let i = 0; i < 50 && !removePlace(name); i++) await pause(100);
+}
+
+// Every place that counts. Deletes the files of processes that are gone.
+function places(): Place[] {
+  const all: Place[] = [];
+  for (const name of fs.readdirSync(QUEUE_DIR)) {
+    const m = /^(\d{1,15})-([1-9]\d*)-[0-9a-f]+$/.exec(name);
+    if (!m) continue;
+    const place = { name, number: Number(m[1]), pid: Number(m[2]) };
+    if (!finished.has(name) && isRunning(place.pid)) all.push(place);
+    else removePlace(name);
+  }
+  return all;
+}
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH"; // EPERM: someone else's
+  }
+}
+
+// Waits for a place, and returns what gives it back. Throws when the queue
+// folder can't be used. (Exported for the kit's tests.)
+export async function takePlace(): Promise<() => Promise<void>> {
+  fs.mkdirSync(QUEUE_DIR, { recursive: true });
+  const since = performance.now();
+  const owners = new Set<string>(); // files ahead known to be their process's own
+  let mine: Place | null = null;
+  let fewest = Infinity; // the fewest ahead so far, and since when
+  let fewestSince = since;
+  let nextCheck = 0;
+  try {
+    for (;;) {
+      if (!mine) {
+        const number = Math.max(0, ...places().map((p) => p.number)) + 1;
+        const place: Place = { name: `${number}-${process.pid}-${randomBytes(6).toString("hex")}`, number, pid: process.pid };
+        fs.writeFileSync(path.join(QUEUE_DIR, place.name), "", { flag: "wx" });
+        mine = place;
+        if (places().some((p) => inOrder(p, place) > 0)) {
+          mine = null;
+          await givePlaceBack(place.name);
+          await pause(5 + Math.random() * 20);
+          continue;
+        }
+      }
+      const me: Place = mine;
+      const all = places();
+      if (!all.some((p) => p.name === me.name)) {
+        mine = null; // someone emptied the folder
+        continue;
+      }
+      const ahead = all.filter((p) => inOrder(p, me) < 0);
+      const limit = caseLimit();
+      if (ahead.length < limit) return () => givePlaceBack(me.name);
+
+      // Is a process ahead a new one with an old one's id? The next in line
+      // asks once it has waited OWNER_CHECK_MS, as asking starts PowerShell
+      // on Windows. A case further back asks only when nobody ahead has left
+      // for twice as long: with more such files than the limit, no case is
+      // ever next in line.
+      const now = performance.now();
+      if (ahead.length < fewest) [fewest, fewestSince] = [ahead.length, now];
+      const unknown = ahead.filter((p) => !owners.has(p.name));
+      const due = ahead.length === limit ? now - since >= OWNER_CHECK_MS : now - fewestSince >= 2 * OWNER_CHECK_MS;
+      if (due && unknown.length && now >= nextCheck) {
+        nextCheck = now + OWNER_CHECK_MS;
+        const started = await startTimes(unknown.map((p) => p.pid));
+        for (const p of unknown) {
+          const start = started.get(p.pid);
+          const made = fs.statSync(path.join(QUEUE_DIR, p.name), { throwIfNoEntry: false })?.mtimeMs;
+          if (start === undefined || made === undefined) continue;
+          if (start > made + CLOCK_MARGIN_MS) removePlace(p.name);
+          else owners.add(p.name);
+        }
+        continue;
+      }
+      await pause(LOOK_MS * (0.75 + Math.random() / 2));
+    }
+  } catch (e) {
+    if (mine) await givePlaceBack(mine.name);
+    throw e;
+  }
+}
+
+// When each of these processes started, in ms. One it can't tell is left out.
+async function startTimes(pids: number[]): Promise<Map<number, number>> {
+  const run = async (cmd: string, args: string[], env = process.env) => {
+    try {
+      return (await promisify(execFile)(cmd, args, { encoding: "utf8", windowsHide: true, timeout: LOOKUP_MS, env })).stdout;
+    } catch {
+      return "";
+    }
+  };
+  const found = new Map<number, number>();
+  const note = (pid: number, time: string) => {
+    const ms = Date.parse(time.trim());
+    if (!Number.isNaN(ms)) found.set(pid, ms);
+  };
+  const ids = [...new Set(pids)];
+  if (process.platform === "win32") {
+    const cmd = `Get-CimInstance Win32_Process -Filter '${ids.map((p) => `ProcessId=${p}`).join(" OR ")}' | Where-Object CreationDate | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }`;
+    for (const line of (await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd])).split(/\r?\n/)) {
+      const [pid, time = ""] = line.split("\t");
+      note(Number(pid), time);
+    }
+  } else for (const pid of ids) note(pid, await run("ps", ["-o", "lstart=", "-p", String(pid)], { ...process.env, LC_ALL: "C" }));
+  return found;
+}
+
+// Says `text` once in a run, whichever worker comes first: the output folder
+// is emptied when a run starts.
+function warnOnce(testInfo: TestInfo, text: string): void {
+  try {
+    fs.mkdirSync(testInfo.project.outputDir, { recursive: true });
+    fs.writeFileSync(path.join(testInfo.project.outputDir, ".no-limit"), text, { flag: "wx" });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
+  }
+  console.warn(text);
+}
 
 // The host name in a URL, without brackets, or "".
 function hostOf(url: string): string {
