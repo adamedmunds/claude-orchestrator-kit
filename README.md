@@ -11,7 +11,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
                    ├── ticket A ── .claude/worktrees/abc-1 (feat/abc-1-...)
                    │     ├─▶ implementer (Opus)  builds a slice there ── hook: verify must pass in that worktree
                    │     ├─▶ reviewer   (Opus)  fresh, read-only review ── 🔴/🟡 go back, 1–2 rounds, 3 max
-                   │     ├─▶ verifier   (Opus)  proves the done-checklist on the running app (one at a time)
+                   │     ├─▶ verifier   (Opus)  proves the done-checklist on the running app
                    │     └─▶ you: owner checks (one at a time) ─▶ PR with its evidence ─▶ you approve the merge
                    ├── ticket B ── .claude/worktrees/abc-2 (same steps, in parallel)
                    └── ticket C ── ...                      (3 at once, or your /agent-limit)
@@ -23,6 +23,7 @@ you ──tickets──▶ orchestrator (Fable, never writes code; main checkout
 - **git 2.31 or later.** The hooks and the worktree command use `git rev-parse --path-format=absolute`.
 - **Node 16.9 or later on PATH**, on every machine with the plugin enabled. The guards fail closed, so without Node every Bash, PowerShell, Edit and Write call is blocked in every repo while the plugin is enabled, not only in kit repos. `/kit-machine-setup`, `/kit-init`, `/kit-migrate` and `orchestrator-kit-reverify` need Node 17 or later (they use `structuredClone`); the kit's own tests need Node 21.
 - **gh**, logged in, for the PR gates and `/kit-migrate`.
+- **playwright-cli**, optional: `npm install -g @playwright/cli@latest`. The agents use it to look around an app by hand, each ticket in a browser of its own. Without it they rely on the acceptance scripts.
 - Repos are npm-based.
 
 ## Install, once per device
@@ -60,7 +61,18 @@ It then writes:
 - `acceptance/`, the acceptance library: a Playwright config (every test recorded on video, run against `ACCEPTANCE_BASE_URL`) and the `acceptance/_kit/ac.ts` helper, whose `ac(page, 'AC 2: …', async () => { … })` steps show their label as a banner in the recording and write each step's timing to a results file. Only the verifier writes it. Install its tools with `npm i -D @playwright/test` and `npx playwright install chromium`.
 - `scripts/verify.mjs` and the `verify`, `verify:full` and `acceptance` npm scripts.
 
-Then `orchestrator-kit-doctor` checks the setup: the config, the project file and guide, that the plugin's hooks and agents are the ones in use, each guard against its own test case, verify, the acceptance library and Playwright, and machine setup. Commit what the mode says to the base branch and push it: ticket worktrees are made from `origin/<base>`.
+Then `orchestrator-kit-doctor` checks the setup: the config, the project file and guide, that the plugin's hooks and agents are the ones in use, each guard against its own test case, verify, the acceptance library, Playwright and playwright-cli, and machine setup. Commit what the mode says to the base branch and push it: ticket worktrees are made from `origin/<base>`.
+
+### Update a repo's own files
+
+A plugin update never touches what `/kit-init` wrote in a repo: those files are the repo's own. Two of them matter for testing tickets at the same time:
+
+- **`acceptance/_kit/ac.ts`.** Cases run with a copy from before the shared limit (`/test-limit`) don't count towards it, and the doctor warns about one. If yours has no changes of its own, copy the plugin's `templates/acceptance/_kit/ac.ts` over it. If it has, copy these over from there:
+  - the limit: the `acPlace` fixture, its type in `base.extend<…>`, and `acResults`' first argument, which names it; `warnOnce`; everything under the heading "The queue", down to `startTimes`; and the imports they use (`execFile`, `randomBytes`, `promisify`).
+  - the quicker port lookups: everything from `type Found` to `whoAnswered`, and `appRecord`. `listening`, `WILDCARDS` and `stillHolds` go.
+
+  Commit it to the main branch first, then bring each open ticket's branch up to date: a branch counts only once it has the new copy.
+- **`.claude/skills/verify-app/`.** A guide that names the Playwright browser tools or `browser_close` is from before each ticket had its own browser. Run `/kit-maintain-guide`.
 
 ### A repo with the old per-repo kit
 
@@ -162,11 +174,12 @@ Plain JSON: no comments, no trailing commas. A file that isn't valid JSON, or a 
 
 **Starting.** Run one orchestrator session in the main checkout, which stays on `main` (the first protected branch). Hand it tickets as they come; it runs up to `maxTickets` at once (3 by default) and queues the rest. For each ticket it runs `orchestrator-kit-wt add <ticket> <slug>`, which fetches, creates `.claude/worktrees/<ticket>` on `feat/<ticket>-<slug>` from `origin/main` (or `--base <epic>`), copies `worktreeCopy`, runs `worktreeSetup` and unsets the upstream, so a bare `git push` never targets `main`. After the merge it runs `orchestrator-kit-wt remove <ticket>`, which refuses while the worktree has uncommitted changes, commits that aren't on the remote, or gitignored files in its notes folder.
 
-**More at once.** `/agent-limit 20` lets 20 tickets be in flight, each with one agent building it, and `/agent-limit default` goes back to `maxTickets`. It counts straight away, also for a session that is already running. The number is kept in the git settings of your copy of the repo, so there is nothing to commit and nobody else gets it. Building and reviewing speed up with it; the shared things below still go one ticket at a time, so with many tickets they queue there. Each ticket also costs a full copy of the repo with its packages, and its share of your Claude usage. Claude Code itself runs 64 agents per session at most (`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` changes that).
+**More at once.** `/agent-limit 20` lets 20 tickets be in flight, each with one agent building it, and `/agent-limit default` goes back to `maxTickets`. It counts straight away, also for a session that is already running. The number is kept in the git settings of your copy of the repo, so there is nothing to commit and nobody else gets it. Building, reviewing and testing speed up with it; the shared things below still go one ticket at a time, so with many tickets they queue there. Each ticket also costs a full copy of the repo with its packages, and its share of your Claude usage. Claude Code itself runs 64 agents per session at most (`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` changes that).
+
+**Testing together.** Any number of tickets can be tested at once, whole-library runs included. Each acceptance case opens a browser of its own, and to look around by hand an agent opens one named after its ticket (`playwright-cli -s=abc-123`). So that this doesn't overload the computer, at most half as many cases run at once as it has threads, counting every run, ticket and repo; the others wait their turn, first come, first served. `/test-limit 6` changes the number. Playwright's `workers` is something else: it limits one run, and the shared limit counts all of them, so a run never has more cases going than the lower of the two.
 
 **What's shared.** Everything not in git lives once, in the main checkout: the notes folder (`<notesDir>/runs/board.md` lists every ticket in flight, written by `orchestrator-kit-status`; briefs, ledgers, evidence and mockups are per ticket), the local stack and the database. The orchestrator hands these out **one at a time**:
 
-- **The verifier**: subagents in one session share one Playwright browser.
 - **The owner**: one question or one owner check at a time, each prefixed with its ticket key.
 - **The default-port slot**: device apps, sign-in redirects, payment return links and similar callbacks usually point at one fixed address, say `localhost:3000`. The ticket that needs those, or is in an owner check, runs its dev server there, one ticket at a time. Every other ticket's server runs on its own port, say 3001–3003, for plain page and API checks. Both are in the verification guide.
 - **The migration slot**: with one local database, only one ticket at a time may have an unmerged migration. It holds the slot from its first migration until its PR merges, and its branch is brought up to date first, so its migration is numbered after the newest one on `main`. Repos without a shared database skip this.
@@ -202,7 +215,7 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 - **ESLint lints nested worktrees.** Worktrees live inside the main checkout, so the main checkout's `npm run lint` also lints every worktree's copy of the code. Ignore `.claude/worktrees/**`; the same goes for any tool that globs the whole repo.
 - **Windows "Filename too long"** on `git worktree remove`: `node_modules` paths are too long for git there. `orchestrator-kit-wt remove` deletes `node_modules` with Node first, and falls back to deleting the already checked folder itself and running `git worktree prune`.
 - **Why not `claude -w` or agent `isolation: worktree`?** `claude -w` means one whole session per ticket: several orchestrators, each with its own view of the shared resources, and nothing handing them out one at a time. `isolation: worktree` gives each agent spawn a fresh worktree from origin, so the implementer's commits, the reviewer's view and the next slice's implementer would all be in different folders. One long-lived worktree per ticket, made by a command, keeps a ticket's agents on the same branch and lets one orchestrator see everything.
-- **One Playwright browser per session.** Subagents share the session's Playwright MCP browser, so two verifiers at once navigate each other's pages. The orchestrator runs one verifier at a time.
+- **One Playwright MCP browser per session.** Subagents share it, so two at once navigate each other's pages. The agents don't use it: `playwright-cli` gives each ticket a browser of its own. Its session names are shared by the whole computer, and `close-all` and `kill-all` stop every ticket's.
 - **Hooks fail closed** (`onFailure: block`, Claude Code v2.1.295+) for the guards: if one crashes, times out or fails to load, the action is blocked. The stop gate has no `onFailure` (it has no effect on SubagentStop hooks); if it crashes the implementer may stop, and the orchestrator re-runs verify itself. When it works, it sends the implementer back with a JSON `{"decision": "block", "reason": ...}` on stdout, not exit 2. Its timeout is 1200s, because several worktrees may run verify at once.
 - **`.env` deny rules only cover Claude's file tools**, not `cat .env` in a shell. The agents are told never to print secrets; `orchestrator-kit-wt add` copies env files without printing them.
 - **Superpowers** (if installed) injects a "use a skill on any 1% chance" rule that fights the orchestrator, so `/kit-init` switches it off for the repo (`conflictingPlugins`).
