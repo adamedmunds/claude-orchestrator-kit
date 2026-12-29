@@ -338,6 +338,19 @@ describe("prove-tests: fixtures and helpers in the test folders go to the base t
   });
 });
 
+describe("prove-tests: a nested folder named acceptance isn't the acceptance library", () => {
+  test("its tests are found and run, with the fixtures of one in a test folder; the root's acceptance/ is still left out", () => {
+    const dir = scenario("nested-acceptance", (d) => {
+      write(d, "scripts/acceptance/run-site.test.mjs", 'import assert from "node:assert/strict";\nimport fs from "node:fs";\nimport { test } from "node:test";\ntest("there are two sites", () => assert.equal(JSON.parse(fs.readFileSync("test/acceptance/sites.json", "utf8")).length, 2));\n');
+      write(d, "test/acceptance/sites.json", '["a", "b"]\n');
+      write(d, "acceptance/refunds.spec.mjs", 'throw new Error("acceptance specs are not run by prove-tests");\n');
+    });
+    const r = prove(dir, ["--worktree", dir, "--base", "main", "--runner", "node-test"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.section.tests, [{ file: "scripts/acceptance/run-site.test.mjs", name: "there are two sites", bucket: "passed-on-base", excerpt: "" }]);
+  });
+});
+
 describe("prove-tests: changed tests that don't run", () => {
   test("a changed test file whose tests are all skipped or to do: exits 1, nothing is proven", () => {
     const dir = scenario("allskipped", (d) => write(d, "test/later.test.mjs", 'import { test } from "node:test";\ntest.skip("refund leaves the rest", () => {});\ntest.todo("refund over the total throws");\n'));

@@ -57,6 +57,7 @@ import {
   userConfigDir,
   userSettingsFile,
 } from "./kit-lib.mjs";
+import { playwrightEnv } from "./playwright-env.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const USAGE = "Usage: orchestrator-kit-doctor [--skip-verify]";
@@ -800,7 +801,7 @@ function playwrightAt(dir) {
         out.launchError = line(e);
       }
     })().finally(() => process.stdout.write(JSON.stringify(out)));`;
-  const r = spawnSync(process.execPath, ["-e", script], { cwd: dir, encoding: "utf8", timeout: 90 * 1000 });
+  const r = spawnSync(process.execPath, ["-e", script], { cwd: dir, encoding: "utf8", timeout: 90 * 1000, env: playwrightEnv(process.env) });
   try {
     if (r.status === 0) return JSON.parse(r.stdout);
   } catch {}

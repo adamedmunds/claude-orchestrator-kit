@@ -36,9 +36,9 @@ function bucketOf(report, file, title) {
 }
 
 describe("which files are tests", () => {
-  for (const f of ["src/refunds.test.ts", "src/refunds.spec.mjs", "test/helpers.js", "tests/api/refunds.cts", "src/__tests__/Refund.tsx", "packages/a/test/x.jsx"])
+  for (const f of ["src/refunds.test.ts", "src/refunds.spec.mjs", "test/helpers.js", "tests/api/refunds.cts", "src/__tests__/Refund.tsx", "packages/a/test/x.jsx", "scripts/acceptance/x.test.ts", "test/acceptance/x.mjs"])
     test(`${f} is a test file`, () => assert.equal(isTestFile(f), true));
-  for (const f of ["src/refunds.ts", "acceptance/refunds/refund.spec.ts", "acceptance/test/helper.mjs", "test/data.json", "node_modules/x/test/a.js", "src/testing.mjs", "contest/a.js"])
+  for (const f of ["src/refunds.ts", "acceptance/x.spec.ts", "acceptance/refunds/refund.spec.ts", "acceptance/test/helper.mjs", "test/data.json", "node_modules/x/test/a.js", "packages/a/node_modules/x/a.test.js", "src/testing.mjs", "contest/a.js"])
     test(`${f} isn't`, () => assert.equal(isTestFile(f), false));
 });
 

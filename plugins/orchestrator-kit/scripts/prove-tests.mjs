@@ -10,8 +10,8 @@
 //    (the merge base of <ref> and HEAD, committed changes only: HEAD is what
 //    the evidence covers): *.test.* and *.spec.* files, and files in a test/,
 //    tests/ or __tests__/ folder (.js .mjs .cjs .ts .mts .cts .jsx .tsx),
-//    never anything in acceptance/ (the acceptance library isn't unit
-//    tests). --files a,b names the files instead (repo-relative paths).
+//    never anything in the repo's own acceptance/ folder (the acceptance
+//    library isn't unit tests). --files a,b names the files instead (repo-relative paths).
 // 2. Runs them at HEAD, in a temporary worktree, to list their tests and
 //    check they pass there: a test that fails on the branch proves nothing,
 //    so that stops the check (exit 1), and so do changed test files whose

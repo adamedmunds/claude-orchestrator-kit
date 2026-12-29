@@ -814,6 +814,17 @@ describe("doctor: the acceptance library", () => {
     assert.match(out, /^PASS {2}Acceptance library on base branch: main has the acceptance library$/m);
   });
 
+  test("a TypeScript loader in NODE_OPTIONS isn't given to its Playwright check, and the rest is", () => {
+    const dir = setUp();
+    fs.mkdirSync(path.join(dir, "node_modules", "tsx"));
+    fs.writeFileSync(path.join(dir, "node_modules", "tsx", "index.js"), "");
+    fs.appendFileSync(path.join(dir, "node_modules", "playwright-core", "index.js"), 'fs.writeFileSync(process.env.SEEN, process.env.NODE_OPTIONS);\n');
+    const seen = path.join(tmp, "seen-options.txt");
+    const { out } = doctor(dir, ["--skip-verify"], { SEEN: seen, NODE_OPTIONS: "--require tsx --max-old-space-size=3000" });
+    assert.match(out, /^PASS {2}Playwright: /m);
+    assert.equal(fs.readFileSync(seen, "utf8"), "--max-old-space-size=3000");
+  });
+
   test('"acceptance": true with the helper gone fails', () => {
     const dir = setUp();
     fs.rmSync(file(dir, "acceptance/_kit/ac.ts"));
