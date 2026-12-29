@@ -33,21 +33,22 @@ const TEST_FOLDERS = ["test", "tests", "__tests__"];
 
 // Whether a repo-relative path is a unit or integration test file: a
 // *.test.* or *.spec.* file, or a file in a test/, tests/ or __tests__/
-// folder, with a JS or TS extension; never one in acceptance/ (the
-// acceptance library) or node_modules/.
+// folder, with a JS or TS extension; never one in the repo's own acceptance/
+// folder (the acceptance library; a nested folder of that name is like any
+// other) or in node_modules/.
 export function isTestFile(file) {
   const parts = file.split("/");
-  if (parts.includes("acceptance") || parts.includes("node_modules")) return false;
+  if (parts[0] === "acceptance" || parts.includes("node_modules")) return false;
   if (!HAS_EXTENSION.test(file)) return false;
   return TEST_NAME.test(parts.at(-1)) || parts.slice(0, -1).some((p) => TEST_FOLDERS.includes(p));
 }
 
 // Whether a repo-relative path is in a test/, tests/ or __tests__/ folder,
-// whatever its extension (fixtures and helpers too), outside acceptance/
-// and node_modules/. The base run gets the branch's versions of these.
+// whatever its extension (fixtures and helpers too), outside the repo's own
+// acceptance/ folder and node_modules/. The base run gets the branch's versions of these.
 export function isTestSupportFile(file) {
   const parts = file.split("/");
-  if (parts.includes("acceptance") || parts.includes("node_modules")) return false;
+  if (parts[0] === "acceptance" || parts.includes("node_modules")) return false;
   return parts.slice(0, -1).some((p) => TEST_FOLDERS.includes(p));
 }
 
