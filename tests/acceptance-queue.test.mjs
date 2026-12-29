@@ -264,7 +264,7 @@ test("with a page", { tag: "@PAGE" }, async ({ page }) => {
 });
 `,
   );
-  // One run: { child, done: { code, out }, ran(): [start, end][], began(): pids, results(title) }.
+  // One run: { child, out(), done: { code, out }, ran(): [start, end][], began(): pids, results(title) }.
   function playwright({ config }, args) {
     const id = ++n;
     const file = path.join(tmp, `ran-${id}`);
@@ -283,6 +283,7 @@ test("with a page", { tag: "@PAGE" }, async ({ page }) => {
     const lines = (re) => [...fs.readFileSync(file, "utf8").matchAll(re)];
     return {
       child,
+      out: () => out,
       done: new Promise((r) => child.once("close", (code) => r({ code, out }))),
       ran: () => lines(/^ran (\d+) (\d+)$/gm).map((m) => [m[1], m[2]]),
       began: () => lines(/^began (\d+)$/gm).map((m) => Number(m[1])),
@@ -323,6 +324,26 @@ test("with a page", { tag: "@PAGE" }, async ({ page }) => {
     assert.equal(result.status, "passed");
     assert.ok(Date.parse(result.startedAt) >= freed, `${result.startedAt} is before ${new Date(freed).toISOString()}`);
     assert.ok(Date.parse(result.videoStartedAt) >= freed);
+  });
+
+  test("a run whose cases have waited 30 seconds says so once, with the limit and what changes it", LIMIT, async () => {
+    const pc = newComputer(1);
+    // This test's own process holds the only place.
+    const place = path.join(pc.folder, `1-${process.pid}-abc123`);
+    fs.writeFileSync(place, "");
+    const run = playwright(pc, ["--grep", "@SHORT", "--workers", "2"]);
+    const began = Date.now();
+    while (!run.out().includes("Waiting for other acceptance cases")) {
+      if (!children.has(run.child)) assert.fail((await run.done).out);
+      await sleep(50);
+    }
+    assert.ok(Date.now() - began >= 30000, "said sooner than it should");
+    await sleep(3000); // the other worker's case has waited 30 seconds too
+    fs.rmSync(place);
+    const r = await run.done;
+    assert.equal(r.code, 0, r.out);
+    const said = r.out.split(/\r?\n/).filter((l) => l.includes("Waiting for other acceptance cases"));
+    assert.deepEqual(said, ["Waiting for other acceptance cases: 1 running on this computer, and the limit is 1. orchestrator-kit-test-limit changes it."]);
   });
 
   test("a run killed halfway gives its places to the next run", LIMIT, async () => {

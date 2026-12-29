@@ -70,8 +70,8 @@
 // results file is written (see "The queue" below). At most half the
 // computer's threads hold one at once, or the number set with the kit's
 // orchestrator-kit-test-limit. Waiting doesn't use up the test's timeout, and
-// `startedAt` and the video start after it. Playwright's own `workers` still
-// limits each run.
+// `startedAt` and the video start after it. A run whose cases have waited 30
+// seconds says so once. Playwright's own `workers` still limits each run.
 //
 // ACCEPTANCE_BANNER_MS (default 600) holds each banner on screen that long
 // before the step's actions, so even a quick step is readable on video.
@@ -112,9 +112,11 @@ export const test = base.extend<{ acPlace: void; acResults: Record }>({
     async ({}, use, testInfo) => {
       let giveBack = async () => {};
       try {
-        giveBack = await takePlace();
+        giveBack = await takePlace((limit) =>
+          warnOnce(testInfo, ".waited", `Waiting for other acceptance cases: ${limit} running on this computer, and the limit is ${limit}. orchestrator-kit-test-limit changes it.`),
+        );
       } catch (e) {
-        warnOnce(testInfo, `The limit on running acceptance cases isn't kept in this run: can't use ${QUEUE_DIR} (${firstLine(e)}).`);
+        warnOnce(testInfo, ".no-limit", `The limit on running acceptance cases isn't kept in this run: can't use ${QUEUE_DIR} (${firstLine(e)}).`);
       }
       await use();
       await giveBack();
@@ -208,6 +210,7 @@ export const test = base.extend<{ acPlace: void; acResults: Record }>({
 const QUEUE_DIR = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "orchestrator-kit", "acceptance");
 const LOOK_MS = 200;
 const OWNER_CHECK_MS = 30_000;
+const SAY_WAITING_MS = 30_000;
 const CLOCK_MARGIN_MS = 10_000;
 type Place = { name: string; number: number; pid: number };
 
@@ -264,9 +267,10 @@ function isRunning(pid: number): boolean {
   }
 }
 
-// Waits for a place, and returns what gives it back. Throws when the queue
-// folder can't be used. (Exported for the kit's tests.)
-export async function takePlace(): Promise<() => Promise<void>> {
+// Waits for a place, and returns what gives it back. Calls `waiting` with the
+// limit once the wait has taken SAY_WAITING_MS. Throws when the queue folder
+// can't be used. (Exported for the kit's tests.)
+export async function takePlace(waiting?: (limit: number) => void): Promise<() => Promise<void>> {
   fs.mkdirSync(QUEUE_DIR, { recursive: true });
   const since = performance.now();
   const owners = new Set<string>(); // files ahead known to be their process's own
@@ -297,13 +301,17 @@ export async function takePlace(): Promise<() => Promise<void>> {
       const ahead = all.filter((p) => inOrder(p, me) < 0);
       const limit = caseLimit();
       if (ahead.length < limit) return () => givePlaceBack(me.name);
+      const now = performance.now();
+      if (now - since >= SAY_WAITING_MS) {
+        waiting?.(limit);
+        waiting = undefined;
+      }
 
       // Is a process ahead a new one with an old one's id? The next in line
       // asks once it has waited OWNER_CHECK_MS, as asking starts PowerShell
       // on Windows. A case further back asks only when nobody ahead has left
       // for twice as long: with more such files than the limit, no case is
       // ever next in line.
-      const now = performance.now();
       if (ahead.length < fewest) [fewest, fewestSince] = [ahead.length, now];
       const unknown = ahead.filter((p) => !owners.has(p.name));
       const due = ahead.length === limit ? now - since >= OWNER_CHECK_MS : now - fewestSince >= 2 * OWNER_CHECK_MS;
@@ -352,12 +360,12 @@ async function startTimes(pids: number[]): Promise<Map<number, number>> {
   return found;
 }
 
-// Says `text` once in a run, whichever worker comes first: the output folder
-// is emptied when a run starts.
-function warnOnce(testInfo: TestInfo, text: string): void {
+// Says `text` once in a run, whichever worker comes first: that one makes the
+// file `mark` in the output folder, which is emptied when a run starts.
+function warnOnce(testInfo: TestInfo, mark: string, text: string): void {
   try {
     fs.mkdirSync(testInfo.project.outputDir, { recursive: true });
-    fs.writeFileSync(path.join(testInfo.project.outputDir, ".no-limit"), text, { flag: "wx" });
+    fs.writeFileSync(path.join(testInfo.project.outputDir, mark), text, { flag: "wx" });
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
   }
