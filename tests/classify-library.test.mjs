@@ -289,6 +289,21 @@ describe("the base app is checked before anything is sorted", () => {
     await assert.rejects(classify({ lister: bothProjects, rerunner: runner("base", log), probe: async () => true }), /3 of the library's tests aren't in it \("passes" \(acceptance\/a\.spec\.ts, firefox\)/);
     assert.deepEqual(log, []);
   });
+  test("a run stopped before some of its tests ran, or while one was running: refused, naming them", async () => {
+    for (const results of [[], [{ status: "interrupted" }]]) {
+      const log = [];
+      const stopped = structuredClone(rep);
+      Object.assign(stopped.suites[0].specs[0].tests[0], { status: "skipped", results });
+      await assert.rejects(classify({ report: stopped, rerunner: runner("base", log), probe: async () => true }), /it was stopped before 1 of its tests had run \("passes"\)/);
+      assert.deepEqual(log, []);
+    }
+  });
+  test("a run in which no test ran because a spec didn't load: refused, saying why; a library with no specs yet isn't", async () => {
+    const none = (message) => ({ ...report([]), errors: [{ message }] });
+    await assert.rejects(classify({ report: none("Error: Cannot find module './nope'\n  at x"), probe: async () => true }), /none of its tests ran: Error: Cannot find module '\.\/nope'\)/);
+    const { library } = await classify({ report: none("Error: No tests found"), probe: async () => true });
+    assert.deepEqual([library.total, library.failed], [0, 0]);
+  });
   test("a report from part of the library: refused before anything runs", async () => {
     const log = [];
     const filtered = { ...rep, config: { argv: [...WHOLE_RUN, "--grep", "@SAMPLE-7"] } };
