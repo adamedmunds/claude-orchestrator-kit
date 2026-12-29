@@ -395,7 +395,8 @@ describe("the 40-line limit", () => {
   });
 
   // The order: blank lines first, then passing checks, then risks, then
-  // follow-ups, then the summary, then release notes. Each case adds just enough to need the
+  // follow-ups, then the summary, then release notes, then the changes to
+  // agreed behaviour. Each case adds just enough to need the
   // next step, and the steps after it stay unused.
   const fill = (n) => {
     const d = full();
@@ -441,6 +442,61 @@ describe("the 40-line limit", () => {
     assert.equal(r.applied.releaseOnPage, true);
     assert.ok(r.lines.includes("Release notes: on the proof page."));
     assert.ok(r.lines.length <= 40);
+  });
+  // 71 changes in 4 files, as a real ticket had: `counts` in each file, with
+  // the reasons `reasons` gives for change i of file f.
+  const FILES = ["acceptance/login/sign-in.spec.ts", "acceptance/menu/items.spec.ts", "acceptance/orders/refund.spec.ts", "acceptance/site/header.spec.ts"];
+  const manyChanges = (counts, reasonFor) => {
+    const d = full();
+    d.changedCases.flagged = counts.flatMap((n, f) =>
+      Array.from({ length: n }, (_, i) => ({ file: FILES[f], test: `case ${f}-${i}`, change: "assertion-changed", old: `old(${f}, ${i})`, new: `new(${f}, ${i})`, reason: reasonFor(f, i) })),
+    );
+    return d;
+  };
+  const why = (f, i) => [`AC 1 says so (${(i % 5) + 1}).`, "The menu has a new name", ["One. ", "Two", " One"][i % 3], ["Three", "Four", "Five"][i % 3]][f];
+  const changeLines = (r) => r.lines.filter((l) => l.startsWith("> - "));
+  test("7: 71 changes in 4 files become a line for each file, with its count and its reasons, and one saying where the full list is", () => {
+    const r = body(manyChanges([30, 25, 13, 3], why));
+    assert.equal(r.over, false);
+    assert.ok(r.lines.length <= 40, r.text);
+    assert.deepEqual(changeLines(r), [
+      `> - 30 changes in \`${FILES[0]}\`. Why: AC 1 says so \\(1\\); AC 1 says so \\(2\\); AC 1 says so \\(3\\); and 2 more reasons.`,
+      `> - 25 changes in \`${FILES[1]}\`. Why: The menu has a new name.`,
+      `> - 13 changes in \`${FILES[2]}\`. Why: One; Two.`,
+      `> - 3 changes in \`${FILES[3]}\`. Why: Three; Four; Five.`,
+      `> - The full list, with the old and new text of each change, is on the proof page: <${URL}>`,
+    ]);
+  });
+  test("7: ...or in the notes folder, when the page isn't published", () =>
+    assert.equal(
+      changeLines(body(manyChanges([30, 25, 13, 3], why), { path: "docs/runs/X-1/evidence/index.html" })).at(-1),
+      "> - The full list, with the old and new text of each change, is on the proof page: `docs/runs/X-1/evidence/index.html` in the notes folder (not published).",
+    ));
+  test("7: a change with no reason, and a file's only change, keep their own full lines", () => {
+    const r = body(manyChanges([30, 25, 15, 1], (f, i) => (f === 1 && i === 7 ? null : f === 2 && i === 0 ? "  " : why(f, i))));
+    assert.ok(r.lines.length <= 40, r.text);
+    assert.deepEqual(changeLines(r).slice(1, 6), [
+      `> - What the check expects changed in \`${FILES[1]}\` ("case 1-7"). Was \`old(1, 7)\`, now \`new(1, 7)\`. **No reason given.**`,
+      `> - 24 other changes in \`${FILES[1]}\`. Why: The menu has a new name.`,
+      `> - What the check expects changed in \`${FILES[2]}\` ("case 2-0"). Was \`old(2, 0)\`, now \`new(2, 0)\`. **No reason given.**`,
+      `> - 14 other changes in \`${FILES[2]}\`. Why: Two; One.`,
+      `> - What the check expects changed in \`${FILES[3]}\` ("case 3-0"). Was \`old(3, 0)\`, now \`new(3, 0)\`. Why: Three`,
+    ]);
+  });
+  test("7: the reasons are escaped, as everywhere", () => {
+    const r = body(manyChanges([71], (f, i) => (i % 2 ? "<!-- [a](https://e.x) @who" : "# h")));
+    assert.equal(changeLines(r)[0], `> - 71 changes in \`${FILES[0]}\`. Why: \\# h; \\<\\!-- \\[a\\]\\(https\\://e.x\\) @\u200bwho.`);
+  });
+  test("7: only when everything else isn't enough: until then each change has its line", () => {
+    const r = body(manyChanges([12], () => "AC 1"));
+    assert.ok(r.lines.length <= 40, r.text);
+    assert.deepEqual(changeLines(r), Array.from({ length: 12 }, (_, i) => `> - What the check expects changed in \`${FILES[0]}\` ("case 0-${i}"). Was \`old(0, ${i})\`, now \`new(0, ${i})\`. Why: AC 1`));
+  });
+  test("7: 45 changes with no reason all keep their lines, with nothing about a full list, and the body says it is over", () => {
+    const r = body(manyChanges([45], () => null));
+    assert.equal(r.over, true);
+    assert.equal(changeLines(r).length, 45);
+    assert.ok(changeLines(r).every((l) => l.endsWith("**No reason given.**")));
   });
   test("when what may never be dropped is itself over 40 lines, all of it stays and the body says it is over", () => {
     const d = full();
