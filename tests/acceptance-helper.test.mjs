@@ -268,8 +268,8 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     // Again, with the first lookup finding both an exact listener (this
     // process, on 127.0.0.1) and a child on ::. After the first test the
     // exact one stops and another child binds 127.0.0.1: the second test
-    // must record that child, though the address is one the cached exact
-    // listener had (a wildcard listener there means the lookup is redone).
+    // must record that child, though the address is one the exact listener
+    // found first had.
     const c2 = await listenEverywhere(0);
     cache2.said = c2.said;
     if (c2.said === "up") {
