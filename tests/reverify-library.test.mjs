@@ -140,6 +140,40 @@ test("the API refuses over 1000", { tag: "@${TICKET}" }, async ({ page, request 
   });
 });
 `;
+// A file whose cases share a setup step, which fails the first time it runs.
+const SETUP_SPEC = `import * as fs from "node:fs";
+import { test, expect } from "../_kit/ac";
+
+test.beforeAll(() => {
+  const ranBefore = fs.existsSync(process.env.SETUP_RAN!);
+  fs.writeFileSync(process.env.SETUP_RAN!, "");
+  expect(ranBefore, "the setup step ran before").toBe(true);
+});
+
+test("the form has an amount", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByLabel("Amount")).toBeVisible();
+});
+
+test("the form has a Refund button", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Refund", exact: true })).toBeVisible({ timeout: 5000 });
+});
+`;
+// The ticket's own case, now after another it depends on, which OWN_BROKEN breaks.
+const OWN_SERIAL_SPEC = OWN_SPEC.replace(
+  /\n\ntest\(/,
+  `
+
+test.describe.configure({ mode: "serial" });
+
+test("the API answers", { tag: "@${TICKET}" }, async ({ request }) => {
+  if (process.env.OWN_BROKEN) throw new Error("no answer");
+  expect((await request.get("/api/refunds")).ok()).toBe(true);
+});
+
+test(`,
+);
 const UNIT_TEST = `import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseAmount } from "../src/refunds.mjs";
@@ -161,6 +195,7 @@ const DRAFT = {
 };
 const BRIEF = "# SAMPLE-12\n\n## Done checklist\n\n- AC1 (api): POST /api/refunds with 1000.01 asks for approval\n- AC2 (unit): Amounts over 1000 ask for approval\n";
 const FILE = "acceptance/refunds/library.spec.ts";
+const SETUP_FILE = "acceptance/refunds/setup.spec.ts";
 
 function startApp(dir, started) {
   return new Promise((resolve, reject) => {
@@ -196,7 +231,7 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
   const configFile = path.join(repo, ".claude", "orchestrator-kit.json");
   const logFile = path.join(tmp, "library.log");
   const flakyDir = path.join(tmp, "flaky");
-  const env = { ACCEPTANCE_BANNER_MS: "0", LIB_LOG: logFile };
+  const env = { ACCEPTANCE_BANNER_MS: "0", LIB_LOG: logFile, SETUP_RAN: path.join(tmp, "setup-ran") };
   const broken = { EXPORT_BROKEN: "1", FLAKY_DIR: flakyDir };
   const report = path.join(wt, "acceptance", ".results", "report.json");
   const started = [];
@@ -313,6 +348,7 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
     // C breaks a page; two more cases fail for other reasons.
     const page = fs.readFileSync(path.join(wt, "src", "app.mjs"), "utf8");
     sha.C = await commit("rename the heading", "src/app.mjs", page.replace("<h2>Issued refunds</h2>", "<h2>Refunds so far</h2>"));
+    runs.urlC = app.url;
     runs.noBase = reverify(["--whole-library"], { extraEnv: broken });
     runs.noBaseGate = createPr();
     runs.deadBase = reverify(["--whole-library", "--use-last-run", "--base-url", "http://127.0.0.1:9", "--base-commit", "main"], { extraEnv: broken });
@@ -339,6 +375,17 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
     await exited;
     runs.stopAfter = snapshot(evidence);
     runs.afterStop = reverify(["--whole-library", "--use-last-run", ...base()]);
+
+    // D mends that page and breaks the form, which only a case behind a setup
+    // step checks. That step fails once, in the library's run.
+    fs.writeFileSync(path.join(wt, ...SETUP_FILE.split("/")), SETUP_SPEC);
+    fs.writeFileSync(path.join(wt, "acceptance", "refunds", "limit.spec.ts"), OWN_SERIAL_SPEC);
+    sha.D = await commit("rename the button", "src/app.mjs", page.replace(">Refund</button>", ">Send</button>"));
+    runs.setup = reverify(["--whole-library", ...base()]);
+    runs.setupData = read();
+    // Then the ticket's own case is the one that is never reached.
+    runs.ownUnreached = reverify(["--whole-library", "--base-url", "none"], { extraEnv: { OWN_BROKEN: "1" } });
+    runs.ownUnreachedData = read();
   });
   after(async () => {
     await Promise.all(started.map(stopChild));
@@ -402,8 +449,8 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
     exit(runs.sorted, 0);
     assert.ok(runs.sorted.sameReport, "the library ran again");
     const count = (t, url) => runs.sorted.ran.filter(([x, u]) => x === t && u === url).length;
-    assert.deepEqual([count("the page loads", app.url), count("the page loads", baseApp.url)], [0, 1]);
-    for (const t of outside) assert.deepEqual([t, count(t, app.url), count(t, baseApp.url)], [t, 3, 3]);
+    assert.deepEqual([count("the page loads", runs.urlC), count("the page loads", baseApp.url)], [0, 1]);
+    for (const t of outside) assert.deepEqual([t, count(t, runs.urlC), count(t, baseApp.url)], [t, 3, 3]);
   });
   test("...and says of each failure what it does on the base, which to tag, and which need a fix ticket", () => {
     const { stdout } = runs.sorted;
@@ -425,7 +472,7 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
     for (const [r, why] of [[runs.baseNone, "no base app was given"], [runs.slot, "this ticket holds the migration slot"]]) {
       exit(r, 0);
       for (const t of outside) assert.ok(r.stdout.includes(`"${t}" (${FILE}): couldn't be compared with main (${why});`), r.stdout);
-      assert.ok(r.ran.every(([, u]) => u === app.url), "something ran against the base");
+      assert.ok(r.ran.every(([, u]) => u === runs.urlC), "something ran against the base");
     }
   });
 
@@ -451,6 +498,23 @@ describe("the whole library, run with Playwright on the sample app", { skip: pw.
     exit(runs.afterStop, 1);
     assert.match(runs.afterStop.stderr, /can't be used/);
     untouched(runs.afterStop);
+  });
+
+  test("a setup step fails once, so the case after it never runs: that case is re-run and sorted too, and the ticket that broke it can't open a PR", () => {
+    exit(runs.setup, 0);
+    has(runs.setup.stdout, `  - "the form has a Refund button" (${SETUP_FILE}): passes on main, so this ticket broke it`);
+    assert.doesNotMatch(runs.setup.stdout, /^Ready for a PR/m);
+    const l = runs.setupData.library;
+    assert.deepEqual([l.commit, l.total, l.passed, l.failed], [sha.D, 8, 6, 2]);
+    assert.deepEqual([l.brokeIt, l.alreadyBroken, l.unreliable].map((k) => k.map((c) => c.test)), [["the form has a Refund button"], [], ["the form has an amount"]]);
+  });
+  test("one of the ticket's own cases never runs, because the one before it failed: its item fails, and both count as the ticket's failures", () => {
+    exit(runs.ownUnreached, 0);
+    const item = runs.ownUnreachedData.checklist.find((i) => i.id === "AC1");
+    assert.deepEqual([item.status, item.checkedAt], ["FAIL", sha.D]);
+    assert.match(item.note, /the acceptance test "the API refuses over 1000" .* didn't run/);
+    assert.equal(runs.ownUnreachedData.library.ticketFailed, 2);
+    has(runs.ownUnreached.stdout, '  - "the API refuses over 1000" (acceptance/refunds/limit.spec.ts)');
   });
   test("the worktree is left clean", () => assert.equal(git(wt, "status", "--porcelain"), ""));
 });

@@ -11,7 +11,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { classifyCase, classifyLibrary, countRun, locationFilter, partialRun, readCases, sameApp } from "../plugins/orchestrator-kit/scripts/classify-library.mjs";
+import { classifyCase, classifyLibrary, countRun, locationFilter, partialRun, readCases, rerun, sameApp } from "../plugins/orchestrator-kit/scripts/classify-library.mjs";
 import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import { commitAll, findPlaywright, fixture, fixtureRepo, git, kit, plugin, runScript, tempDir } from "./setup-helpers.mjs";
 
@@ -63,7 +63,12 @@ function report(specs, worktree = null) {
       file,
       line: 10 + i,
       column: 1,
-      tests: statuses.map((status) => ({ projectName: "chromium", status, results: [{ status: status === "expected" ? "passed" : "failed" }] })),
+      tests: statuses.map((status) => ({
+        projectName: "chromium",
+        expectedStatus: status === "skipped" ? "skipped" : "passed",
+        status,
+        results: [{ status: { expected: "passed", skipped: "skipped" }[status] ?? "failed" }],
+      })),
     });
   });
   // The kit's config in `worktree`, as Playwright records it.
@@ -118,6 +123,28 @@ describe("counting the main run", () => {
     assert.doesNotMatch("/repo/acceptance/xrefunds/a.spec.ts", new RegExp(file));
     assert.doesNotMatch("/repo/acceptance/refunds/aXspec.ts", new RegExp(file));
     assert.doesNotMatch("/repo/acceptance/refunds/a.spec.ts.bak", new RegExp(file));
+  });
+});
+
+describe("a case re-run several times", () => {
+  const tmp = tempDir("orch-kit-classify-rerun-");
+  after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+  const one = (statuses) => report([["a.spec.ts", [], "breaks", [], statuses]]);
+  const [breaks] = readCases(one(["unexpected"]));
+  // Re-runs "breaks" 3 times; `results` are what Playwright says of each, for
+  // a case it never got to.
+  const rerunWith = (side, results) => {
+    const rep = one(["skipped", "skipped", "skipped"]);
+    for (const t of rep.suites[0].specs[0].tests) Object.assign(t, { expectedStatus: "passed", results });
+    const exec = (args, { env }) => (fs.writeFileSync(env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify(rep)), { status: 1, stdout: "", stderr: "" });
+    return rerun({ worktree: tmp, cases: [breaks], url: "http://127.0.0.1:1", runs: 3, scratch: tmp, side, cli: "cli.js", exec });
+  };
+  test("a setup step failed before it each time: it failed each time", async () => {
+    assert.deepEqual([...(await rerunWith("setup", [{ status: "skipped" }])).values()], [r(0)]);
+  });
+  test("the re-run was stopped before it ran, or while it ran: it couldn't be re-run", async () => {
+    await assert.rejects(rerunWith("unstarted", []), /couldn't re-run "breaks"/);
+    await assert.rejects(rerunWith("interrupted", [{ status: "interrupted" }]), /couldn't re-run "breaks"/);
   });
 });
 
@@ -436,6 +463,12 @@ test("fails every other run", async ({ page }) => {
   if (claim() % 2 === 1) throw new Error("an odd run");
 });
 
+test.skip("skipped where it's declared", async () => {});
+
+test("skipped as it runs", async () => {
+  test.skip(true, "not here");
+});
+
 test("set aside earlier", { tag: "@flaky" }, async ({ page }) => {
   log("set aside earlier");
   await page.goto("/");
@@ -653,9 +686,9 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.equal(lib().commit, git(wt, "rev-parse", "HEAD"));
     assert.equal(lib().baseCommit, base);
   });
-  test("counts: the @flaky case left out and counted as set aside, the ticket's own failure counted", () => {
+  test("counts: the @flaky case left out and counted as set aside, the ticket's own failure counted, the two skipped cases only in total", () => {
     const l = lib();
-    assert.deepEqual([l.total, l.passed, l.failed, l.ticketFailed, l.setAside], [7, 3, 4, 1, 1]);
+    assert.deepEqual([l.total, l.passed, l.failed, l.ticketFailed, l.setAside], [9, 3, 4, 1, 1]);
   });
   test("a case the branch broke (passes on the base) is brokeIt", () =>
     assert.deepEqual(lib().brokeIt, [
