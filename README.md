@@ -182,7 +182,7 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 - Nothing runs until the first `/factory on`. After a restart of the computer, `/factory` starts the page again.
 - It answers on this computer only, asks other sites for nothing, and changes nothing. You still answer in Claude Code.
 - A ticket shows once the orchestrator has recorded it with `orchestrator-kit-status`, so a session that started before you updated the plugin needs starting again.
-- "Gone quiet" means nothing in the ticket's session has changed for 15 minutes. Often it waits for you to allow a command.
+- "Gone quiet" means nothing has happened for 15 minutes: nothing in the ticket's session has changed, and none of its acceptance cases has run. Often it waits for you to allow a command.
 - The list of repos is in `~/.claude/orchestrator-kit/factory/` (or the same place under `CLAUDE_CONFIG_DIR`). If port 4680 is taken, the command says which port it used.
 
 ## Things learned the hard way

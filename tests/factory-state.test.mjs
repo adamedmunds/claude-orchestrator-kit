@@ -135,6 +135,29 @@ describe("gone quiet", () => {
     // An agent that says no ticket could be this one's.
     for (const meta of [null, { description: "Look for the config" }, { description: "Note: not a key" }]) assert.equal(ticket(session(40, { b: [1, meta] })).state, "working", JSON.stringify(meta));
   });
+  // The orchestrator runs the whole library itself, so no agent writes
+  // anything while it runs: the results do (acceptance/playwright.config.ts).
+  test("the whole library running in the ticket's worktree keeps it awake, for as long as cases keep finishing", () => {
+    const running = (minutes, more = {}) => {
+      const repo = newRepo();
+      const worktree = ".claude/worktrees/abc-1";
+      record(repo, "abc-1", [[190, { title: "X", step: "review", session: session(100, more.agents), worktree }], [100, { step: "pr", by: "tester" }]], { now });
+      const results = path.join(repo.main, ...(more.in ?? worktree).split("/"), "acceptance", ".results", "test-output");
+      fs.mkdirSync(results, { recursive: true });
+      fs.utimesSync(results, new Date(now - minutes * MIN), new Date(now - minutes * MIN));
+      return only(repo);
+    };
+    const t = running(2);
+    assert.deepEqual([t.state, t.doing, t.ask], ["working", "Running every saved check", null]);
+    // An agent of its own that stopped earlier doesn't hide the run.
+    assert.equal(running(2, { agents: { a: [95, { description: "ABC-1: final review" }] } }).state, "working");
+    // The run is over, or stuck: quiet since the last case.
+    const over = running(40);
+    assert.deepEqual([over.state, now - over.since], ["quiet", 40 * MIN]);
+    // A run in the main checkout isn't this ticket's.
+    const other = running(2, { in: "." });
+    assert.deepEqual([other.state, now - other.since], ["quiet", 100 * MIN]);
+  });
   test("no session files to go by: never called quiet", () => {
     for (const id of ["11111111-0000-0000-0000-000000000000", null, "../../x"]) assert.equal(ticket(id).state, "working", String(id));
   });
