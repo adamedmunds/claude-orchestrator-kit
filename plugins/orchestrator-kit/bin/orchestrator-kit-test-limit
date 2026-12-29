@@ -1,0 +1,6 @@
+#!/bin/sh
+# How many acceptance cases may run at once on this computer (scripts/test-limit.mjs):
+#   orchestrator-kit-test-limit [<number> | default]
+# Claude Code puts the plugin's bin/ on the Bash tool's PATH. Windows'
+# PowerShell runs orchestrator-kit-test-limit.cmd instead.
+exec node "$(dirname "$0")/../scripts/test-limit.mjs" "$@"

@@ -103,6 +103,7 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 | `/kit-verify-guide`, `/kit-maintain-guide` | Write and prove the repo's verification guide; re-check it against the live app. |
 | `/factory` | Open the factory page; `/factory on` and `/factory off` put this repo on it and take it off. |
 | `/agent-limit` | How many tickets are worked on at once, each with one agent building it: `/agent-limit 20` sets it for this repo on this computer. |
+| `/test-limit` | How many acceptance cases run at once on this computer, across every ticket and repo: `/test-limit 6` sets it, `/test-limit default` goes back to half the computer's threads. |
 | `/refine` | Turn a ticket into one that's ready to start, with its done-checklist. |
 | `/how`, `/why`, `/teach` | Explain how part of the code works and why it is that way, with citations; explain a body of work plainly. |
 | `/blast-radius` | What a change could break beyond its diff, each risk rated on a 1–5 confidence scale. |
