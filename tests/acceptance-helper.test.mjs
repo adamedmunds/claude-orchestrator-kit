@@ -125,7 +125,30 @@ test("restart b", { tag: "@RESTART" }, async ({ page }) => {
   for (let i = 0; i < 250 && !fs.existsSync(process.env.RESTART_FLAG); i++) await new Promise((r) => setTimeout(r, 100));
   for (const url of process.env.RESTART_URLS.split(" ")) await page.goto(url);
 });
-`.replace('import { test, expect, ac } from "../_kit/ac";', 'import * as fs from "node:fs";\nimport { test, expect, ac, listenersOn } from "../_kit/ac";');
+
+// The app's listeners close after netstat has run and before the command that
+// names the processes does: the first command that isn't netstat waits for it.
+test("reopen a", { tag: "@REOPEN" }, async ({ page }) => {
+  test.setTimeout(90000);
+  for (const url of process.env.REOPEN_URLS.split(" ")) await page.goto(url);
+  const at = (name) => process.env.REOPEN_DIR + "/" + name;
+  const real = cp.spawnSync;
+  cp.spawnSync = (command, ...rest) => {
+    if (command !== "netstat" && !fs.existsSync(at("close"))) {
+      fs.writeFileSync(at("close"), "");
+      for (let i = 0; i < 600 && !fs.existsSync(at("closed")); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+    return real(command, ...rest);
+  };
+  syncBuiltinESMExports();
+});
+
+test("reopen b", { tag: "@REOPEN" }, async ({ page }) => {
+  test.setTimeout(90000);
+  for (let i = 0; i < 600 && !fs.existsSync(process.env.REOPEN_DIR + "/reopened"); i++) await new Promise((r) => setTimeout(r, 100));
+  for (const url of process.env.REOPEN_URLS.split(" ")) await page.goto(url);
+});
+`.replace('import { test, expect, ac } from "../_kit/ac";', 'import cp from "node:child_process";\nimport * as fs from "node:fs";\nimport { syncBuiltinESMExports } from "node:module";\nimport { test, expect, ac, listenersOn } from "../_kit/ac";');
 
 describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, () => {
   const tmp = tempDir("orch-kit-acc-");
@@ -136,6 +159,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   const five = {};
   const restart = {};
   const noNetstat = {};
+  const reopen = {};
   const sockets = [];
   // The results file of the test titled `title` under `dir`, or null.
   const resultIn = (dir, title) => {
@@ -221,7 +245,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
         child.stderr.on("data", (c) => (out += c));
         child.on("close", (code) => resolve({ code, out }));
       });
-    run = await playwright(["--grep-invert", "@WILD|@CACHE|@FIVE|@RESTART"]);
+    run = await playwright(["--grep-invert", "@WILD|@CACHE|@FIVE|@RESTART|@REOPEN"]);
 
     // A port with two listeners: this process on 127.0.0.1, a child on ::
     // (every address).
@@ -342,6 +366,52 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
       const broken = { [key]: `${bin}${path.delimiter}${env[key]}` };
       noNetstat.status = spawnSync("netstat", ["-ano"], { env: { ...env, ...broken }, windowsHide: true }).status;
       await restartRun(noNetstat, "no-netstat", broken);
+    }
+
+    // One worker, two tests that use an app with two ports on 127.0.0.1; on the
+    // first of them a child listens on :: too. The app closes both listeners
+    // while the first test's lookup runs, and opens them again once that
+    // test's results file is there.
+    reopen.beside = await listenEverywhere(0);
+    if (reopen.beside.said === "up") {
+      const dir = path.join(tmp, "reopen");
+      fs.mkdirSync(dir);
+      reopen.app = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const fs = require("node:fs"), http = require("node:http");
+          const ports = [${reopen.beside.port}, 0];
+          const open = () => Promise.all(ports.map((port, i) => new Promise((done, failed) => {
+            const s = http.createServer((q, r) => r.end("app")).once("error", failed).listen(port, "127.0.0.1", () => { ports[i] = s.address().port; done(s); });
+          })));
+          const until = async (name) => { while (!fs.existsSync(name)) await new Promise((r) => setTimeout(r, 20)); };
+          (async () => {
+            const servers = await open();
+            console.log("up " + ports.join(" "));
+            await until("close");
+            await Promise.all(servers.map((s) => new Promise((r) => { s.close(r); s.closeAllConnections(); })));
+            fs.writeFileSync("closed", "");
+            await until("reopen");
+            await open();
+            fs.writeFileSync("reopened", "");
+          })().catch((e) => { console.log(e.code); process.exit(0); });`,
+        ],
+        { cwd: dir, windowsHide: true },
+      );
+      children.push(reopen.app);
+      const [said, ...ports] = String(await new Promise((r) => reopen.app.stdout.once("data", r))).trim().split(" ");
+      reopen.said = said;
+      if (said === "up") {
+        const out = path.join(tmp, "reopen-output");
+        const running = playwright(["--grep", "@REOPEN", "--workers", "1", "--output", out], { REOPEN_URLS: ports.map((p) => `http://127.0.0.1:${p}/`).join(" "), REOPEN_DIR: dir, ACCEPTANCE_LOOKUP_MS: "25000" });
+        for (let i = 0; i < 900 && !resultIn(out, "reopen a"); i++) await new Promise((r) => setTimeout(r, 100));
+        fs.writeFileSync(path.join(dir, "reopen"), "");
+        reopen.run = await running;
+        reopen.reopened = fs.existsSync(path.join(dir, "reopened"));
+        reopen.a = resultIn(out, "reopen a");
+        reopen.b = resultIn(out, "reopen b");
+      }
     }
 
     // A lookup that takes longer than ACCEPTANCE_LOOKUP_MS (1 ms) records an
@@ -497,6 +567,15 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     if (cantListen(noNetstat)) return t.skip(cantListen(noNetstat));
     assert.notEqual(noNetstat.status, 0);
     namesTheRunningCopies(noNetstat);
+  });
+  test("one worker: an app that closes its listeners while the first test's lookup runs, and opens them again after it: the next test records the app", (t) => {
+    if (reopen.said !== "up") return t.skip(`can't listen on :: and then 127.0.0.1 on one port here (${reopen.beside.said}, ${reopen.said})`);
+    assert.ok(reopen.a && reopen.b && reopen.reopened, reopen.run?.out);
+    // The first lookup ran while they were closed.
+    const [beside, alone] = reopen.a.app.servers;
+    assert.equal(beside.process?.pid, reopen.beside.child.pid, JSON.stringify(reopen.a.app));
+    assert.match(alone.error, /^nothing was listening/, JSON.stringify(reopen.a.app));
+    assert.deepEqual(reopen.b.app.servers.map((s) => s.process?.pid), [reopen.app.pid, reopen.app.pid], JSON.stringify(reopen.b.app));
   });
   test("the helper's own listener lookup gives what app-check.mjs's gives", () => {
     const port = server.address().port;
