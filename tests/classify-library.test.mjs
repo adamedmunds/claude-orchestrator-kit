@@ -142,6 +142,12 @@ describe("a case re-run several times", () => {
   test("a setup step failed before it each time: it failed each time", async () => {
     assert.deepEqual([...(await rerunWith("setup", [{ status: "skipped" }])).values()], [r(0)]);
   });
+  test("its spec skipped some of the re-runs: it is judged by the others", async () => {
+    const rep = one(["skipped", "unexpected", "expected"]);
+    const exec = (args, { env }) => (fs.writeFileSync(env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify(rep)), { status: 1, stdout: "", stderr: "" });
+    const res = await rerun({ worktree: tmp, cases: [breaks], url: "http://127.0.0.1:1", runs: 3, scratch: tmp, side: "some", cli: "cli.js", exec });
+    assert.deepEqual([...res.values()], [r(1, 2)]);
+  });
   test("the re-run was stopped before it ran, or while it ran: it couldn't be re-run", async () => {
     await assert.rejects(rerunWith("unstarted", []), /couldn't re-run "breaks"/);
     await assert.rejects(rerunWith("interrupted", [{ status: "interrupted" }]), /couldn't re-run "breaks"/);

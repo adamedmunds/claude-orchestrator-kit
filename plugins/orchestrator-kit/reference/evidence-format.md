@@ -161,7 +161,7 @@ The last run of the whole acceptance library (`orchestrator-kit-reverify --whole
 }
 ```
 
-- `total`, `passed`, `failed`: counts from the run, leaving out cases already tagged `@flaky` before it (cases found unreliable in this run are counted). `passed + failed` is at most `total` (the rest were skipped by their specs). A case that never ran because a `beforeAll`, or an earlier case in its serial group, failed counts as failed.
+- `total`, `passed`, `failed`: counts from the run, leaving out cases already tagged `@flaky` before it (cases found unreliable in this run are counted). `passed + failed` is at most `total` (the rest were skipped by their specs). A case that never ran because a `beforeAll`, or an earlier case in its serial group, failed counts by its re-runs on the branch: passed when it passes every one, skipped when its spec skips it, and otherwise failed, and sorted like any failure. One of the ticket's own that never ran is always a failure.
 - `ticketFailed`: how many of the failures were this ticket's own cases (tagged with its key); they show as the checklist items' FAILs.
 - Every failure gets sorted: `ticketFailed` plus the lengths of `brokeIt`, `alreadyBroken` and `unreliable` is at most `failed`. While it is less, some failures haven't been re-run against the base, and a PR can't open.
 - `brokeIt`: passes on the base, fails on the branch: this ticket broke it, and a PR can't open while this has entries. The one exception is a case with `base: null`, which wasn't compared with the base (below): it fails on the branch and counts as this ticket's, until the owner overrides it.
