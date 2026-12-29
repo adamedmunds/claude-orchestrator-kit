@@ -527,6 +527,20 @@ describe("the 40-line limit", () => {
     assert.ok(r.lines.length <= 40, r.text);
     assert.deepEqual(changeLines(r), Array.from({ length: 12 }, (_, i) => `> - What the check expects changed in \`${FILES[0]}\` ("case 0-${i}"). Was \`old(0, ${i})\`, now \`new(0, ${i})\`. Why: AC 1`));
   });
+  test("7: only when it saves a line: two changes in one file keep their own lines, three don't", () => {
+    // Failing checks alone take the body over 40 lines, so every step is tried.
+    const over = (counts) => {
+      const d = manyChanges(counts, () => "AC 1");
+      d.checklist = Array.from({ length: 45 }, (_, i) => ({ id: `AC${i + 1}`, text: "x", kind: "web", status: "FAIL", checkedAt: COMMIT, note: "n", evidence: [] }));
+      return body(d);
+    };
+    const line = (f, i) => `> - What the check expects changed in \`${FILES[f]}\` ("case ${f}-${i}"). Was \`old(${f}, ${i})\`, now \`new(${f}, ${i})\`. Why: AC 1`;
+    const fullList = `> - The full list, with the old and new text of each change, is on the proof page: <${URL}>`;
+    assert.deepEqual(changeLines(over([2])), [line(0, 0), line(0, 1)]);
+    assert.deepEqual(changeLines(over([2, 1])), [line(0, 0), line(0, 1), line(1, 0)]);
+    assert.deepEqual(changeLines(over([3])), [`> - 3 changes in \`${FILES[0]}\`. Why: AC 1.`, fullList]);
+    assert.deepEqual(changeLines(over([2, 2])), [`> - 2 changes in \`${FILES[0]}\`. Why: AC 1.`, `> - 2 changes in \`${FILES[1]}\`. Why: AC 1.`, fullList]);
+  });
   test("7: 45 changes with no reason all keep their lines, with nothing about a full list, and the body says it is over", () => {
     const r = body(manyChanges([45], () => null));
     assert.equal(r.over, true);
