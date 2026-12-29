@@ -83,6 +83,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { playwrightEnv } from "./playwright-env.mjs";
 
 export const USAGE = `Usage: orchestrator-kit-classify-library --worktree <dir> --report <playwright report.json>
          --ticket <KEY> --branch-url <url> --base-url <url|none>
@@ -310,7 +311,7 @@ export async function rerun({ worktree, cases, url, runs, scratch, side, maySkip
   ];
   const r = await exec(args, {
     cwd: worktree,
-    env: { ...process.env, ACCEPTANCE_BASE_URL: url, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile, PLAYWRIGHT_JSON_OUTPUT_NAME: reportFile },
+    env: playwrightEnv({ ...process.env, ACCEPTANCE_BASE_URL: url, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile, PLAYWRIGHT_JSON_OUTPUT_NAME: reportFile }),
   });
   const tail = `${r.stdout ?? ""}\n${r.stderr ?? ""}${r.error ? `\n${r.error.message}` : ""}`.trim().split(/\r?\n/).slice(-20).join("\n");
   let report;
@@ -352,7 +353,7 @@ export function listLibrary({ worktree, url, cli = findPlaywright(worktree) }) {
       cwd: worktree,
       encoding: "utf8",
       maxBuffer: 256 * 1024 * 1024,
-      env: { ...process.env, ACCEPTANCE_BASE_URL: url, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile, PLAYWRIGHT_JSON_OUTPUT_NAME: reportFile },
+      env: playwrightEnv({ ...process.env, ACCEPTANCE_BASE_URL: url, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile, PLAYWRIGHT_JSON_OUTPUT_NAME: reportFile }),
     });
     let list;
     try {

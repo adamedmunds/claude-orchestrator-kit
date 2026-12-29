@@ -58,7 +58,8 @@
 //     --app-url, as the verifier re-runs them, so the kit's helper records the
 //     commit; their results replace acceptance/.results/ as any run does.
 //     --workers goes to Playwright. With --whole-library, the whole library
-//     instead;
+//     instead. A TypeScript loader in NODE_OPTIONS (tsx, say) isn't passed to
+//     Playwright (playwright-env.mjs); the unit tests get it;
 //   - the test files of the items' `test` entries, with --runner or
 //     --command (the same as prove-tests takes), one file at a time;
 //   - every `query` entry of a PASS or FAIL item (never an owner item's): its
@@ -158,6 +159,7 @@ import { checkApp, latestStart, REVERIFY_WORDS } from "./app-check.mjs";
 import { answers, classifyLibrary, CONFIG, CouldNotRun, findPlaywright, NotWhole, partialRun, rerun, sameApp } from "./classify-library.mjs";
 import { checkDraft, checkSource, EVIDENCE_FILE, findResults, idKey, IMAGE_EXTS, planBuild, stepItemId, writeBuild } from "./evidence-build.mjs";
 import { KINDS, meetsExpect, needsVerifier, prReadiness, readEvidence, validateEvidence } from "./evidence-format.mjs";
+import { playwrightEnv } from "./playwright-env.mjs";
 import { excerptOf, readReport, ReportError, resultsForFile } from "./test-report.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -648,7 +650,7 @@ async function runAcceptance({ worktree, ticket, url, cli, whole = false, worker
   const r = await runTree(
     process.execPath,
     [cli, "test", "--config", CONFIG, ...(whole ? [] : ["--grep", tagPattern(ticket)]), ...(workers ? [`--workers=${workers}`] : [])],
-    { cwd: worktree, env: { ...childEnv, ACCEPTANCE_BASE_URL: url }, timeoutMs },
+    { cwd: worktree, env: playwrightEnv({ ...childEnv, ACCEPTANCE_BASE_URL: url }), timeoutMs },
   );
   if (r.timedOut) throw new CouldNotRun(`${what} took over ${timeoutMs / 60000} minutes, so ${were} stopped\n${tail(r)}`);
   if (r.error) throw new CouldNotRun(`running ${what} failed: ${r.error.message}\n${tail(r)}`);
