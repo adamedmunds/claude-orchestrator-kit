@@ -147,12 +147,16 @@ describe("the orchestrator's flow: what it must do", () => {
       assert.doesNotMatch(text, /`browser`/, `${name}: the board's old entry`);
     }
   });
-  test("looking around by hand: a browser named after the ticket, from the evidence folder, closed by its name", () => {
+  test("looking around by hand: a browser named after the ticket, opened and closed from the evidence folder, which a new ticket doesn't have yet", () => {
     const how = /^- \*\*Looking around by hand:\*\*.*$/m.exec(section(verifier, "How to check"))?.[0] ?? "";
     assert.match(how, /use a browser named after the ticket/);
     const lines = codeSpans(how).filter((c) => c.includes("playwright-cli -s="));
-    assert.deepEqual(lines, ["cd '<evidence folder>' && playwright-cli -s=abc-123 open http://localhost:3001", "playwright-cli -s=abc-123 close"]);
-    assert.match(how, /never `close-all` or `kill-all`/);
+    assert.deepEqual(lines, [
+      "mkdir -p '<evidence folder>' && cd '<evidence folder>' && playwright-cli -s=abc-123 open http://localhost:3001",
+      "cd '<evidence folder>' && playwright-cli -s=abc-123 close",
+    ]);
+    assert.match(how, /every command for it/);
+    assert.match(how, /never `close-all` or `kill-all`, which stop other tickets' browsers/);
     assert.match(how, /Don't use the Playwright MCP browser tools/);
     assert.match(how, /When `playwright-cli` isn't installed, the acceptance scripts are enough: say in your report/);
   });
@@ -457,7 +461,7 @@ describe("the prompts' kit commands", () => {
       let owner = null;
       const out = [];
       for (const span of codeSpans(block)) {
-        const c = /^(orchestrator-kit-[a-z-]+|gh|git|npm|cd)\b/.exec(span)?.[1];
+        const c = /^(orchestrator-kit-[a-z-]+|gh|git|npm|cd|mkdir)\b/.exec(span)?.[1];
         if (c) owner = c;
         else if (/^--[a-z]/.test(span)) out.push({ span, owner });
       }

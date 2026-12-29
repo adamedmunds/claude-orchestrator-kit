@@ -156,19 +156,25 @@ describe("templates/verify-app (the verification guide)", () => {
     for (const [h, body] of Object.entries(sectionsOf(guideText)))
       for (const line of body.split("\n").filter((l) => l.trim() !== "<fill in>")) assert.doesNotMatch(line, PLACEHOLDER, `${h}: ${line}`);
   });
-  test("Cleanup closes the browser for every run, which the verifier inherits; screenshots go to the evidence folder", () => {
+  test("Cleanup closes the browser for every run, from the folder it was opened in, which the verifier inherits; screenshots go to the evidence folder", () => {
     const cleanup = sectionsOf(guideText).Cleanup;
-    assert.match(cleanup.split("<fill in>")[0], /Every run ends with these, whatever happened: close the browser \(`playwright-cli -s=<session> close`\), and check with `playwright-cli list` that it's gone/);
-    assert.match(guideText, /`playwright-cli -s=<session> screenshot --filename=<path>`, with the full path/);
+    assert.match(cleanup.split("<fill in>")[0], /Every run ends with these, whatever happened: close the browser \(`cd '<evidence-folder>' && playwright-cli -s=<session> close`\), and check with `playwright-cli list`, run from that same folder, that it's gone/);
+    assert.match(guideText, /`cd '<evidence-folder>' && playwright-cli -s=<session> screenshot --filename=<path>`, with the full path/);
   });
   test("a browser of this run's own: named after the ticket, or the evidence folder without one, in the guide and both guide skills", () => {
     const drive = sectionsOf(guideText).Drive;
-    assert.match(drive, /`playwright-cli -s=<session> open http:\/\/localhost:<port>`/);
+    assert.match(drive, /`cd '<evidence-folder>' && playwright-cli -s=<session> open http:\/\/localhost:<port>`/);
+    assert.match(drive, /every command for it/);
     assert.match(drive, /The name is the ticket's \(`abc-123`\), or `guide-` and the evidence folder's name for a run without a ticket/);
-    assert.match(drive, /never use `close-all` or `kill-all`/);
+    assert.match(drive, /Names must differ between tickets/);
+    assert.match(drive, /never use `close-all` or `kill-all`, which stop other tickets' browsers/);
     const skill = (s) => fs.readFileSync(path.join(plugin, "skills", s, "SKILL.md"), "utf8");
     for (const [name, text] of Object.entries({ guide: guideText, create: skill("kit-verify-guide"), maintain: skill("kit-maintain-guide") })) {
-      assert.match(text, /`playwright-cli -s=<session> close`/, name);
+      // Every close is shown with its cd: from another folder it can miss the browser.
+      const closes = [...text.matchAll(/`([^`\n]*playwright-cli -s=<session> close)`/g)].map((m) => m[1]);
+      assert.ok(closes.length, name);
+      for (const c of closes) assert.match(c, /^cd '<evidence[ -]folder>' && playwright-cli /, name);
+      assert.doesNotMatch(text, /shared by the whole computer/, name);
       assert.doesNotMatch(text, /browser_close|the Playwright browser tools/, name);
     }
     assert.match(skill("agent-limit"), /building, reviewing and testing all speed up/);
@@ -257,6 +263,7 @@ describe("skills", () => {
     assert.match(maintain, /Health check before the first drive/);
     assert.match(maintain, /Evidence survives cleanup/);
     assert.match(maintain, /Nothing a drive started outlives it/);
+    assert.match(maintain, /Run every command for it from this run's evidence folder/);
     assert.match(maintain, /\*\*Report it; don't change the guide to route around it\.\*\*/);
     assert.match(read("kit-init"), /kit-verify-guide/);
   });
@@ -264,7 +271,7 @@ describe("skills", () => {
     const read = (s) => fs.readFileSync(path.join(plugin, "skills", s, "SKILL.md"), "utf8");
     for (const s of ["kit-verify-guide", "kit-maintain-guide"]) {
       const text = read(s);
-      assert.match(text, /close the browser \(`playwright-cli -s=<session> close`\) and check with `playwright-cli list` that it's gone/i, s);
+      assert.match(text, /close the browser \(`cd '<evidence folder>' && playwright-cli -s=<session> close`\) and check with `playwright-cli list`, run from that same folder, that it's gone/i, s);
       assert.match(text, /never-run list/, s);
       assert.match(text, /migration-slot rule/, s);
       assert.match(text, /if you have the project file; otherwise ask the repo's kit user\. This (run|pass) has no ticket, so it never applies migrations\. Never reset, drop or re-seed the shared local database\./, s);
