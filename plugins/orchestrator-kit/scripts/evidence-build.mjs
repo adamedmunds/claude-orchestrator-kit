@@ -700,7 +700,7 @@ function appProblems({ appUrl, serviceUrl, words, worktree, commit, dirty, ran, 
     if (Number.isNaN(t)) problems.push("the library section doesn't say when the library ran (ranAt): classify the run again with the kit's classify-library");
     else if (t <= latestStart(last.app.started))
       problems.push(
-        `the whole library ran at HEAD from ${library.ranAt}, before ${describe(last)}: it ran against an app that has been restarted or replaced since: run the whole library against it again and classify it, then build again`,
+        `the whole library ran at HEAD from ${library.ranAt}, before ${describe(last)}: it ran against an app that has been restarted or replaced since: the whole library has to run again (orchestrator-kit-reverify --whole-library)`,
       );
   }
 }
@@ -855,7 +855,7 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   if (commit && typeof library?.commit === "string") {
     const sha = library.commit.slice(0, 7);
     if (!git(["merge-base", "--is-ancestor", library.commit, "HEAD"], worktree).ok)
-      problems.push(`the library ran at ${sha}, which isn't in this branch's history (another ticket's library?): run the whole library in this worktree and classify it`);
+      problems.push(`the library ran at ${sha}, which isn't in this branch's history (another ticket's library?): the whole library has to run in this worktree (orchestrator-kit-reverify --whole-library)`);
     else if (library.commit !== commit) {
       const n = Number(git(["rev-list", "--count", `${library.commit}..HEAD`], worktree).out);
       notes.push(`the library ran at ${sha}, ${n} commit${n === 1 ? "" : "s"} before HEAD`);
