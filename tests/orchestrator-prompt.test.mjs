@@ -202,7 +202,7 @@ describe("the orchestrator's flow: what it must do", () => {
   test("the orchestrator runs the whole library itself, in the background, and compares failures only when asked to", () => {
     const run = steps[10];
     assert.match(run, /\*\*run the library yourself, with no agent\*\*: the re-verify command \(below\) with `--whole-library` added, and `--migration-slot` too when the ticket holds the slot/);
-    assert.match(run, /up to 2 hours, so run it in the background, and leave this ticket's worktree and app alone until it ends/);
+    assert.match(run, /up to 4 hours, so run it in the background, and leave this ticket's worktree and app alone until it ends/);
     assert.match(run, /\*\*Exit 3:\*\* cases outside the ticket's own failed, and nothing is written\. Leave the ticket's app running, start the base app .*run the same command with `--use-last-run --base-url '<the base app's URL>' --base-commit '<its commit>'` added/);
     assert.match(steps[11], /new commits into areas the ticket touches, that re-verify is the whole-library run \(step 10a\)/);
     assert.match(section(orch, "The board"), /^\| You start the whole library \(step 10a\) \| `--step pr --by tester` \|$/m);
