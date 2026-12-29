@@ -9,7 +9,7 @@
 // Chromium installed, e.g. a scratch folder after `npm i -D @playwright/test`
 // and `npx playwright install chromium`); otherwise it's skipped, saying so.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -101,8 +101,29 @@ test("cache b", { tag: "@CACHE" }, async ({ page }) => {
 });
 
 test("two listeners", { tag: "@WILD" }, async ({ page, request }) => {
-  await page.goto(process.env.WILD_URL);
-  await request.get(process.env.WILD_URL);
+  const at = (host) => "http://" + host + ":" + process.env.WILD_PORT + "/";
+  await page.goto(at("127.0.0.1"));
+  await page.goto(at("[::1]"));
+  await request.get(at("127.0.0.1"));
+  await request.get(at("localhost"));
+});
+
+// Each notes when its own part ended: what follows, up to its results file,
+// is the helper's work.
+for (const n of [1, 2, 3, 4])
+  test("five servers " + n, { tag: "@FIVE" }, async ({ request }, info) => {
+    for (const url of process.env.FIVE_URLS.split(" ")) await request.get(url);
+    fs.mkdirSync(info.outputDir, { recursive: true });
+    fs.writeFileSync(info.outputPath("body-ended"), "");
+  });
+
+test("restart a", { tag: "@RESTART" }, async ({ page }) => {
+  for (const url of process.env.RESTART_URLS.split(" ")) await page.goto(url);
+});
+
+test("restart b", { tag: "@RESTART" }, async ({ page }) => {
+  for (let i = 0; i < 250 && !fs.existsSync(process.env.RESTART_FLAG); i++) await new Promise((r) => setTimeout(r, 100));
+  for (const url of process.env.RESTART_URLS.split(" ")) await page.goto(url);
 });
 `.replace('import { test, expect, ac } from "../_kit/ac";', 'import * as fs from "node:fs";\nimport { test, expect, ac, listenersOn } from "../_kit/ac";');
 
@@ -112,6 +133,9 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
   const wild = {};
   const cache = {};
   const slow = {};
+  const five = {};
+  const restart = {};
+  const noNetstat = {};
   const sockets = [];
   // The results file of the test titled `title` under `dir`, or null.
   const resultIn = (dir, title) => {
@@ -197,7 +221,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
         child.stderr.on("data", (c) => (out += c));
         child.on("close", (code) => resolve({ code, out }));
       });
-    run = await playwright(["--grep-invert", "@WILD|@CACHE"]);
+    run = await playwright(["--grep-invert", "@WILD|@CACHE|@FIVE|@RESTART"]);
 
     // A port with two listeners: this process on 127.0.0.1, a child on ::
     // (every address).
@@ -212,7 +236,7 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     wild.said = await new Promise((r) => wildChild.stdout.once("data", (c) => r(String(c).trim())));
     if (wild.said === "up") {
       const wildOut = path.join(tmp, "wild-output");
-      wild.run = await playwright(["--grep", "@WILD", "--output", wildOut], { WILD_URL: `http://127.0.0.1:${wp}/` });
+      wild.run = await playwright(["--grep", "@WILD", "--output", wildOut], { WILD_PORT: String(wp) });
       const f = fs.readdirSync(wildOut, { recursive: true }).find((x) => String(x).endsWith("acceptance-results.json"));
       wild.result = f ? JSON.parse(fs.readFileSync(path.join(wildOut, f), "utf8")) : null;
       wild.port = wp;
@@ -268,6 +292,56 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
         cache2.a = resultIn(out2, "cache a");
         cache2.b = resultIn(out2, "cache b");
       } else exact.close();
+    }
+
+    // One worker, four tests that each use the same five servers, all
+    // listening on :: (every address).
+    five.servers = [];
+    for (let i = 0; i < 5; i++) five.servers.push(await listenEverywhere(0));
+    if (five.servers.every((s) => s.said === "up")) {
+      const out = path.join(tmp, "five-output");
+      five.run = await playwright(["--grep", "@FIVE", "--workers", "1", "--output", out], { FIVE_URLS: five.servers.map((s) => `http://127.0.0.1:${s.port}/`).join(" ") });
+      five.results = [1, 2, 3, 4].map((n) => resultIn(out, `five servers ${n}`));
+      // How long each test's results file came after the end of its body.
+      const dirs = fs.readdirSync(out).filter((d) => fs.existsSync(path.join(out, d, "body-ended"))).sort();
+      five.after = dirs.map((d) => fs.statSync(path.join(out, d, "acceptance-results.json")).mtimeMs - fs.statSync(path.join(out, d, "body-ended")).mtimeMs);
+    }
+
+    // One worker, two tests that use two apps, one listening on :: and one on
+    // 127.0.0.1. Between the tests each app is stopped and another copy
+    // starts on its port.
+    const restartRun = async (into, name, more = {}) => {
+      const hosts = ["::", "127.0.0.1"];
+      into.old = [];
+      for (const host of hosts) into.old.push(await listenEverywhere(0, host));
+      if (into.old.some((s) => s.said !== "up")) return;
+      const out = path.join(tmp, `${name}-output`);
+      const flag = path.join(tmp, `${name}-flag`);
+      const running = playwright(["--grep", "@RESTART", "--workers", "1", "--output", out], { RESTART_URLS: into.old.map((s) => `http://127.0.0.1:${s.port}/`).join(" "), RESTART_FLAG: flag, ...more });
+      for (let i = 0; i < 600 && !resultIn(out, "restart a"); i++) await new Promise((r) => setTimeout(r, 100));
+      into.fresh = [];
+      for (const [i, { child, port }] of into.old.entries()) {
+        const gone = new Promise((r) => child.once("exit", r));
+        child.kill();
+        await gone;
+        into.fresh.push(await listenEverywhere(port, hosts[i]));
+      }
+      fs.writeFileSync(flag, "go");
+      into.run = await running;
+      into.a = resultIn(out, "restart a");
+      into.b = resultIn(out, "restart b");
+    };
+    await restartRun(restart, "restart");
+    // Again, with a netstat first on PATH that can't be used: another program
+    // under its name, which fails.
+    if (process.platform === "win32") {
+      const bin = path.join(tmp, "bin");
+      fs.mkdirSync(bin);
+      fs.copyFileSync(path.join(process.env.SystemRoot, "System32", "hostname.exe"), path.join(bin, "netstat.exe"));
+      const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
+      const broken = { [key]: `${bin}${path.delimiter}${env[key]}` };
+      noNetstat.status = spawnSync("netstat", ["-ano"], { env: { ...env, ...broken }, windowsHide: true }).status;
+      await restartRun(noNetstat, "no-netstat", broken);
     }
 
     // A lookup that takes longer than ACCEPTANCE_LOOKUP_MS (1 ms) records an
@@ -381,14 +455,48 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
     const port = server.address().port;
     assert.deepEqual(results["nothing asked"].app.servers, [{ address: "127.0.0.1", host: "127.0.0.1", port, seen: "connection", local: true, process: me(port) }]);
   });
-  test("on a port where one process listens on 127.0.0.1 and another on ::, the page's server is the exact one; a request's (address not known) is both", (t) => {
+  test("one port reached under several addresses, where one process listens on 127.0.0.1 and another on ::: each is recorded, a page's with the process its address reaches, a request's (address not known) with both", (t) => {
     if (wild.said !== "up") return t.skip(`can't listen on :: beside 127.0.0.1 here (${wild.said})`);
     assert.ok(wild.result, wild.run?.out);
     assert.equal(wild.result.status, "passed", wild.run.out);
-    const page = wild.result.app.servers.find((s) => s.seen === "page");
-    const request = wild.result.app.servers.find((s) => s.seen === "request");
-    assert.equal(page.process?.pid, process.pid, JSON.stringify(wild.result.app));
-    assert.deepEqual(request.processes?.map((p) => p.pid).sort(), [process.pid, wildChild.pid].sort(), JSON.stringify(wild.result.app));
+    const both = [process.pid, wildChild.pid].sort();
+    assert.deepEqual(
+      wild.result.app.servers.map((s) => [s.seen, s.address ?? s.host, s.port, s.process?.pid ?? s.processes?.map((p) => p.pid).sort()]),
+      [
+        ["page", "127.0.0.1", wild.port, process.pid],
+        ["page", "[::1]", wild.port, wildChild.pid],
+        ["request", "127.0.0.1", wild.port, both],
+        ["request", "localhost", wild.port, both],
+      ],
+    );
+  });
+  test("one worker, tests using the same five servers listening on ::: after the first, a test spends less than a second on lookups, and records the same processes", (t) => {
+    if (!five.run) return t.skip(`can't listen on :: here (${five.servers.map((s) => s.said)})`);
+    for (const r of five.results) {
+      assert.equal(r?.status, "passed", five.run.out);
+      assert.deepEqual(r.app.servers.map((s) => s.process?.pid), five.servers.map((s) => s.child.pid), JSON.stringify(r.app));
+    }
+    // The quickest of the later three: a busy PC can hold up any one of them.
+    const later = five.after.slice(1);
+    assert.ok(Math.min(...later) < 1000, `ms after each test's body: ${five.after}`);
+  });
+  // Each test's two servers, the app on :: then the one on 127.0.0.1, are
+  // the copies running at the time.
+  const namesTheRunningCopies = ({ old, fresh, run, a, b }) => {
+    assert.ok(a && b, run?.out);
+    assert.deepEqual(fresh.map((s) => s.said), ["up", "up"]);
+    assert.deepEqual(a.app.servers.map((s) => s.process?.pid), old.map((s) => s.child.pid), JSON.stringify(a.app));
+    assert.deepEqual(b.app.servers.map((s) => s.process?.pid), fresh.map((s) => s.child.pid), JSON.stringify(b.app));
+  };
+  const cantListen = ({ old }) => !old.every((s) => s.said === "up") && `can't listen on :: and 127.0.0.1 here (${old.map((s) => s.said)})`;
+  test("one worker: an app stopped and another copy started on its port, on :: or on 127.0.0.1: the next test records the new process", (t) => {
+    if (cantListen(restart)) return t.skip(cantListen(restart));
+    namesTheRunningCopies(restart);
+  });
+  test("...and the same when netstat can't be used", { skip: process.platform !== "win32" && "netstat is only used on Windows" }, (t) => {
+    if (cantListen(noNetstat)) return t.skip(cantListen(noNetstat));
+    assert.notEqual(noNetstat.status, 0);
+    namesTheRunningCopies(noNetstat);
   });
   test("the helper's own listener lookup gives what app-check.mjs's gives", () => {
     const port = server.address().port;
