@@ -1124,7 +1124,8 @@ describe("the command, run with Playwright on the sample app", { skip }, () => {
   });
   test("a library from outside this branch's history: refused by the build's own rule, nothing written", () => {
     assert.equal(runs.otherLibrary.status, 1, runs.otherLibrary.stderr);
-    assert.match(runs.otherLibrary.stderr, /isn't in this branch's history/);
+    // Only the build says to build without that run first.
+    assert.match(runs.otherLibrary.stderr, /isn't in this branch's history \(another ticket's library\?\): the whole library has to run again \(orchestrator-kit-reverify --whole-library\)$/m);
     assert.deepEqual(runs.afterOther, runs.before);
   });
   test("B: the screenshots copied in with `from` weren't copied again: same bytes, still taken at A", () => {
