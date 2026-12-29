@@ -48,14 +48,11 @@
 // A server on this machine (`local`: a loopback address or one of this
 // machine's, or a host name that resolves to one) is tied to the process
 // listening on its port, the way the kit's scripts/app-check.mjs looks it
-// up: `process` { pid, name, started }. A port is looked up once per worker,
-// and again whenever the answer can't be trusted to still hold: the server's
-// address isn't one a listener there is bound to exactly (a wildcard such as
-// :: isn't exact; an unknown address, as for a request, isn't either), or a
-// listener there is on a wildcard (another process may since have bound the
-// port on one exact address, and would take its connections). Each lookup
-// is stopped after LOOKUP_MS, so a hung lookup is an `error`, not a failed
-// test.
+// up: `process` { pid, name, started }. A case's ports are looked up when it
+// ends. On Windows that takes seconds, so a worker keeps each port's answer
+// for as long as netstat, which is quick, shows the same processes listening
+// there on the same addresses. Each command is stopped after LOOKUP_MS, so a
+// hung lookup is an `error`, not a failed test.
 // When several processes listen on the port, the one listening on the exact
 // address wins over one listening on a wildcard (::, 0.0.0.0, *); when that
 // still leaves more than one (or the address isn't known), all of them are
@@ -212,28 +209,16 @@ async function isLocal(s: Seen): Promise<boolean> {
 // listenersOn finds them: { listeners: [{ pid, name, started, addresses }] }
 // (started: an ISO time or null) or { error }.
 export type Listener = { pid: number; name: string; started: string | null; addresses: string[] };
-// How long one lookup may take: well under Playwright's 30 s test timeout.
-// ACCEPTANCE_LOOKUP_MS overrides it (the kit's tests use it).
+type Found = { listeners: Listener[] } | { error: string };
+// How long one command of a lookup may take: well under Playwright's 30 s
+// test timeout. ACCEPTANCE_LOOKUP_MS overrides it (the kit's tests use it).
 const LOOKUP_MS = Math.max(1, Number(process.env.ACCEPTANCE_LOOKUP_MS ?? 8000) || 8000);
-export function listenersOn(port: number): { listeners: Listener[] } | { error: string } {
-  const iso = (t: string) => {
-    const ms = Date.parse(t);
-    return t && !Number.isNaN(ms) ? new Date(ms).toISOString() : null;
-  };
-  if (process.platform === "win32") {
-    const cmd = `$c = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort=${port} AND State=2' -ErrorAction Stop; if ($c) { foreach ($g in @($c | Group-Object -Property OwningProcess)) { $id = $g.Name; $a = (@($g.Group | ForEach-Object { [string]$_.LocalAddress }) | Sort-Object -Unique) -join ','; $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id); $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$id + [char]9 + $n + [char]9 + $t + [char]9 + $a } }`;
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: LOOKUP_MS });
-    if (r.status !== 0) return { error: `listing the listening TCP connections (MSFT_NetTCPConnection) failed: ${r.error?.code === "ETIMEDOUT" ? `it took over ${LOOKUP_MS / 1000} seconds` : ""}${String(r.stderr ?? "").trim().split(/\r?\n/)[0] || r.error?.message || `exit ${r.status}`}` };
-    return {
-      listeners: String(r.stdout)
-        .split(/\r?\n/)
-        .filter((l) => l.trim())
-        .map((l) => {
-          const [pid, name, t, a = ""] = l.split("\t");
-          return { pid: Number(pid), name: name || "(unknown)", started: iso(t), addresses: a.trim().split(",").filter(Boolean).map(normalAddress) };
-        }),
-    };
-  }
+const iso = (t: string): string | null => {
+  const ms = Date.parse(t);
+  return t && !Number.isNaN(ms) ? new Date(ms).toISOString() : null;
+};
+export function listenersOn(port: number): Found {
+  if (process.platform === "win32") return windowsListenersOn([port]).get(port)!;
   const byPid = new Map<number, Set<string>>();
   const add = (pid: number, address: string | null) => {
     if (!byPid.has(pid)) byPid.set(pid, new Set());
@@ -269,21 +254,68 @@ export function listenersOn(port: number): { listeners: Listener[] } | { error: 
   };
 }
 
-// The listeners on each port, as last looked up in this worker.
-const listening = new Map<number, ReturnType<typeof listenersOn>>();
-const WILDCARDS = ["*", "::", "0.0.0.0"];
-// Whether the last lookup of a port still answers who listens at `address`:
-// one listener there is bound to it exactly, and none is on a wildcard.
-function stillHolds(found: ReturnType<typeof listenersOn> | undefined, address: string | null): boolean {
-  if (!found || "error" in found || !address) return false;
-  if (found.listeners.some((l) => l.addresses.some((a) => WILDCARDS.includes(a)))) return false;
-  return found.listeners.some((l) => l.addresses.includes(normalAddress(address)));
+// listenersOn for several ports in one PowerShell call: starting PowerShell
+// is most of what a lookup costs.
+function windowsListenersOn(ports: number[]): Map<number, Found> {
+  const cmd = `$c = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter '(${ports.map((p) => `LocalPort=${p}`).join(" OR ")}) AND State=2' -ErrorAction Stop; if ($c) { $all = @{}; foreach ($p in Get-CimInstance Win32_Process -Filter (@($c | ForEach-Object { 'ProcessId=' + $_.OwningProcess } | Sort-Object -Unique) -join ' OR ')) { $all[[string]$p.ProcessId] = $p }; foreach ($g in @($c | Group-Object -Property LocalPort, OwningProcess)) { $id = [string]$g.Group[0].OwningProcess; $a = (@($g.Group | ForEach-Object { [string]$_.LocalAddress }) | Sort-Object -Unique) -join ','; $p = $all[$id]; $n = ''; $t = ''; if ($p) { $n = $p.Name; $t = $p.CreationDate.ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss.fff') + 'Z' }; [string]$g.Group[0].LocalPort + [char]9 + $id + [char]9 + $n + [char]9 + $t + [char]9 + $a } }`;
+  const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { encoding: "utf8", windowsHide: true, timeout: LOOKUP_MS });
+  if (r.status !== 0) {
+    const error = `listing the listening TCP connections (MSFT_NetTCPConnection) failed: ${r.error?.code === "ETIMEDOUT" ? `it took over ${LOOKUP_MS / 1000} seconds` : ""}${String(r.stderr ?? "").trim().split(/\r?\n/)[0] || r.error?.message || `exit ${r.status}`}`;
+    return new Map(ports.map((p) => [p, { error }]));
+  }
+  const listeners = new Map<number, Listener[]>(ports.map((p) => [p, []]));
+  for (const line of String(r.stdout).split(/\r?\n/).filter((l) => l.trim())) {
+    const [port, pid, name, t, a = ""] = line.split("\t");
+    listeners.get(Number(port))?.push({ pid: Number(pid), name: name || "(unknown)", started: iso(t), addresses: a.trim().split(",").filter(Boolean).map(normalAddress) });
+  }
+  return new Map([...listeners].map(([port, found]) => [port, { listeners: found }]));
 }
-// The process that answered on `port` at `address` (null: not known), as
-// { process }, { processes } (more than one could have) or { error }.
-function whoAnswered(port: number, address: string | null, host: string): Pick<Server, "process" | "processes" | "error"> {
-  if (!stillHolds(listening.get(port), address)) listening.set(port, listenersOn(port));
-  const found = listening.get(port)!;
+
+// netstat's listening lines (address and process id) for each port, as one
+// string to compare. No entry for a port with none, and none at all when
+// netstat fails. A listening line is known by its foreign address: Windows
+// translates the state's name.
+function netstatListening(): Map<number, string> {
+  const r = spawnSync("netstat", ["-ano"], { encoding: "utf8", windowsHide: true, timeout: LOOKUP_MS });
+  const byPort = new Map<number, string[]>();
+  for (const line of r.status === 0 ? r.stdout.split(/\r?\n/) : []) {
+    const [proto, local, foreign] = line.trim().split(/\s+/);
+    if (proto !== "TCP" || (foreign !== "0.0.0.0:0" && foreign !== "[::]:0")) continue;
+    const port = Number(local.slice(local.lastIndexOf(":") + 1));
+    byPort.set(port, [...(byPort.get(port) ?? []), line]);
+  }
+  return new Map([...byPort].map(([port, lines]) => [port, lines.sort().join("\n")]));
+}
+
+// Windows: each port's last answer in this worker, with what netstat showed
+// just before that lookup. Before, not after: a process that changed while
+// the lookup ran then shows as a difference the next time, unless it changed
+// back: so only an answer naming the processes netstat showed is kept.
+const kept = new Map<number, { shown: string; found: Found }>();
+function namesThoseShown(listeners: Listener[], shown: string): boolean {
+  const pids = new Set(shown.split("\n").map((line) => Number(line.trim().split(/\s+/).pop())));
+  return listeners.length === pids.size && listeners.every((l) => pids.has(l.pid));
+}
+// The processes listening on each of `ports` now.
+function lookUp(ports: number[]): Map<number, Found> {
+  if (process.platform !== "win32") return new Map(ports.map((p) => [p, listenersOn(p)]));
+  if (!ports.length) return new Map();
+  const shown = netstatListening();
+  const changed = ports.filter((p) => !shown.has(p) || kept.get(p)?.shown !== shown.get(p));
+  const fresh = changed.length ? windowsListenersOn(changed) : new Map<number, Found>();
+  for (const [port, found] of fresh) {
+    // Not one that failed, or couldn't read when a process started.
+    const lines = shown.get(port);
+    if (lines && "listeners" in found && found.listeners.every((l) => l.started) && namesThoseShown(found.listeners, lines)) kept.set(port, { shown: lines, found });
+    else kept.delete(port);
+  }
+  return new Map(ports.map((p) => [p, fresh.get(p) ?? kept.get(p)!.found]));
+}
+
+// The process that answered on `port` at `address` (null: not known), out of
+// those `found` listening there, as { process }, { processes } (more than
+// one could have) or { error }.
+function whoAnswered(found: Found, { port, address, host }: Seen): Pick<Server, "process" | "processes" | "error"> {
   if ("error" in found) return { error: `can't list the processes listening on port ${port}: ${found.error}` };
   const proc = (l: Listener): Proc => ({ pid: l.pid, name: l.name, started: l.started });
   let candidates = found.listeners;
@@ -313,10 +345,10 @@ async function appRecord(testInfo: TestInfo, record: Record): Promise<{ baseURL:
     const key = `${s.address ?? `host ${s.host}`}|${s.port}`;
     if (keys.has(key)) continue;
     keys.add(key);
-    const local = await isLocal(s);
-    servers.push({ ...s, local, ...(local ? whoAnswered(s.port, s.address, s.host) : {}) });
+    servers.push({ ...s, local: await isLocal(s) });
   }
-  return { baseURL, servers };
+  const found = lookUp([...new Set(servers.filter((s) => s.local).map((s) => s.port))]);
+  return { baseURL, servers: servers.map((s) => (s.local ? { ...s, ...whoAnswered(found.get(s.port)!, s) } : s)) };
 }
 
 // The server one connection to `url`'s host and port reaches, or null.
