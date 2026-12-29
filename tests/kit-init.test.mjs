@@ -103,7 +103,7 @@ describe("kit-init: just-me", () => {
   test("the local-only files go in .git/info/exclude; .gitignore is byte-identical", () => {
     assert.ok(exclude(dir).startsWith(excludeBefore));
     const added = exclude(dir).slice(excludeBefore.length).split("\n").filter((l) => l && !l.startsWith("#"));
-    assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/", "/.playwright-mcp/"]);
+    assert.deepEqual(added, ["/.claude/orchestrator-kit.json", "/.claude/orchestrator-kit/", "/.claude/settings.local.json", "/docs/agents/", "/.claude/worktrees/", "/.playwright-cli/", "/.playwright-mcp/"]);
     assert.ok(before[".gitignore"].equals(fs.readFileSync(path.join(dir, ".gitignore"))));
   });
   test("git sees only what's meant to be committed: verify, package.json, the verification guide and the acceptance library", () =>
@@ -147,7 +147,7 @@ describe("kit-init: whole-repo", () => {
     }));
   test(".gitignore gets the notes and worktrees folders", () => {
     const gi = read(dir, ".gitignore");
-    assert.deepEqual(inserted(before[".gitignore"].toString(), gi).filter((l) => l && !l.startsWith("#")), ["/docs/agents/", "/.claude/worktrees/", "/.playwright-mcp/"]);
+    assert.deepEqual(inserted(before[".gitignore"].toString(), gi).filter((l) => l && !l.startsWith("#")), ["/docs/agents/", "/.claude/worktrees/", "/.playwright-cli/", "/.playwright-mcp/"]);
   });
   test(".git/info/exclude is never touched, also on a re-run", () => {
     assert.equal(exclude(dir), excludeBefore);
@@ -251,21 +251,23 @@ describe("kit-init: the verification guide", () => {
   });
 
   for (const mode of ["just-me", "whole-repo"])
-    test(`${mode}: the Playwright browser tools' .playwright-mcp/ folder is ignored`, () => {
+    test(`${mode}: the folders browser tools leave behind are ignored`, () => {
       const dir = repo();
       ok(init(dir, "--mode", mode));
-      fs.mkdirSync(path.join(dir, ".playwright-mcp"));
-      fs.writeFileSync(path.join(dir, ".playwright-mcp", "page.yml"), "x\n");
-      assert.equal(spawnSync("git", ["check-ignore", "-q", ".playwright-mcp/page.yml"], { cwd: dir }).status, 0);
-      assert.ok(!status(dir).some((l) => l.includes(".playwright-mcp")), status(dir).join("\n"));
+      for (const folder of [".playwright-cli", ".playwright-mcp"]) {
+        fs.mkdirSync(path.join(dir, folder));
+        fs.writeFileSync(path.join(dir, folder, "page.yml"), "x\n");
+        assert.equal(spawnSync("git", ["check-ignore", "-q", `${folder}/page.yml`], { cwd: dir }).status, 0, folder);
+      }
+      assert.ok(!status(dir).some((l) => l.includes(".playwright-")), status(dir).join("\n"));
     });
 
-  test("--guide-only hints at ignoring .playwright-mcp/ only when git doesn't already", () => {
+  test("--guide-only hints at ignoring the browser tools' folders only when git doesn't already", () => {
     const dir = repo();
     const r = init(dir, "--guide-only");
     ok(r);
-    assert.match(r.stdout, /Hint: git doesn't ignore \/\.playwright-mcp\//);
-    assert.equal(spawnSync("git", ["check-ignore", "-q", ".playwright-mcp/x"], { cwd: dir }).status, 1, "--guide-only writes no ignore line");
+    assert.match(r.stdout, /Hint: git doesn't ignore \/\.playwright-cli\/ or \/\.playwright-mcp\/,/);
+    assert.equal(spawnSync("git", ["check-ignore", "-q", ".playwright-cli/x"], { cwd: dir }).status, 1, "--guide-only writes no ignore line");
     const set = repo();
     ok(init(set));
     fs.rmSync(path.join(set, GUIDE), { recursive: true });
@@ -576,7 +578,7 @@ describe("kit-init: safety", () => {
     const r = init(dir, "--mode", "whole-repo");
     ok(r);
     // (.gitignore has uncommitted changes, so git can't restore it: backed up.)
-    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/, \/\.playwright-mcp\/; old file kept as \.git\/orchestrator-kit-backups\/[\d-]+\/\.gitignore\)$/m);
+    assert.match(r.stdout, /^ {2}updated +\.gitignore \(ignores \/docs\/agents\/, \/\.playwright-cli\/, \/\.playwright-mcp\/; old file kept as \.git\/orchestrator-kit-backups\/[\d-]+\/\.gitignore\)$/m);
     assert.doesNotMatch(read(dir, ".gitignore"), /worktrees/);
     assert.match(init(dir, "--mode", "whole-repo").stdout, /^ {2}skipped +\.gitignore \(already ignores/m);
   });
