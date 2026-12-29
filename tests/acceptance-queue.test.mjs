@@ -133,7 +133,9 @@ for (let i = 0; i < Number(WORKER_CASES); i++) {
     return file;
   };
 
-  test("many short cases in several processes, after a killed run: as many at once as the limit, and never more", LIMIT, async (t) => {
+  // Cases this short don't always overlap, so a round may stay under the limit.
+  // "two runs together share the limit", below, checks that it is reached.
+  test("many short cases in several processes, after a killed run: never more at once than the limit, and no files left behind", LIMIT, async (t) => {
     const rounds = Number(process.env.ORCH_KIT_QUEUE_ROUNDS ?? 1);
     let highest = 0;
     let reached = 0;
@@ -151,7 +153,6 @@ for (let i = 0; i < Number(WORKER_CASES); i++) {
       if (most === limit) reached++;
       assert.deepEqual(fs.readdirSync(pc.folder), ["limit"], "files left behind");
     }
-    assert.equal(reached, rounds, "rounds that reached the limit");
     t.diagnostic(`${rounds} rounds of 48 cases; the limit was reached in ${reached}; the most over it: ${highest}`);
   });
 
