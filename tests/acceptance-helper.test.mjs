@@ -232,7 +232,6 @@ describe("acceptance helper, run with Playwright", { skip: pw.skip ?? false }, (
             ...env,
             ACCEPTANCE_BASE_URL: `http://127.0.0.1:${server.address().port}`,
             ACCEPTANCE_BANNER_MS: "100",
-            CLAUDE_CONFIG_DIR: path.join(tmp, "config"), // a queue of its own
             CI: "1",
             OTHER_URL: `http://127.0.0.1:${other.address().port}/`,
             LISTENERS_PORT: String(server.address().port),

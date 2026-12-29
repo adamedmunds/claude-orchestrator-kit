@@ -157,7 +157,8 @@ for (let i = 0; i < Number(WORKER_CASES); i++) {
 
   // The order that broke the first design, where files had plain numbers as
   // names: one case is slow to delete the file of a killed run, and by then
-  // the number is a live case's.
+  // the number is a live case's. The other is slow to make its own file, with
+  // a lower number than the live case's: it must see that and start again.
   test("a case that is slow to clear up after a killed run doesn't take away a live case's place", LIMIT, async () => {
     const pc = newComputer(1);
     leftBehind(pc, 1, gonePid());
@@ -166,7 +167,11 @@ for (let i = 0; i < Number(WORKER_CASES); i++) {
     await slowToDelete.said("held");
     const slowToCreate = worker(pc, { WORKER_HOLD: "create", WORKER_GO: go, WORKER_MS: "50" });
     await slowToCreate.said("held");
+    // Held by this test's own process while the live case takes its number.
+    const filler = leftBehind(pc, 5, process.pid);
     const live = worker(pc, { WORKER_UNTIL: end });
+    while (!fs.readdirSync(pc.folder).some((f) => f.startsWith("6-"))) await sleep(20);
+    fs.rmSync(filler);
     await live.said("running");
     raise(go);
     await sleep(2000);
