@@ -52,7 +52,7 @@ Write only the entries a script can't make. Each is as in the format, without `t
 | `query` | `command`, `output`, `expect`: the read-only query that proves a `db` item, as the verification guide gives it |
 | `request` | `method`, `url`, `status`, and optionally `request`, `response` |
 | `screenshot`, `file` | `path` (in the evidence folder, e.g. `screenshots/ac1-list.png`), `caption`, and optionally `from` |
-| `manual` | `text`: what was done by hand or through the browser tools, and what was seen |
+| `manual` | `text`: what was done by hand, and what was seen |
 
 A `screenshot` or `file` must already be at `path` in the evidence folder, or have `from`, the absolute path of a file for the build to copy there (a screenshot under `acceptance/.results`, say). Either way it must be a plain file, not a link, and a screenshot must be `.png`, `.jpg` or `.jpeg`. There are no `acceptance` entries in a draft: they come from the results files.
 

@@ -41,6 +41,8 @@ One read-only check that answers "is this instance worth driving?": a command or
 
 Use the app the way a person does. Find things by role, label or visible text first (`getByRole`, `getByLabel`, `getByText`); use `data-testid` only where there is nothing visible to go by. Check the result on screen, and the side effect too (the row written, the email sent) where there is one. Never drive an instance this run didn't start or health-check.
 
+To look around by hand, use `playwright-cli` with a session name of your own: `cd '<evidence-folder>' && playwright-cli -s=<session> open http://localhost:<port>`. Run every command for it from that folder, `close`, `list` and `screenshot` included: it leaves page snapshots in `.playwright-cli/` where it runs, and from another folder `close` and `list` can miss the browser and still look fine. The name is the ticket's (`abc-123`), or `guide-` and the evidence folder's name for a run without a ticket. Names must differ between tickets, and never use `close-all` or `kill-all`, which stop other tickets' browsers. Type a password with `--raw fill` and `--submit`: without `--raw` it prints what it typed. Don't use the Playwright MCP browser tools: all agents share that one browser.
+
 The same rules hold in the acceptance library (`acceptance/`, run with `npm run acceptance` against the URL in `ACCEPTANCE_BASE_URL`): locators by role, label and visible text, assertions that compare the words on screen (`toHaveText('Refund issued: 12.50')`), not classes, ids or internal state, and `data-testid` only where this guide lists one.
 
 ### Default port and other ports
@@ -75,7 +77,7 @@ How to run a read-only query against the local database. Example: `docker exec m
 
 ## Evidence
 
-Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it. Save screenshots straight into the evidence folder: give the Playwright browser tools' screenshot the full path as its filename, not their default `.playwright-mcp/` folder. Each run without a ticket (a proof run, a maintenance pass) gets a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder.
+Capture the action and the resulting state, not only the final screen: what you did, what you saw, and the side effect where there is one. Use the real user path, not internal setters or test-only endpoints. Evidence goes outside the folders cleanup removes, and survives it. Save screenshots straight into the evidence folder: `cd '<evidence-folder>' && playwright-cli -s=<session> screenshot --filename=<path>`, with the full path. Each run without a ticket (a proof run, a maintenance pass) gets a new folder named `<yyyy-mm-dd-hhmm>` (24-hour, local time); if that folder already exists, add `-2`, `-3` and so on, and never write into an existing run's folder.
 
 ### Where evidence goes
 
@@ -97,7 +99,7 @@ How to run one test file, plain and with a JSON report. The kit's tests-fail-bef
 
 ## Cleanup
 
-Every run ends with these, whatever happened: close the browser (the Playwright browser tools' `browser_close`), and check no browser this run opened is left; stop each process this run started; check its port is free; then list the evidence folder to confirm the evidence is still there.
+Every run ends with these, whatever happened: close the browser (`cd '<evidence-folder>' && playwright-cli -s=<session> close`), and check with `playwright-cli list`, run from that same folder, that it's gone; stop each process this run started; check its port is free; then list the evidence folder to confirm the evidence is still there.
 
 <fill in>
 

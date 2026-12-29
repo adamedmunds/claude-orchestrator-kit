@@ -18,6 +18,13 @@ export function tempDir(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
+// A user config folder of this test file's own, for everything it starts:
+// acceptance cases would queue with real tickets' in the real one. A test
+// that needs another gives its own.
+const userConfig = tempDir("orch-kit-user-config-");
+process.env.CLAUDE_CONFIG_DIR = userConfig;
+process.on("exit", () => fs.rmSync(userConfig, { recursive: true, force: true, maxRetries: 3 }));
+
 // git in a test repo, with no hooks, signing or line-ending conversion from
 // this machine's git config.
 export function git(dir, ...args) {

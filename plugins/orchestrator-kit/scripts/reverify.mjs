@@ -110,7 +110,7 @@
 // builds on); stderr says how many commits back it ran.
 //
 // The whole library (--whole-library, for the run before a PR). The library
-// runs with no filter against the first --app-url, for at most 2 hours, and
+// runs with no filter against the first --app-url, for at most 4 hours, and
 // the ticket's own results come from that run. classifyLibrary
 // (classify-library.mjs) sorts the failures outside the ticket's own cases,
 // and the sorted run becomes the evidence's library section:
@@ -174,8 +174,11 @@ export const DRAFT_FILE = "draft.json";
 export const LIBRARY_FILE = "library.json";
 const QUERY_TIMEOUT_S = 60;
 const TEST_TIMEOUT_MS = 20 * 60 * 1000;
-const ACCEPTANCE_TIMEOUT_MS = 30 * 60 * 1000;
-const LIBRARY_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+// These only stop a run that hangs. They are this long because the time cases
+// wait for a place counts too, and other tickets may hold the places ("The
+// queue" in templates/acceptance/_kit/ac.ts).
+const ACCEPTANCE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const LIBRARY_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 const RESULTS_DIR = "acceptance/.results";
 
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);

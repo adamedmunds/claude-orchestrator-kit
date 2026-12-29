@@ -97,9 +97,10 @@ export function acceptanceFiles() {
 
 // The verification guide: a project skill, committed in both modes.
 export const GUIDE_REL = ".claude/skills/verify-app";
-// Where the Playwright browser tools leave page snapshots and console logs
-// (in the folder the session runs in): ignored in both modes.
-export const PLAYWRIGHT_MCP = "/.playwright-mcp/";
+// Where playwright-cli and the Playwright MCP browser tools leave page
+// snapshots and console logs (in the folder they run in): ignored in both
+// modes.
+const BROWSER_FOLDERS = ["/.playwright-cli/", "/.playwright-mcp/"];
 
 // The guide template's files, relative to templates/verify-app ("SKILL.md",
 // "features/README.md", ...), sorted.
@@ -496,9 +497,10 @@ function main() {
       (status, rel, detail) => lines.push(`  ${dryRun && status !== "skipped" ? `would ${{ wrote: "write", updated: "update" }[status]}` : status}  ${rel} (${detail})`),
     );
     console.log(`Orchestrator kit: verification guide template only, in ${root}${dryRun ? " -- dry run, nothing written" : ""}\n\n${lines.join("\n")}`);
-    if (!alreadyIgnored(root, PLAYWRIGHT_MCP, false))
+    const seen = BROWSER_FOLDERS.filter((f) => !alreadyIgnored(root, f, false));
+    if (seen.length)
       console.log(
-        `\nHint: git doesn't ignore ${PLAYWRIGHT_MCP}, where the Playwright browser tools leave page snapshots and logs. orchestrator-kit-init (without --guide-only) adds it to the mode's ignore lines; or add it yourself.`,
+        `\nHint: git doesn't ignore ${seen.join(" or ")}, where browser tools leave page snapshots and logs. orchestrator-kit-init (without --guide-only) adds what's missing to the mode's ignore lines; or add it yourself.`,
       );
     return 0;
   }
@@ -669,8 +671,8 @@ function main() {
   // Ignore lines.
   const ignore =
     mode === "just-me"
-      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir), PLAYWRIGHT_MCP]
-      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir), PLAYWRIGHT_MCP];
+      ? [`/${CONFIG_REL}`, `/${path.posix.dirname(PROJECT_REL)}/`, "/.claude/settings.local.json", dirPattern(config.notesDir), dirPattern(config.worktreesDir), ...BROWSER_FOLDERS]
+      : [dirPattern(config.notesDir), dirPattern(config.worktreesDir), ...BROWSER_FOLDERS];
   const missing = [...new Set(ignore)].filter((p) => !alreadyIgnored(root, p, mode === "whole-repo"));
   if (missing.length) {
     const t = readTextFile(abs(ignoreRel));

@@ -36,7 +36,7 @@ export const STEPS = ["queued", "agree", "plan", "build", "test", "review", "che
 export const LIVE = STEPS.slice(1, 8);
 const ENDED = ["merged", "dropped"];
 export const WORKERS = ["lead", "builder", "tester", "reviewer"];
-export const HOLDS = ["migration-slot", "default-port", "browser"];
+export const HOLDS = ["migration-slot", "default-port"];
 export const ASK_MAX = 80;
 
 // Who has a ticket when its step starts.
@@ -193,6 +193,8 @@ export function readStatus(dir) {
   } catch {
     return { problem: "it isn't valid JSON" };
   }
+  // "browser" was a shared thing until each ticket got a browser of its own.
+  if (Array.isArray(data?.holds)) data.holds = data.holds.filter((h) => h !== "browser");
   const problem = statusProblem(data);
   return problem ? { problem } : { status: data };
 }

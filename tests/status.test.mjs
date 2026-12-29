@@ -176,7 +176,7 @@ describe("recording a ticket", () => {
     const file = path.join(repo.runs, "abc-1-one", "status.json");
     fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/\}\s*$/, ""));
     refused(repo, ["ABC-2", "--holds", "migration-slot"], /abc-1-one may hold the migration slot, but its status can't be read/);
-    ok(repo, "ABC-2", "--holds", "browser");
+    ok(repo, "ABC-2", "--holds", "default-port");
   });
   test("commands at the same moment: one gets the slot, and no change is lost", async () => {
     const repo = newRepo();
@@ -238,6 +238,20 @@ describe("the board", () => {
       assert.match(out, /^\| ABC-1 \|/m);
       assert.match(/## Can't be read\n\n(.*)/.exec(out)[1], why);
     }
+  });
+  test("a file from when the browser was shared still loads, and nothing lists the browser any more", () => {
+    const repo = newRepo();
+    ok(repo, "ABC-1", "--title", "One", "--step", "test", "--holds", "default-port");
+    const file = path.join(repo.runs, "abc-1-one", "status.json");
+    const old = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, JSON.stringify({ ...old, holds: ["default-port", "browser"] }));
+    const out = ok(repo);
+    assert.match(out, /^\| ABC-1 \| One \| 4\. test \| Testing \|/m);
+    assert.match(out, /^- \*\*Default port:\*\* ABC-1$/m);
+    assert.doesNotMatch(out, /can't be read|browser/i);
+    ok(repo, "ABC-1", "--step", "review");
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).holds, ["default-port"]);
+    refused(repo, ["ABC-1", "--holds", "browser"], /--holds must be one of migration-slot, default-port, not browser/);
   });
   test("a board kept by hand is moved to board-notes.md, once, and never lost", () => {
     const repo = newRepo();

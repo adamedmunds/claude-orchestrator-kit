@@ -29,6 +29,8 @@
 //     "acceptance": true, WARN when the library isn't set up yet, not
 //     checked when it says false: the repo has none); the library itself
 //     isn't run (it needs the app running)
+//   - in a repo with the library: its helper has the limit on running cases,
+//     and playwright-cli is on PATH (each WARN)
 //   - the config's conflictingPlugins are switched off for this repo (WARN)
 //   - machine setup is done (WARN)
 //
@@ -703,26 +705,46 @@ const NOT_USED = 'not used ("acceptance": false)';
 {
   const LIB = "Acceptance library";
   const PW = "Playwright";
+  const CLI = "playwright-cli";
+  // The helper's function that waits for a place: a formatter or a repo's own
+  // edits leave its name alone, and helpers without the limit don't have it.
+  const TAKES_A_PLACE = "takePlace";
   const INSTALL = "npm i -D @playwright/test, then npx playwright install chromium";
-  if (!config) for (const label of [LIB, PW]) warn(label, ...NEEDS_CONFIG);
+  if (!config) for (const label of [LIB, CLI, PW]) warn(label, ...NEEDS_CONFIG);
   else {
     const required = config.acceptance === true;
     const missing = [];
+    const helper = ["ac.ts", "ac.mjs", "ac.js"].map((f) => path.join(root, "acceptance", "_kit", f)).find((f) => fs.existsSync(f));
     const configs = fs.statSync(path.join(root, "acceptance"), { throwIfNoEntry: false })?.isDirectory()
       ? fs.readdirSync(path.join(root, "acceptance")).filter((f) => /^playwright\.config\.[cm]?[jt]s$/.test(f))
       : [];
     if (!configs.length) missing.push("acceptance/playwright.config.ts");
-    if (!["ac.ts", "ac.mjs", "ac.js"].some((f) => fs.existsSync(path.join(root, "acceptance", "_kit", f)))) missing.push("the helper acceptance/_kit/ac.ts");
+    if (!helper) missing.push("the helper acceptance/_kit/ac.ts");
     if (typeof readJsonFile(path.join(root, "package.json")).data?.scripts?.acceptance !== "string") missing.push('the "acceptance" npm script');
     const FIX = "run orchestrator-kit-init: it adds what's missing and keeps what's there";
     const holdsOne = missing.filter((m) => m.includes("acceptance/")).length < 2;
     if (NO_LIBRARY && holdsOne)
       warn(LIB, 'the config says this repo has none ("acceptance": false), but acceptance/ holds one, and PRs open without running it', 'set "acceptance": true in .claude/orchestrator-kit.json, or delete the library');
     else if (NO_LIBRARY) pass(LIB, NOT_USED);
+    else if (!missing.length && !fs.readFileSync(helper, "utf8").includes(TAKES_A_PLACE))
+      warn(
+        LIB,
+        `acceptance/_kit/${path.basename(helper)} is from before the limit on running acceptance cases, so its cases don't count towards it (/test-limit)`,
+        `bring it up to date from ${path.resolve(here, "..", "templates", "acceptance", "_kit", "ac.ts")}, on the main branch first; for a copy with changes of its own, the plugin's README says what to copy ("Update a repo's own files")`,
+      );
     else if (!missing.length) pass(LIB, `acceptance/${configs[0]}, the helper and the "acceptance" npm script are there`);
     else if (required) failed(LIB, `the config says this repo has the acceptance library ("acceptance": true), but it's missing ${missing.join(", ")}`, FIX);
     else if (missing.length === 3) warn(LIB, "not set up yet: no acceptance/ library", `${FIX}, then set "acceptance": true in .claude/orchestrator-kit.json`);
     else warn(LIB, `partly set up: missing ${missing.join(", ")}`, FIX);
+
+    if (NO_LIBRARY) pass(CLI, NOT_USED);
+    else if (missing.length === 3) pass(CLI, "not needed: no acceptance library yet");
+    else {
+      // Through a shell, which Windows needs for npm's commands.
+      const r = spawnSync("playwright-cli --version", { shell: true, encoding: "utf8", windowsHide: true, timeout: 30000 });
+      if (r.status === 0) pass(CLI, `${r.stdout.trim()} on PATH`);
+      else warn(CLI, "not on PATH, so agents can't look around the app by hand, only run acceptance scripts", "npm install -g @playwright/cli@latest");
+    }
 
     if (NO_LIBRARY) pass(PW, NOT_USED);
     else if (!required && missing.length === 3) warn(PW, "not checked: no acceptance library yet", `set up the library first, then ${INSTALL}`);

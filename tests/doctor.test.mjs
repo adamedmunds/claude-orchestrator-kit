@@ -34,6 +34,7 @@ const CHECKS = [
   "Verify on base branch",
   "Verification guide on base branch",
   "Acceptance library",
+  "playwright-cli",
   "Playwright",
   "Acceptance library on base branch",
   "Conflicting plugins",
@@ -152,9 +153,16 @@ const file = (dir, rel) => path.join(dir, ...rel.split("/"));
 const editJson = (f, change) => fs.writeFileSync(f, JSON.stringify(change(JSON.parse(fs.readFileSync(f, "utf8")))));
 const editConfig = (dir, change) => editJson(file(dir, ".claude/orchestrator-kit.json"), change);
 
+// A folder with a stand-in for playwright-cli, first on PATH.
+const cliDir = path.join(tmp, "cli");
+fs.mkdirSync(cliDir);
+fs.writeFileSync(path.join(cliDir, "playwright-cli.cmd"), "@echo 0.1.99\r\n");
+fs.writeFileSync(path.join(cliDir, "playwright-cli"), "#!/bin/sh\necho 0.1.99\n", { mode: 0o755 });
+const PATH = `${cliDir}${path.delimiter}${process.env.PATH}`;
+
 // Runs the doctor: { status, checks: { label: "PASS" | "WARN" | "FAIL" }, out }.
 function doctor(dir, args = [], env = {}) {
-  const r = runScript("doctor.mjs", args, dir, { CLAUDE_CONFIG_DIR: machine, ...env });
+  const r = runScript("doctor.mjs", args, dir, { CLAUDE_CONFIG_DIR: machine, PATH, ...env });
   const checks = {};
   for (const m of r.stdout.matchAll(/^(PASS|WARN|FAIL) {2}(.+?): /gm)) checks[m[2]] = m[1];
   return { status: r.status, checks, out: `${r.stdout}\n${r.stderr}` };
@@ -184,7 +192,7 @@ function stubHooks(replace) {
   return dir;
 }
 const ALLOW = "process.exit(0);\n"; // a guard script that allows everything
-const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Command guard script (PR gate)", "Implementer guard script", "Verify", "Verify on base branch", "Verification guide on base branch", "Acceptance library", "Playwright", "Acceptance library on base branch", "Conflicting plugins"];
+const NEEDS_CONFIG = ["Protected branches", "Orchestrator guard script", "Command guard script (push)", "Command guard script (squash)", "Command guard script (PR gate)", "Implementer guard script", "Verify", "Verify on base branch", "Verification guide on base branch", "Acceptance library", "playwright-cli", "Playwright", "Acceptance library on base branch", "Conflicting plugins"];
 
 describe("doctor: a working setup", () => {
   test("a fully set-up repo passes every check", () => only(doctor(setUp()), {}));
@@ -211,7 +219,7 @@ describe("doctor: the environment", () => {
     });
     const checks = {};
     for (const m of r.stdout.matchAll(/^(PASS|WARN|FAIL) {2}(.+?): /gm)) checks[m[2]] = m[1];
-    only({ status: r.status, checks, out: `${r.stdout}\n${r.stderr}` }, { Node: "FAIL", Verify: "WARN" });
+    only({ status: r.status, checks, out: `${r.stdout}\n${r.stderr}` }, { Node: "FAIL", "playwright-cli": "WARN", Verify: "WARN" });
     assert.match(r.stdout, /^FAIL {2}Node: no node on PATH$/m);
   });
 
@@ -871,12 +879,12 @@ describe("doctor: the acceptance library", () => {
     only(doctor(dir, ["--skip-verify"]), { Playwright: "WARN", "Acceptance library on base branch": "WARN", Verify: "WARN" });
   });
 
-  test('"acceptance": false with no library: nothing to check, so all three pass', () => {
+  test('"acceptance": false with no library: nothing to check, so they all pass', () => {
     const dir = setUp({ playwright: false, acceptance: false });
     assert.ok(!fs.existsSync(file(dir, "acceptance")));
     const r = doctor(dir, ["--skip-verify"]);
     only(r, { Verify: "WARN" });
-    for (const label of ["Acceptance library", "Playwright", "Acceptance library on base branch"])
+    for (const label of ["Acceptance library", "playwright-cli", "Playwright", "Acceptance library on base branch"])
       assert.match(r.out, new RegExp(`^PASS  ${label}: not used \\("acceptance": false\\)$`, "m"));
   });
 
@@ -886,6 +894,26 @@ describe("doctor: the acceptance library", () => {
     const r = doctor(dir, ["--skip-verify"]);
     only(r, { "Acceptance library": "WARN", Verify: "WARN" });
     assert.match(r.out, /the config says this repo has none \("acceptance": false\), but acceptance\/ holds one, and PRs open without running it[\s\S]*fix: set "acceptance": true/);
+  });
+
+  test("playwright-cli: named with its version when it's on PATH; without it, a warning with the install step", (t) => {
+    const dir = setUp();
+    assert.match(doctor(dir, ["--skip-verify"]).out, /^PASS {2}playwright-cli: 0\.1\.99 on PATH$/m);
+    const without = process.env.PATH.split(path.delimiter).filter((d) => d && !["playwright-cli", "playwright-cli.cmd"].some((f) => fs.existsSync(path.join(d, f))));
+    if (!without.some((d) => ["git", "git.exe"].some((f) => fs.existsSync(path.join(d, f))))) return t.skip("git and playwright-cli share a folder here");
+    const r = doctor(dir, ["--skip-verify"], { PATH: without.join(path.delimiter) });
+    assert.match(r.out, /^WARN {2}playwright-cli: not on PATH, .*\n {6}fix: npm install -g @playwright\/cli@latest$/m);
+  });
+
+  test("a helper from before the limit on running cases warns, and says what to copy from", () => {
+    const dir = setUp();
+    fs.writeFileSync(file(dir, "acceptance/_kit/ac.ts"), 'import { test as base, expect } from "@playwright/test";\nexport { expect };\nexport const test = base;\n');
+    const r = doctor(dir, ["--skip-verify"]);
+    only(r, { "Acceptance library": "WARN", Verify: "WARN" });
+    assert.match(r.out, /acceptance\/_kit\/ac\.ts is from before the limit on running acceptance cases, so its cases don't count towards it/);
+    const from = /fix: bring it up to date from (.*?ac\.ts),/.exec(r.out)[1];
+    fs.copyFileSync(from, file(dir, "acceptance/_kit/ac.ts"));
+    only(doctor(dir, ["--skip-verify"]), { Verify: "WARN" });
   });
 
   test("a config from before the library, with only part of it there, warns", () => {

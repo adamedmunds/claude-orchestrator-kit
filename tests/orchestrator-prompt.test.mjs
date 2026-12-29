@@ -134,15 +134,31 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(after, /the id is the thread's first comment \(the one with no `in_reply_to_id`\)/);
     assert.match(after, /To a conversation comment or a review's summary, which have no threads: `gh pr comment <number> --body-file '<reply file>'`/);
   });
-  test("the verifier runs for every ticket; only web items take the browser slot", () => {
+  test("the verifier runs for every ticket, and tickets are tested at the same time", () => {
     assert.match(section(orch, "Your agents"), /`verifier` \([^)]*\): runs for every ticket\./);
     assert.match(steps[7], /^\*\*Verify for real, every ticket\.\*\*/);
-    const slot = /\*\*The browser\.\*\*[^\n]*/.exec(orch)?.[0] ?? "";
-    assert.match(slot, /A verifier run with `web` items uses it, so only one of those at a time/);
-    assert.match(slot, /only `unit`, `api`, `db` and `owner` items doesn't take the slot/);
-    assert.doesNotMatch(orch, /\*\*The verifier\.\*\* Subagents share one Playwright browser/, "the old one-verifier-at-a-time rule");
-    assert.match(verifier, /The orchestrator runs one verifier with `web` items at a time/);
-    assert.doesNotMatch(verifier, /Only one verifier runs at a time/);
+    const several = section(orch, "Several tickets at once");
+    assert.match(several, /Reviews, verifiers and whole-library runs of different tickets can go at the same time/);
+    // What still goes one at a time, and nothing else.
+    const list = /^- \*\*One at a time, across all tickets\*\*.*\n((?: {2}- .*\n)+)/m.exec(several)[1];
+    assert.deepEqual([...list.matchAll(/^ {2}- \*\*(.+?)\.?\*\*/gm)].map((m) => m[1]), ["The migration slot", "The owner", "The default port"]);
+    for (const [name, text] of Object.entries({ orch, verifier })) {
+      assert.doesNotMatch(text, /one verifier|one Playwright browser|shared Playwright browser|verifier[^.\n]*at a time/i, name);
+      assert.doesNotMatch(text, /`browser`/, `${name}: the board's old entry`);
+    }
+  });
+  test("looking around by hand: a browser named after the ticket, opened and closed from the evidence folder, which a new ticket doesn't have yet", () => {
+    const how = /^- \*\*Looking around by hand:\*\*.*$/m.exec(section(verifier, "How to check"))?.[0] ?? "";
+    assert.match(how, /use a browser named after the ticket/);
+    const lines = codeSpans(how).filter((c) => c.includes("playwright-cli -s="));
+    assert.deepEqual(lines, [
+      "mkdir -p '<evidence folder>' && cd '<evidence folder>' && playwright-cli -s=abc-123 open http://localhost:3001",
+      "cd '<evidence folder>' && playwright-cli -s=abc-123 close",
+    ]);
+    assert.match(how, /every command for it/);
+    assert.match(how, /never `close-all` or `kill-all`, which stop other tickets' browsers/);
+    assert.match(how, /Don't use the Playwright MCP browser tools/);
+    assert.match(how, /When `playwright-cli` isn't installed, the acceptance scripts are enough: say in your report/);
   });
   test("apps restart after every new commit, before the verifier or a re-verify", () => {
     const apps = section(orch, "Apps");
@@ -190,7 +206,7 @@ describe("the orchestrator's flow: what it must do", () => {
   test("the orchestrator runs the whole library itself, in the background, and compares failures only when asked to", () => {
     const run = steps[10];
     assert.match(run, /\*\*run the library yourself, with no agent\*\*: the re-verify command \(below\) with `--whole-library` added, and `--migration-slot` too when the ticket holds the slot/);
-    assert.match(run, /up to 2 hours, so run it in the background, and leave this ticket's worktree and app alone until it ends/);
+    assert.match(run, /up to 4 hours, so run it in the background, and leave this ticket's worktree and app alone until it ends/);
     assert.match(run, /\*\*Exit 3:\*\* cases outside the ticket's own failed, and nothing is written\. Leave the ticket's app running, start the base app .*run the same command with `--use-last-run --base-url '<the base app's URL>' --base-commit '<its commit>'` added/);
     assert.match(steps[11], /new commits into areas the ticket touches, that re-verify is the whole-library run \(step 10a\)/);
     assert.match(section(orch, "The board"), /^\| You start the whole library \(step 10a\) \| `--step pr --by tester` \|$/m);
@@ -445,7 +461,7 @@ describe("the prompts' kit commands", () => {
       let owner = null;
       const out = [];
       for (const span of codeSpans(block)) {
-        const c = /^(orchestrator-kit-[a-z-]+|gh|git|npm|cd)\b/.exec(span)?.[1];
+        const c = /^(orchestrator-kit-[a-z-]+|gh|git|npm|cd|mkdir)\b/.exec(span)?.[1];
         if (c) owner = c;
         else if (/^--[a-z]/.test(span)) out.push({ span, owner });
       }

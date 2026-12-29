@@ -228,7 +228,7 @@ export function validateEvidence(data) {
           fail(at(ew, "output"), "doesn't meet its expect, so the item can't be PASS");
       });
       // Each kind is proved by something the orchestrator can re-run (§12).
-      // web items may rest on by-hand checks (the browser tools fallback).
+      // web items may rest on by-hand checks (playwright-cli).
       const needs = { unit: "test", api: "acceptance", db: "query" }[item.kind];
       if (needs && Array.isArray(item.evidence) && !list.some((e) => e.type === needs))
         fail(at(w, "evidence"), `a ${item.kind} item's PASS needs a "${needs}" entry`);

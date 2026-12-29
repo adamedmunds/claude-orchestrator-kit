@@ -186,6 +186,13 @@ describe("files that can't be read", () => {
     fs.mkdirSync(path.join(repo.main, ".claude", "worktrees", "_base-main"));
     assert.deepEqual(stateOf(repo).problems, ["ABC-3: it has a worktree, but no status.json yet"]);
   });
+  test("a status from when the browser was shared keeps its ticket on the page", () => {
+    const repo = newRepo();
+    const file = path.join(record(repo, "abc-1", [[30, { title: "X", step: "test" }]], { now }), "status.json");
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), holds: ["browser"] }));
+    assert.deepEqual(stateOf(repo).problems, []);
+    assert.equal(only(repo).key, "ABC-1");
+  });
   test("bad evidence, decisions or brief leave the ticket as it is", () => {
     const repo = newRepo();
     const dir = record(repo, "abc-1", [[60, { title: "X", step: "build" }], [20, { step: "test" }]], { now });

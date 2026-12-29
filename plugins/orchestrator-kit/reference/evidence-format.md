@@ -89,7 +89,7 @@ Each has a `type`. The page shows them in the order given.
 | `request` | `method`, `url`, `status` (HTTP status, integer), `takenAt` (SHA), `request` and `response` (*optional*: body excerpts, strings) | no |
 | `screenshot` | `path` (evidence path), `caption`, `takenAt` (SHA) | no |
 | `file` | `path` (evidence path), `caption`, `takenAt` (SHA): any other file, such as a downloaded CSV or a log | no |
-| `manual` | `text`: what was done by hand or through the browser tools, and what was seen; `takenAt` (SHA) | no: sends the verifier back |
+| `manual` | `text`: what was done by hand, and what was seen; `takenAt` (SHA) | no: sends the verifier back |
 
 `takenAt` is the commit an entry that can't be re-run was made at. A re-run moves an item's `checkedAt` on but leaves these entries as they were, so the page marks any whose `takenAt` isn't the item's `checkedAt` as taken at an earlier commit.
 
