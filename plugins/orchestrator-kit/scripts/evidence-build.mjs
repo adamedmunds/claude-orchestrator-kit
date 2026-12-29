@@ -855,7 +855,7 @@ export function planBuild({ draft, worktree, evidenceDir, acceptanceDir = null, 
   if (commit && typeof library?.commit === "string") {
     const sha = library.commit.slice(0, 7);
     if (!git(["merge-base", "--is-ancestor", library.commit, "HEAD"], worktree).ok)
-      problems.push(`the library ran at ${sha}, which isn't in this branch's history (another ticket's library?): the whole library has to run in this worktree (orchestrator-kit-reverify --whole-library)`);
+      problems.push(`the library ran at ${sha}, which isn't in this branch's history (another ticket's library?): ${appWords.library}`);
     else if (library.commit !== commit) {
       const n = Number(git(["rev-list", "--count", `${library.commit}..HEAD`], worktree).out);
       notes.push(`the library ran at ${sha}, ${n} commit${n === 1 ? "" : "s"} before HEAD`);
