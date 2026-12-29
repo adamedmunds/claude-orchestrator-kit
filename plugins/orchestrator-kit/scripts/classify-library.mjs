@@ -15,7 +15,10 @@
 // @flaky: `total`, `passed`, `failed`, and `ticketFailed` (failures of the
 // ticket's own cases, tagged @<KEY>: they show as checklist FAILs and aren't
 // re-run). `setAside` is how many cases are tagged @flaky; a case tagged
-// with the ticket's key is never set aside, @flaky or not.
+// with the ticket's key is never set aside, @flaky or not. A case that a
+// failing beforeAll, or an earlier failure in its serial group, kept from
+// running counts as failed, so it is re-run and sorted like any failure. A
+// case its spec skips counts only in `total`.
 //
 // The report must be from one run of the whole library: a run filtered with
 // --grep, a file or folder, --project, --shard, --last-failed and the like
@@ -97,12 +100,18 @@ export class NotWhole extends CouldNotRun {
 
 // --- reading a Playwright JSON report ----------------------------------------
 
+// Whether the run was stopped before this test ran, or while it was running.
+const cutShort = (t) => !t.results?.length || t.results.some((r) => r.status === "interrupted");
+
 // A test's outcome in a report: "passed", "failed" or "skipped". A test that
 // failed and then passed on a retry ("flaky" to Playwright) failed once, so
-// it counts as failed.
+// it counts as failed. So does one Playwright never reached because a
+// beforeAll, or an earlier test in its serial group, failed: Playwright gives
+// it a "skipped" result too, but only a test its spec skips is expected to be
+// skipped. One that was cut short has no outcome, so it stays "skipped".
 function outcome(t) {
   if (t?.status === "expected") return "passed";
-  if (t?.status === "skipped") return "skipped";
+  if (t?.status === "skipped" && (t.expectedStatus === "skipped" || cutShort(t))) return "skipped";
   return "failed";
 }
 
@@ -351,13 +360,15 @@ function samePath(a, b) {
   return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
-// The tests in a report that never ran, or were running when it was stopped,
-// by title. (A skipped test has a result that says so.)
+// The tests in a report that hadn't run, or were running, when the run was
+// stopped, by title. Not the ones with a "skipped" result: their spec skips
+// them, or a failure before them kept them from running (outcome() tells the
+// two apart, and counts the second as failed).
 function neverRan(report) {
   const titles = [];
   const walk = (suite) => {
     for (const spec of suite.specs ?? [])
-      if ((spec.tests ?? []).some((t) => !t.results?.length || t.results.some((r) => r.status === "interrupted"))) titles.push(spec.title);
+      if ((spec.tests ?? []).some(cutShort)) titles.push(spec.title);
     for (const child of suite.suites ?? []) walk(child);
   };
   for (const suite of report.suites) walk(suite);
