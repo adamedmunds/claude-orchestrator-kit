@@ -6,16 +6,24 @@
 //       --ticket <KEY> --branch-url <url> --base-url <url|none>
 //       [--base-commit <sha or ref>] [--runs 3] [--migration-slot] [--out <file>]
 //
-// The verifier runs the whole library first (`npm run acceptance` in the
-// ticket worktree, which writes acceptance/.results/report.json), and starts
-// the ticket's app and the base's app (the base from a base worktree, as the
-// repo's verification guide says). This command never starts or stops apps.
+// `orchestrator-kit-reverify --whole-library` runs the library and sorts it
+// with classifyLibrary below. On its own, this command sorts a run that is
+// there already (`npm run acceptance` in the ticket worktree writes
+// acceptance/.results/report.json), with the ticket's app and the base's app
+// running (the base from a base worktree, as the repo's verification guide
+// says). It never starts or stops apps.
 //
 // From the report it counts the run, leaving out cases already tagged
 // @flaky: `total`, `passed`, `failed`, and `ticketFailed` (failures of the
 // ticket's own cases, tagged @<KEY>: they show as checklist FAILs and aren't
 // re-run). `setAside` is how many cases are tagged @flaky; a case tagged
-// with the ticket's key is never set aside, @flaky or not.
+// with the ticket's key is never set aside, @flaky or not. A case its spec
+// skips counts only in `total`.
+//
+// A case that never ran, because a beforeAll or an earlier case of its serial
+// group failed, counts by its re-runs on the branch: passed when it passes
+// every one, skipped when its spec skips it, and otherwise failed, and sorted
+// like any failure. One of the ticket's own that never ran is a failure.
 //
 // The report must be from one run of the whole library: a run filtered with
 // --grep, a file or folder, --project, --shard, --last-failed and the like
@@ -39,10 +47,10 @@
 // or all of the ticket's own pass on the base too, the base can't be told
 // apart from the branch: it isn't compared against, and stderr says why.
 //
-// Every other failure is re-run --runs times against the ticket's app
-// (--branch-url) and --runs times against the base's app (--base-url), with
-// the specs from the ticket worktree both times: only ACCEPTANCE_BASE_URL
-// differs. Each case is picked by its file and line, and its result read back
+// Every other failure, and every case that never ran, is re-run --runs times
+// against the ticket's app (--branch-url); what still counts as failed, --runs
+// times against the base's app (--base-url) too, with the specs from the
+// ticket worktree both times: only ACCEPTANCE_BASE_URL differs. Each case is picked by its file and line, and its result read back
 // by its full title path, so two tests with the same name can't be mixed up.
 // The re-runs write to a temporary folder, never to acceptance/.results/, so
 // the main run's report and videos stay as they were.
@@ -97,13 +105,23 @@ export class NotWhole extends CouldNotRun {
 
 // --- reading a Playwright JSON report ----------------------------------------
 
-// A test's outcome in a report: "passed", "failed" or "skipped". A test that
-// failed and then passed on a retry ("flaky" to Playwright) failed once, so
-// it counts as failed.
+// Whether the run was stopped before this test ran, or while it was running.
+const cutShort = (t) => !t.results?.length || t.results.some((r) => r.status === "interrupted");
+
+// A test's outcome in a report:
+//   "passed"
+//   "failed"     also one that failed, then passed on a retry ("flaky" to
+//                Playwright): it failed once
+//   "skipped"    its spec skips it
+//   "unreached"  a beforeAll, or an earlier test of its serial group, failed,
+//                so it never ran. Playwright gives it a "skipped" result too,
+//                but only a test its spec skips is expected to be skipped
+//   "cut short"  the run was stopped first
 function outcome(t) {
   if (t?.status === "expected") return "passed";
-  if (t?.status === "skipped") return "skipped";
-  return "failed";
+  if (t?.status !== "skipped") return "failed";
+  if (t.expectedStatus === "skipped") return "skipped";
+  return cutShort(t) ? "cut short" : "unreached";
 }
 
 // Every test in a Playwright JSON report, one entry per test and project:
@@ -150,14 +168,17 @@ export function readCases(report) {
 }
 
 const hasTag = (c, tag) => c.tags.some((t) => t.toLowerCase() === tag.toLowerCase());
-const failedIn = (c) => c.runs.includes("failed");
+// Whether a case failed in a run, or never ran in it.
+const failedIn = (c) => c.runs.some((o) => o === "failed" || o === "unreached");
+const unreached = (c) => failedIn(c) && !c.runs.includes("failed");
 const passedIn = (c) => !failedIn(c) && c.runs.includes("passed");
 
-// The counts from the main run, the failures to re-run, and the cases that
-// check the base app is the base. Cases tagged @flaky before the run are
-// left out of the counts (setAside counts them), except the ticket's own: a
-// ticket can't set aside its own checks. The ticket's own failures are
-// counted, not re-run.
+// The counts from the main run, the cases to re-run, and the cases that check
+// the base app is the base. `failed` includes the cases that never ran: only
+// their re-runs say how they count (classifyLibrary). Cases tagged @flaky
+// before the run are left out of the counts (setAside counts them), except the
+// ticket's own: a ticket can't set aside its own checks. The ticket's own
+// failures are counted, not re-run.
 export function countRun(cases, ticket) {
   const isOwn = (c) => hasTag(c, `@${ticket}`);
   const counted = cases.filter((c) => isOwn(c) || !hasTag(c, "@flaky"));
@@ -263,12 +284,15 @@ export function locationFilter(c) {
 }
 
 // Runs `cases` `runs` times each against `url`, from the worktree's specs,
-// into a folder of its own under `scratch`. Returns Map(key -> { passed, runs }).
+// into a folder of its own under `scratch`. Returns Map(key -> { passed, runs }),
+// where `runs` leaves out the runs its spec skipped. A case its spec skipped
+// every time can't be judged, so this throws, unless `maySkip` says that is an
+// answer for that case: then its `runs` is 0.
 // `workers` is passed to Playwright when given; `exec` runs node with the
 // arguments given and returns { status, stdout, stderr, error } (or a promise
 // of it).
 const runNode = (args, options) => spawnSync(process.execPath, args, { ...options, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-export async function rerun({ worktree, cases, url, runs, scratch, side, cli = findPlaywright(worktree), workers = null, exec = runNode }) {
+export async function rerun({ worktree, cases, url, runs, scratch, side, maySkip = () => false, cli = findPlaywright(worktree), workers = null, exec = runNode }) {
   const out = path.join(scratch, side);
   fs.mkdirSync(out, { recursive: true });
   const reportFile = path.join(out, "report.json");
@@ -297,11 +321,14 @@ export async function rerun({ worktree, cases, url, runs, scratch, side, cli = f
   }
   const found = new Map(readCases(report).map((c) => [c.key, c]));
   const results = new Map();
-  const missing = [];
+  const missing = []; // no outcome at all
+  const skipped = [];
   for (const c of cases) {
-    const runsOf = (found.get(c.key)?.runs ?? []).filter((o) => o !== "skipped");
-    if (runsOf.length === 0) missing.push(`"${c.test}" (${c.file})`);
-    else results.set(c.key, { passed: runsOf.filter((o) => o === "passed").length, runs: runsOf.length });
+    const all = found.get(c.key)?.runs ?? [];
+    const ran = all.filter((o) => o !== "skipped" && o !== "cut short");
+    if (!ran.length && !all.includes("skipped")) missing.push(`"${c.test}" (${c.file})`);
+    else if (!ran.length && !maySkip(c)) skipped.push(`"${c.test}" (${c.file})`);
+    else results.set(c.key, { passed: ran.filter((o) => o === "passed").length, runs: ran.length });
   }
   if (missing.length) {
     const errors = (report.errors ?? []).map((e) => String(e?.message ?? e).split(/\r?\n/)[0]).filter(Boolean);
@@ -309,6 +336,8 @@ export async function rerun({ worktree, cases, url, runs, scratch, side, cli = f
       `couldn't re-run ${missing.join(", ")} against ${url}${errors.length ? `: ${errors.join("; ")}` : ""}\n${tail}`,
     );
   }
+  if (skipped.length)
+    throw new CouldNotRun(skipped.map((c) => `${c}: its spec skipped it every time it was re-run against ${url}, so it can't be judged`).join("; "));
   return results;
 }
 
@@ -351,13 +380,15 @@ function samePath(a, b) {
   return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
-// The tests in a report that never ran, or were running when it was stopped,
-// by title. (A skipped test has a result that says so.)
+// The tests in a report that hadn't run, or were running, when the run was
+// stopped, by title. Not the ones with a "skipped" result: their spec skips
+// them, or a failure before them kept them from running (outcome() tells the
+// two apart).
 function neverRan(report) {
   const titles = [];
   const walk = (suite) => {
     for (const spec of suite.specs ?? [])
-      if ((spec.tests ?? []).some((t) => !t.results?.length || t.results.some((r) => r.status === "interrupted"))) titles.push(spec.title);
+      if ((spec.tests ?? []).some(cutShort)) titles.push(spec.title);
     for (const child of suite.suites ?? []) walk(child);
   };
   for (const suite of report.suites) walk(suite);
@@ -438,9 +469,12 @@ export function sameApp(a, b) {
 }
 
 // The `library` section for a main run's report, re-running its outside
-// failures. Returns { library, ownFailed, toTag, compared, why } and throws
-// CouldNotRun. `why` says why the base wasn't compared against (null when it
-// was). `rerunner` and `probe` stand in for rerun() and answers() in tests.
+// failures and the cases that never ran. One of those that passes every re-run
+// on the branch is counted as passed, one its spec skips there as skipped, and
+// neither is listed. Returns { library, ownFailed, toTag, compared, why } and
+// throws CouldNotRun. `why` says why the base wasn't compared against (null
+// when it was). `rerunner` and `probe` stand in for rerun() and answers() in
+// tests.
 //
 // The report must be one run of the whole library (partialRun): a filtered
 // run would leave failures out. When it isn't, this throws NotWhole.
@@ -531,10 +565,20 @@ export async function classifyLibrary({ worktree, report, ticket, branchUrl, bas
             );
         }
       }
-      if (compare) library.baseCommit = base;
-      const branchRuns = await rerunner({ worktree, cases: counts.outside, url: branchUrl, runs, scratch, side: "branch", cli });
-      const baseRuns = compare ? await rerunner({ worktree, cases: counts.outside, url: baseUrl, runs, scratch, side: "base", cli }) : null;
-      for (const c of counts.outside) {
+      const branchRuns = await rerunner({ worktree, cases: counts.outside, url: branchUrl, runs, scratch, side: "branch", maySkip: unreached, cli });
+      const failures = counts.outside.filter((c) => {
+        const b = branchRuns.get(c.key);
+        if (!unreached(c) || b.passed < b.runs) return true;
+        library.failed--;
+        if (b.runs) library.passed++;
+        return false;
+      });
+      // Nothing may be left to compare, and re-running no cases would run the
+      // whole library.
+      const compared = compare && failures.length > 0;
+      if (compared) library.baseCommit = base;
+      const baseRuns = compared ? await rerunner({ worktree, cases: failures, url: baseUrl, runs, scratch, side: "base", cli }) : null;
+      for (const c of failures) {
         const b = branchRuns.get(c.key);
         const o = baseRuns ? baseRuns.get(c.key) : null;
         library[classifyCase(b, o)].push({ file: c.file, test: c.test, branch: b, base: o, fixTicket: null });

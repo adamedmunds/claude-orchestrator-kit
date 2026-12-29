@@ -11,7 +11,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { classifyCase, classifyLibrary, countRun, locationFilter, partialRun, readCases, sameApp } from "../plugins/orchestrator-kit/scripts/classify-library.mjs";
+import { classifyCase, classifyLibrary, countRun, locationFilter, partialRun, readCases, rerun, sameApp } from "../plugins/orchestrator-kit/scripts/classify-library.mjs";
 import { validateEvidence } from "../plugins/orchestrator-kit/scripts/evidence-format.mjs";
 import { commitAll, findPlaywright, fixture, fixtureRepo, git, kit, plugin, runScript, tempDir } from "./setup-helpers.mjs";
 
@@ -63,7 +63,12 @@ function report(specs, worktree = null) {
       file,
       line: 10 + i,
       column: 1,
-      tests: statuses.map((status) => ({ projectName: "chromium", status, results: [{ status: status === "expected" ? "passed" : "failed" }] })),
+      tests: statuses.map((status) => ({
+        projectName: "chromium",
+        expectedStatus: status === "skipped" ? "skipped" : "passed",
+        status,
+        results: [{ status: { expected: "passed", skipped: "skipped" }[status] ?? "failed" }],
+      })),
     });
   });
   // The kit's config in `worktree`, as Playwright records it.
@@ -118,6 +123,34 @@ describe("counting the main run", () => {
     assert.doesNotMatch("/repo/acceptance/xrefunds/a.spec.ts", new RegExp(file));
     assert.doesNotMatch("/repo/acceptance/refunds/aXspec.ts", new RegExp(file));
     assert.doesNotMatch("/repo/acceptance/refunds/a.spec.ts.bak", new RegExp(file));
+  });
+});
+
+describe("a case re-run several times", () => {
+  const tmp = tempDir("orch-kit-classify-rerun-");
+  after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+  const one = (statuses) => report([["a.spec.ts", [], "breaks", [], statuses]]);
+  const [breaks] = readCases(one(["unexpected"]));
+  // Re-runs "breaks" 3 times; `results` are what Playwright says of each, for
+  // a case it never got to.
+  const rerunWith = (side, results) => {
+    const rep = one(["skipped", "skipped", "skipped"]);
+    for (const t of rep.suites[0].specs[0].tests) Object.assign(t, { expectedStatus: "passed", results });
+    const exec = (args, { env }) => (fs.writeFileSync(env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify(rep)), { status: 1, stdout: "", stderr: "" });
+    return rerun({ worktree: tmp, cases: [breaks], url: "http://127.0.0.1:1", runs: 3, scratch: tmp, side, cli: "cli.js", exec });
+  };
+  test("a setup step failed before it each time: it failed each time", async () => {
+    assert.deepEqual([...(await rerunWith("setup", [{ status: "skipped" }])).values()], [r(0)]);
+  });
+  test("its spec skipped some of the re-runs: it is judged by the others", async () => {
+    const rep = one(["skipped", "unexpected", "expected"]);
+    const exec = (args, { env }) => (fs.writeFileSync(env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify(rep)), { status: 1, stdout: "", stderr: "" });
+    const res = await rerun({ worktree: tmp, cases: [breaks], url: "http://127.0.0.1:1", runs: 3, scratch: tmp, side: "some", cli: "cli.js", exec });
+    assert.deepEqual([...res.values()], [r(1, 2)]);
+  });
+  test("the re-run was stopped before it ran, or while it ran: it couldn't be re-run", async () => {
+    await assert.rejects(rerunWith("unstarted", []), /couldn't re-run "breaks"/);
+    await assert.rejects(rerunWith("interrupted", [{ status: "interrupted" }]), /couldn't re-run "breaks"/);
   });
 });
 
@@ -436,6 +469,12 @@ test("fails every other run", async ({ page }) => {
   if (claim() % 2 === 1) throw new Error("an odd run");
 });
 
+test.skip("skipped where it's declared", async () => {});
+
+test("skipped as it runs", async () => {
+  test.skip(true, "not here");
+});
+
 test("set aside earlier", { tag: "@flaky" }, async ({ page }) => {
   log("set aside earlier");
   await page.goto("/");
@@ -653,9 +692,9 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.equal(lib().commit, git(wt, "rev-parse", "HEAD"));
     assert.equal(lib().baseCommit, base);
   });
-  test("counts: the @flaky case left out and counted as set aside, the ticket's own failure counted", () => {
+  test("counts: the @flaky case left out and counted as set aside, the ticket's own failure counted, the two skipped cases only in total", () => {
     const l = lib();
-    assert.deepEqual([l.total, l.passed, l.failed, l.ticketFailed, l.setAside], [7, 3, 4, 1, 1]);
+    assert.deepEqual([l.total, l.passed, l.failed, l.ticketFailed, l.setAside], [9, 3, 4, 1, 1]);
   });
   test("a case the branch broke (passes on the base) is brokeIt", () =>
     assert.deepEqual(lib().brokeIt, [
@@ -759,5 +798,141 @@ describe("the command, run with Playwright on the sample app", { skip: pw.skip ?
     assert.match(slot.stderr, /Couldn't compare against main/);
     assert.match(slot.stderr, /Only the owner can mark one "not this ticket": the orchestrator shows them each failure and why it couldn't be compared, and records their answer/);
     assert.deepEqual(lines(logAt[4], logAt[5]).filter(([, u]) => u === baseApp.url), []);
+  });
+});
+
+// Cases that never ran in the main run, because something before them failed:
+// a beforeAll, or an earlier case of their serial group. Playwright really
+// writes these reports: what it says of a case it never reached, and of one
+// its spec skips, isn't guessed at here. No case opens a page, so it's quick.
+// SETUP and FIRST say when a file's beforeAll fails: "once" (the first time
+// it runs), "always", or "branch" (against the ticket's app only).
+const UNREACHED_LIBRARY = {
+  "helpers.ts": `import * as fs from "node:fs";
+import { request } from "@playwright/test";
+export const answer = async () => (await (await request.newContext()).get(process.env.ACCEPTANCE_BASE_URL!)).text();
+export async function setUp(name: "SETUP" | "FIRST") {
+  const when = process.env[name];
+  if (when === "always" || (when === "branch" && (await answer()) === "branch")) throw new Error("no test data");
+  if (when !== "once") return;
+  try {
+    fs.writeFileSync(process.env.ONCE!, "", { flag: "wx" });
+  } catch {
+    return;
+  }
+  throw new Error("no test data yet");
+}
+`,
+  "shared.spec.ts": `import { test, expect } from "@playwright/test";
+import { answer } from "./helpers";
+test("the app answers", async () => expect(await answer()).toMatch(/^(base|branch)$/));
+test("the ticket's change", { tag: "@SAMPLE-7" }, async () => expect(await answer()).toBe("branch"));
+`,
+  "payments.spec.ts": `import { test } from "@playwright/test";
+import { setUp } from "./helpers";
+test.beforeAll(() => setUp("SETUP"));
+test("opens the form", async () => {});
+test("pays by card", async () => {
+  test.skip(!process.env.CARD_KEY, "needs a key");
+});
+test("pays by voucher", async () => {});
+`,
+  "bank.spec.ts": `import { test } from "@playwright/test";
+import { setUp } from "./helpers";
+test.beforeAll(() => setUp("FIRST"));
+test("pays by bank", async () => {
+  test.skip(!process.env.BANK_KEY, "needs a key");
+});
+`,
+  "steps.spec.ts": `import { test } from "@playwright/test";
+test.describe.configure({ mode: "serial" });
+test("the ticket's step", { tag: "@SAMPLE-7" }, async () => {
+  if (process.env.STEP_BROKEN) throw new Error("no step");
+});
+test("the step after it", async () => {});
+`,
+};
+
+describe("cases that never ran because something before them failed, with Playwright", { skip: pw.skip ?? false }, () => {
+  const tmp = tempDir("orch-kit-classify-unreached-");
+  const wt = path.join(tmp, "wt");
+  const started = [];
+  const runs = {};
+  let branchApp, baseApp;
+
+  before(async () => {
+    fs.mkdirSync(wt);
+    fixtureRepo(wt, { commit: false });
+    fs.cpSync(path.join(plugin, "templates", "acceptance"), path.join(wt, "acceptance"), { recursive: true });
+    fs.mkdirSync(path.join(wt, "acceptance", "pay"));
+    for (const [name, text] of Object.entries(UNREACHED_LIBRARY)) fs.writeFileSync(path.join(wt, "acceptance", "pay", name), text);
+    fs.writeFileSync(path.join(wt, ".gitignore"), "node_modules\n");
+    commitAll(wt, "sample app and its acceptance library");
+    fs.symlinkSync(pw.nodeModules, path.join(wt, "node_modules"), "junction");
+    const says = (word) => ["-e", `require("node:http").createServer((q, s) => s.end("${word}")).listen(0, "127.0.0.1", function () { console.log("listening on http://127.0.0.1:" + this.address().port); })`];
+    [branchApp, baseApp] = await Promise.all([startApp(tmp, started, says("branch")), startApp(tmp, started, says("base"))]);
+
+    // One run of the whole library with `env`, then its failures sorted.
+    const { NODE_TEST_CONTEXT, ...rest } = process.env;
+    const compared = ["--base-url", baseApp.url, "--base-commit", "main"];
+    const library = (name, env, against = compared) => {
+      const report = path.join(tmp, `${name}.json`);
+      const all = { CARD_KEY: "", BANK_KEY: "", ONCE: path.join(tmp, `${name}.once`), ...env };
+      const main = spawnSync(process.execPath, [pw.cli, "test", "--config", "acceptance/playwright.config.ts", "--output", path.join(tmp, `${name}-output`)], {
+        cwd: wt,
+        encoding: "utf8",
+        env: { ...rest, ...all, ACCEPTANCE_BASE_URL: branchApp.url, PLAYWRIGHT_JSON_OUTPUT_FILE: report },
+      });
+      assert.equal(main.status, 1, main.stdout + main.stderr);
+      runs[name] = runScript("classify-library.mjs", ["--worktree", wt, "--report", report, "--ticket", "SAMPLE-7", "--branch-url", branchApp.url, ...against], wt, all);
+    };
+    library("once", { SETUP: "once" });
+    library("onceNoBase", { SETUP: "once" }, ["--base-url", "none"]);
+    library("always", { SETUP: "always" });
+    library("step", { STEP_BROKEN: "1" });
+    library("stepNoBase", { STEP_BROKEN: "1" }, ["--base-url", "none"]);
+    library("stepSlot", { STEP_BROKEN: "1" }, [...compared, "--migration-slot"]);
+    library("failedThenSkipped", { FIRST: "once" });
+    library("skippedOnBase", { FIRST: "branch" });
+  });
+  after(async () => {
+    await Promise.all(started.map(stopChild));
+    unlinkJunction(path.join(wt, "node_modules"));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  // The counts, the three lists by title, and whether it was compared.
+  const sorted = (name) => {
+    const { status, stdout, stderr } = runs[name];
+    assert.equal(status, 0, stderr);
+    const l = JSON.parse(stdout);
+    assert.deepEqual(validLibrary(l), []);
+    const { total, passed, failed, ticketFailed } = l;
+    const lists = Object.fromEntries(["brokeIt", "alreadyBroken", "unreliable"].map((k) => [k, l[k].map((c) => c.test)]));
+    assert.equal(failed, ticketFailed + Object.values(lists).flat().length, "failed isn't what was sorted");
+    return { total, passed, failed, ticketFailed, ...lists };
+  };
+  // The library has 8 cases, and "pays by bank" always skips itself.
+  const none = { brokeIt: [], alreadyBroken: [], unreliable: [] };
+
+  test("the setup step fails once: the case after it that passes every re-run counts as passed, and the one that skips itself as skipped", () =>
+    assert.deepEqual(sorted("once"), { total: 8, passed: 5, failed: 1, ticketFailed: 0, ...none, unreliable: ["opens the form"] }));
+  test("...and with no base to compare with", () =>
+    assert.deepEqual(sorted("onceNoBase"), { total: 8, passed: 5, failed: 1, ticketFailed: 0, ...none, brokeIt: ["opens the form"] }));
+  test("the setup step always fails, on the base too: every case behind it was already broken, the one that would skip itself included", () =>
+    assert.deepEqual(sorted("always"), { total: 8, passed: 4, failed: 3, ticketFailed: 0, ...none, alreadyBroken: ["opens the form", "pays by card", "pays by voucher"] }));
+  test("the ticket's own case fails in a serial group: another ticket's case after it, which passes every re-run, counts as passed", () => {
+    for (const name of ["step", "stepNoBase", "stepSlot"]) assert.deepEqual(sorted(name), { total: 8, passed: 5, failed: 1, ticketFailed: 1, ...none }, name);
+    assert.doesNotMatch(runs.step.stderr, /the step after it/);
+  });
+  test("a case that failed in the main run and skips itself when re-run can't be judged: refused, saying its spec skipped it", () => {
+    const { status, stdout, stderr } = runs.failedThenSkipped;
+    assert.deepEqual([status, stdout], [1, ""], stderr);
+    assert.ok(stderr.includes(`"pays by bank" (acceptance/pay/bank.spec.ts): its spec skipped it every time it was re-run against ${branchApp.url}`), stderr);
+  });
+  test("so can't one that fails on the branch and skips itself on the base", () => {
+    const { status, stdout, stderr } = runs.skippedOnBase;
+    assert.deepEqual([status, stdout], [1, ""], stderr);
+    assert.ok(stderr.includes(`"pays by bank" (acceptance/pay/bank.spec.ts): its spec skipped it every time it was re-run against ${baseApp.url}`), stderr);
   });
 });

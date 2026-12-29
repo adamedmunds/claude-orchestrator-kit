@@ -705,7 +705,7 @@ describe("the whole library, run at HEAD", () => {
   });
 
   test("a library run at HEAD that began before the app started: refused", () =>
-    refused(runs, "staleLibrary", /the whole library ran at HEAD from .*, before the app at .* started at .*: it ran against an app that has been restarted or replaced since: the whole library has to run again \(orchestrator-kit-reverify --whole-library\)/));
+    refused(runs, "staleLibrary", /the whole library ran at HEAD from .*, before the app at .* started at .*: it ran against an app that has been restarted or replaced since: build without --library, then the whole library has to run again \(orchestrator-kit-reverify --whole-library\)/));
   test("a library run at HEAD after the app started: it builds", () => built(runs.freshLibrary));
   test("--app-url none with a library run at HEAD: refused (it ran against an app)", () =>
     refused(runs, "noneLibrary", /--app-url none is only for a build with no app checks, but the whole library ran at HEAD/));

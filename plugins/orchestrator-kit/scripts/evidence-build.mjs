@@ -697,10 +697,10 @@ function appProblems({ appUrl, serviceUrl, words, worktree, commit, dirty, ran, 
   // The whole library run at HEAD must have started after the apps did too.
   if (libraryAtHead) {
     const t = typeof library.ranAt === "string" ? Date.parse(library.ranAt) : NaN;
-    if (Number.isNaN(t)) problems.push("the library section doesn't say when the library ran (ranAt): classify the run again with the kit's classify-library");
+    if (Number.isNaN(t)) problems.push(`the library section doesn't say when the library ran (ranAt): ${words.library}`);
     else if (t <= latestStart(last.app.started))
       problems.push(
-        `the whole library ran at HEAD from ${library.ranAt}, before ${describe(last)}: it ran against an app that has been restarted or replaced since: the whole library has to run again (orchestrator-kit-reverify --whole-library)`,
+        `the whole library ran at HEAD from ${library.ranAt}, before ${describe(last)}: it ran against an app that has been restarted or replaced since: ${words.library}`,
       );
   }
 }

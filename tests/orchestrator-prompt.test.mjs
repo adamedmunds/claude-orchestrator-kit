@@ -220,6 +220,8 @@ describe("the orchestrator's flow: what it must do", () => {
       assert.equal(line.replace(flags, "").trim(), "", `not in single quotes: ${line}`);
       return [...line.matchAll(flags)].flatMap(([, flag, value]) => (value ? [flag, urls[flag] ?? value.slice(1, -1)] : [flag]));
     };
+    // Only the run before a PR is of the whole library.
+    assert.match(section(orch, "Re-verifying"), /For the run in step 10a, add `--whole-library`; otherwise the library section carries over/);
     const first = [...argv(command.replace("orchestrator-kit-reverify ", "")), "--whole-library"];
     const parsed = (args) => {
       const { opts, error } = parseArgs(args);
@@ -232,11 +234,17 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.deepEqual([again.useLastRun, again.baseUrl, again.baseCommit], [true, urls["--base-url"], "<its commit>"]);
   });
   test("the verifier gets the library's failures only, and never runs the whole library", () => {
-    assert.match(steps[10], /\*\*Send the verifier only for failures, and with just those\*\* \(step 7\): an unreliable case to tag `@flaky`; .*needs a fix ticket, unless the draft's `followUps` has one for it already; or one of the ticket's own cases that is itself wrong/);
+    assert.match(steps[10], /\*\*Send the verifier only for failures, and with just those\*\* \(step 7\): an unreliable case to tag `@flaky`; .*needs a fix ticket, unless the draft's `followUps` has one for it already; a case outside the ticket's own that this ticket makes out of date on purpose [^;]*; or one of the ticket's own cases that is itself wrong/);
     assert.match(steps[7], /for failures from the whole library \(step 10a\), only those cases/);
     const evidence = section(verifier, "Evidence");
     assert.match(evidence, /\*\*When the orchestrator sends you library failures\*\*, deal with those cases and nothing else\. Don't run the whole library/);
     assert.match(evidence, /\*\*Unreliable:\*\* tag the case `@flaky`/);
+    assert.match(evidence, /\*\*Made out of date on purpose\*\* [^\n]*update it to the new behaviour/);
+    // A change to a case on the base is flagged, and holds the PR back until
+    // the draft has its reason.
+    assert.match(evidence, /After tagging a case, or changing one that is already on the base, run the changed-cases check again and give each change it flags a reason in the draft's `reasons`/);
+    // A re-verify looks for the ticket's cases by the titles in the last build.
+    assert.match(evidence, /Build the evidence only if you changed a checklist item in the draft or a case's title/);
     // Its own builds keep the library's results.
     assert.match(evidence, /orchestrator-kit-evidence build [^`]*--library '<evidence folder>\/library\.json'/);
     // What the old way needed is gone: a run of the library with no filter, and its sort.
