@@ -32,8 +32,9 @@
 //      "## Summary", a line each;
 //   6. the release notes become a pointer to the proof page;
 //   7. the changes to agreed behaviour become one line for each file, with
-//      how many there are and at most 3 of their reasons, plus a line saying
-//      the full list is on the page. A file's only change keeps its own line.
+//      how many there are, how many of them removed something, and at most 3
+//      of their reasons (those of the removals first), plus a line saying the
+//      full list is on the page. A file's only change keeps its own line.
 // Never dropped or folded: a failing check, a check waiting for or confirmed
 // by the owner, a passing check with evidence from an earlier commit, a
 // change to agreed behaviour with no reason given, "not reviewed yet", the
@@ -156,6 +157,24 @@ function flaggedLine(f) {
   return `> - ${changeWords(f.change)} in ${where}.${was}${now}${reason}`;
 }
 
+// The changes that removed something, by kind, the most serious first, in the
+// words of CHANGE_WORDS. An assertion that went is an "assertion-changed" with
+// nothing new.
+const REMOVALS = [
+  { word: "removed check", is: (f) => f.change === "case-removed" },
+  { word: "removed step", is: (f) => f.change === "step-removed" },
+  { word: "removed expectation", is: (f) => f.change === "assertion-changed" && f.new === null },
+];
+
+// ", 2 of them removed checks and 1 a removed step", or "" with no removals.
+function removedWords(changes) {
+  const parts = REMOVALS.map(({ word, is }) => ({ word, n: changes.filter(is).length }))
+    .filter(({ n }) => n)
+    .map(({ word, n }, i) => `${n}${i ? "" : " of them"} ${n === 1 ? `a ${word}` : `${word}s`}`);
+  if (!parts.length) return "";
+  return `, ${[parts.slice(0, -1).join(", "), parts.at(-1)].filter(Boolean).join(" and ")}`;
+}
+
 // The flagged changes grouped by file: a line for each change with no reason,
 // then one for the rest of the file's. `where` says where the full list is.
 function flaggedByFile(flagged, where) {
@@ -170,10 +189,11 @@ function flaggedByFile(flagged, where) {
       continue;
     }
     grouped = true;
-    const reasons = [...new Set(rest.map((f) => oneLine(f.reason).replace(/\.$/, "")))];
+    const removalsFirst = [...REMOVALS.flatMap(({ is }) => rest.filter(is)), ...rest];
+    const reasons = [...new Set(removalsFirst.map((f) => oneLine(f.reason).replace(/\.$/, "")))];
     const why = reasons.slice(0, 3).map(mdText);
     if (reasons.length > 3) why.push(`and ${plural(reasons.length - 3, "more reason")}`);
-    lines.push(`> - ${rest.length}${rest.length < changes.length ? " other" : ""} changes in ${inlineCode(file)}. Why: ${why.join("; ")}.`);
+    lines.push(`> - ${rest.length}${rest.length < changes.length ? " other" : ""} changes in ${inlineCode(file)}${removedWords(rest)}. Why: ${why.join("; ")}.`);
   }
   return grouped ? [...lines, `> - The full list, with the old and new text of each change, is on the proof page: ${where}`] : lines;
 }
