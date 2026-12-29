@@ -9,7 +9,11 @@
 //       [--service-url <url> ...]
 //       (--runner node-test | --command '<template>')
 //       [--library <library.json>] [--decisions <decisions.tsv>]
-//       [--pr <number>] [--page-url <url>] [--query-timeout <seconds>]
+//       [--pr <number>] [--page-url <url>] [--query-timeout <seconds>] [--workers <n>]
+//       [--whole-library [--use-last-run] [--base-url <url | none>] [--base-commit <ref>] [--migration-slot]]
+//
+// --whole-library runs the whole acceptance library ("The whole library",
+// below) in place of the ticket's own cases. The rest is the same.
 //
 // It refuses (exit 1, nothing run, nothing written) when:
 //   - the worktree has uncommitted changes, or isn't on the evidence's branch;
@@ -52,7 +56,9 @@
 //   - the ticket's own acceptance cases: every test tagged @<ticket>, through
 //     the library's own config (acceptance/playwright.config.ts) against
 //     --app-url, as the verifier re-runs them, so the kit's helper records the
-//     commit; their results replace acceptance/.results/ as any run does;
+//     commit; their results replace acceptance/.results/ as any run does.
+//     --workers goes to Playwright. With --whole-library, the whole library
+//     instead;
 //   - the test files of the items' `test` entries, with --runner or
 //     --command (the same as prove-tests takes), one file at a time;
 //   - every `query` entry of a PASS or FAIL item (never an owner item's): its
@@ -103,20 +109,53 @@
 // gives a newer run (which must be this branch's: at HEAD or a commit it
 // builds on); stderr says how many commits back it ran.
 //
+// The whole library (--whole-library, for the run before a PR). The library
+// runs with no filter against the first --app-url, for at most 2 hours, and
+// the ticket's own results come from that run. classifyLibrary
+// (classify-library.mjs) sorts the failures outside the ticket's own cases,
+// and the sorted run becomes the evidence's library section:
+//   - none failed: no base app is needed, whether or not one was given;
+//   - some failed, and --base-url, --base-url none or --migration-slot says
+//     what to compare against (as classify-library takes them): each is
+//     re-run on both apps and sorted;
+//   - some failed, and none of those was given: exit 3 with nothing written.
+//     stdout names each failed case and says what to run next: the same
+//     command with --use-last-run and the base app.
+// --use-last-run takes the run already in acceptance/.results/ and doesn't
+// run the library again. Whichever run it is, it's refused when it:
+//   - isn't one finished run of the whole library as committed (what
+//     classifyLibrary refuses);
+//   - has a result, of any ticket's case, stamped with a commit that isn't
+//     HEAD or with uncommitted changes. classifyLibrary stamps the section
+//     with HEAD, so this is what keeps a run made at an older commit out;
+//   - started before the apps did, or doesn't say when it started. The apps
+//     must have started after HEAD last moved, so this keeps an older
+//     commit's run out too when no result names its commit;
+//   - ran against another app than --app-url;
+//   - has results a later, unfinished run wrote.
+// The sorted section, as the sort gave it, is also written to library.json in
+// the evidence folder, by the same final write as evidence.json. It works for
+// a ticket with no acceptance cases of its own; a repo with no library
+// ("acceptance": false) is refused.
+//
 // stdout ends with a short summary: what moved to the new commit, what
 // failed, what needs the verifier, what needs the owner, and whether the
-// evidence is ready for a PR at HEAD (`orchestrator-kit-evidence ready`).
+// evidence is ready for a PR at HEAD (`orchestrator-kit-evidence ready`). With
+// --whole-library it also has the library's counts, the ticket's own cases
+// that failed, each failure outside them and what the sort found, the cases
+// to tag @flaky and the cases that need a fix ticket.
 //
 // Exit codes: 0 the evidence was rebuilt (whatever the statuses), 1 it
-// couldn't be (nothing written), 2 usage.
+// couldn't be (nothing written), 2 usage, 3 --whole-library found failures to
+// compare with the base and was given no base (nothing written).
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { needsLibraryAt } from "../hooks/config.mjs";
-import { checkApp, REVERIFY_WORDS } from "./app-check.mjs";
-import { answers, CONFIG, CouldNotRun, findPlaywright } from "./classify-library.mjs";
+import { checkApp, latestStart, REVERIFY_WORDS } from "./app-check.mjs";
+import { answers, classifyLibrary, CONFIG, CouldNotRun, findPlaywright, NotWhole, partialRun, rerun, sameApp } from "./classify-library.mjs";
 import { checkDraft, checkSource, EVIDENCE_FILE, findResults, idKey, IMAGE_EXTS, planBuild, stepItemId, writeBuild } from "./evidence-build.mjs";
 import { KINDS, meetsExpect, needsVerifier, prReadiness, readEvidence, validateEvidence } from "./evidence-format.mjs";
 import { excerptOf, readReport, ReportError, resultsForFile } from "./test-report.mjs";
@@ -126,11 +165,17 @@ export const USAGE = `Usage: orchestrator-kit-reverify --worktree <dir> --eviden
            [--service-url <a shared local stack service's URL> ...]
            (--runner node-test | --command '<template with {file} and {report}>')
            [--library <library.json>] [--decisions <decisions.tsv>] [--pr <number>] [--page-url <url>]
-           [--query-timeout <seconds>]`;
+           [--query-timeout <seconds>] [--workers <n>]
+       The whole acceptance library, in place of the ticket's own cases (the run before a PR):
+           --whole-library [--use-last-run] [--base-url <the base app's URL, or none>] [--base-commit <sha or ref>] [--migration-slot]
+           Exit 3: a case outside the ticket's own failed, and nothing says what to compare it with. Nothing is
+           written; start the base app, then run the same command again with --use-last-run, --base-url and --base-commit.`;
 export const DRAFT_FILE = "draft.json";
+export const LIBRARY_FILE = "library.json";
 const QUERY_TIMEOUT_S = 60;
 const TEST_TIMEOUT_MS = 20 * 60 * 1000;
 const ACCEPTANCE_TIMEOUT_MS = 30 * 60 * 1000;
+const LIBRARY_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const RESULTS_DIR = "acceptance/.results";
 
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -567,35 +612,73 @@ async function runTestFile(dir, rel, report, opts) {
 // (@ABC-1 isn't @ABC-12).
 export const tagPattern = (ticket) => `@${ticket.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`;
 
-// Runs the ticket's acceptance cases at HEAD against `url`, through the
-// library's config: { results, errors, exit } or throws CouldNotRun.
-async function runAcceptance({ worktree, ticket, url, cli }) {
-  const report = path.join(worktree, ...RESULTS_DIR.split("/"), "report.json");
-  const started = Date.now();
-  const r = await runTree(process.execPath, [cli, "test", "--config", CONFIG, "--grep", tagPattern(ticket)], {
-    cwd: worktree,
-    env: { ...childEnv, ACCEPTANCE_BASE_URL: url },
-    timeoutMs: ACCEPTANCE_TIMEOUT_MS,
-  });
-  if (r.timedOut) throw new CouldNotRun(`the ticket's acceptance cases took over ${ACCEPTANCE_TIMEOUT_MS / 60000} minutes, so they were stopped\n${tail(r)}`);
-  if (r.error) throw new CouldNotRun(`running the ticket's acceptance cases failed: ${r.error.message}\n${tail(r)}`);
-  let rep;
-  try {
-    if (fs.statSync(report).mtimeMs < started - 2000) throw new Error("old");
-    rep = JSON.parse(fs.readFileSync(report, "utf8"));
-  } catch {
-    throw new CouldNotRun(`Playwright didn't write a report running the ticket's acceptance cases (exit ${r.status}):\n${tail(r)}`);
-  }
-  const errors = (rep.errors ?? []).map((e) => firstLine(e?.message ?? e)).filter(Boolean);
+// The run in acceptance/.results/: { report, reportMs (when it was written),
+// all: [{ result, writtenMs }] (every test's results file), results (the
+// ticket's own acceptance-results.json contents), errors }. Throws when
+// there's no report to read.
+function readRun(worktree, ticket) {
   const dir = path.join(worktree, ...RESULTS_DIR.split("/"));
-  const results = [];
-  for (const file of fs.existsSync(dir) ? findResults(dir) : []) {
+  const reportFile = path.join(dir, "report.json");
+  const report = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+  const all = [];
+  for (const file of findResults(dir)) {
     try {
-      const res = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (isObj(res) && Array.isArray(res.titlePath) && Array.isArray(res.steps) && isTicketsResult(res, ticket)) results.push(res);
+      const result = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (isObj(result) && Array.isArray(result.titlePath) && Array.isArray(result.steps)) all.push({ result, writtenMs: fs.statSync(file).mtimeMs });
     } catch {}
   }
-  return { results, errors, exit: r.status };
+  return {
+    report,
+    reportMs: fs.statSync(reportFile).mtimeMs,
+    all,
+    results: all.map((a) => a.result).filter((r) => isTicketsResult(r, ticket)),
+    errors: (report?.errors ?? []).map((e) => firstLine(e?.message ?? e)).filter(Boolean),
+  };
+}
+
+// Runs the ticket's acceptance cases (or, with `whole`, the whole library) at
+// HEAD against `url`, through the library's config: readRun's answer and
+// `exit`, or throws CouldNotRun.
+async function runAcceptance({ worktree, ticket, url, cli, whole = false, workers = null }) {
+  const [what, were, timeoutMs] = whole ? ["the whole library", "it was", LIBRARY_TIMEOUT_MS] : ["the ticket's acceptance cases", "they were", ACCEPTANCE_TIMEOUT_MS];
+  const started = Date.now();
+  const r = await runTree(
+    process.execPath,
+    [cli, "test", "--config", CONFIG, ...(whole ? [] : ["--grep", tagPattern(ticket)]), ...(workers ? [`--workers=${workers}`] : [])],
+    { cwd: worktree, env: { ...childEnv, ACCEPTANCE_BASE_URL: url }, timeoutMs },
+  );
+  if (r.timedOut) throw new CouldNotRun(`${what} took over ${timeoutMs / 60000} minutes, so ${were} stopped\n${tail(r)}`);
+  if (r.error) throw new CouldNotRun(`running ${what} failed: ${r.error.message}\n${tail(r)}`);
+  try {
+    const run = readRun(worktree, ticket);
+    if (run.reportMs < started - 2000) throw new Error("old");
+    return { ...run, exit: r.status };
+  } catch {
+    throw new CouldNotRun(`Playwright didn't write a report running ${what} (exit ${r.status}):\n${tail(r)}`);
+  }
+}
+
+// Why a whole-library run (readRun's) can't stand for the library at `sha`
+// against the app at `url`, or null. `appsStarted` is the latest moment the
+// ticket's apps may have started (ms). classifyLibrary checks the rest: that
+// the run is the whole library as committed.
+export function runProblem(run, { sha, url, appsStarted }) {
+  const partial = partialRun(run.report);
+  if (partial.length) return `it isn't a run of the whole library (${partial.join("; ")})`;
+  const other = run.all.find(({ result: r }) => typeof r.commit === "string" && r.commit !== sha);
+  if (other) return `it ran at ${short(other.result.commit)}, not at HEAD (${short(sha)})`;
+  const dirty = run.all.find(({ result: r }) => r.dirty === true);
+  if (dirty) return `it ran with uncommitted changes ("${dirty.result.title}" says so)`;
+  // A run empties the folder when it starts and writes its report when it
+  // ends, so a result newer than the report is another run's.
+  if (run.all.some((a) => a.writtenMs > run.reportMs)) return "a later run started and didn't finish, so the results there aren't all from one run";
+  const startTime = run.report.stats?.startTime;
+  const t = Date.parse(startTime);
+  if (Number.isNaN(t)) return "its report doesn't say when it started";
+  if (t <= appsStarted) return `it started at ${startTime}, before the ticket's app did (${new Date(appsStarted).toISOString()}), so the app has been started or restarted since`;
+  const urls = [...new Set(run.all.map(({ result: r }) => r.app?.baseURL).filter((u) => typeof u === "string"))];
+  if (urls.length && !urls.some((u) => sameApp(u, url))) return `it ran against ${urls.join(", ")}, not ${url}`;
+  return null;
 }
 
 // Runs a kit script and returns { status, stdout, stderr }.
@@ -616,9 +699,17 @@ export function parseArgs(argv) {
     "--pr": "pr",
     "--page-url": "pageUrl",
     "--query-timeout": "queryTimeout",
+    "--workers": "workers",
+    "--base-url": "baseUrl",
+    "--base-commit": "baseCommit",
   };
-  const opts = { appUrls: [], serviceUrls: [] };
+  const switches = { "--whole-library": "wholeLibrary", "--use-last-run": "useLastRun", "--migration-slot": "migrationSlot" };
+  const opts = { appUrls: [], serviceUrls: [], wholeLibrary: false, useLastRun: false, migrationSlot: false };
   for (let i = 0; i < argv.length; i++) {
+    if (Object.hasOwn(switches, argv[i])) {
+      opts[switches[argv[i]]] = true;
+      continue;
+    }
     const k = argv[i] === "--service-url" ? "serviceUrl" : valued[argv[i]];
     if (!k) return { error: `Unknown argument "${argv[i]}".` };
     // --app-url and --service-url may be given more than once: one for each
@@ -665,6 +756,27 @@ export function parseArgs(argv) {
     if (!/^[1-9]\d*$/.test(opts.queryTimeout) || Number(opts.queryTimeout) > 3600) return { error: `--query-timeout must be a whole number of seconds from 1 to 3600, not "${opts.queryTimeout}".` };
     opts.queryTimeout = Number(opts.queryTimeout);
   } else opts.queryTimeout = QUERY_TIMEOUT_S;
+  if (opts.workers !== undefined) {
+    if (!/^[1-9]\d*$/.test(opts.workers)) return { error: `--workers must be a whole number, 1 or more, not "${opts.workers}".` };
+    opts.workers = Number(opts.workers);
+  }
+  if (!opts.wholeLibrary) {
+    for (const [flag, k] of [["--use-last-run", "useLastRun"], ["--base-url", "baseUrl"], ["--base-commit", "baseCommit"], ["--migration-slot", "migrationSlot"]])
+      if (opts[k]) return { error: `${flag} is only for --whole-library.` };
+    return { opts };
+  }
+  if (opts.library) return { error: "--library can't be given with --whole-library, which makes the library section itself." };
+  if (opts.appUrl === "none") return { error: "--whole-library needs the ticket's app: give its URL with --app-url, not none." };
+  // Whether anything says what to compare failures with, and with what (null: nothing).
+  opts.baseGiven = opts.baseUrl !== undefined || opts.migrationSlot;
+  if (opts.baseUrl === undefined && opts.baseCommit && !opts.migrationSlot) return { error: "--base-commit is the commit the base app runs: give the app too, with --base-url." };
+  if (opts.baseUrl === undefined || opts.baseUrl === "none") opts.baseUrl = null;
+  else {
+    if (!isUrl(opts.baseUrl, ["http:", "https:"])) return { error: `--base-url must be an http(s) URL or none, not "${opts.baseUrl}".` };
+    if (!opts.migrationSlot && !opts.baseCommit) return { error: "--base-commit is required with --base-url (the commit the base app runs)." };
+    const same = opts.appUrls.find((u) => sameApp(u, opts.baseUrl));
+    if (same) return { error: `--base-url is the same app as --app-url ${same}: the base app runs from a base worktree, on its own port.` };
+  }
   return { opts };
 }
 
@@ -676,6 +788,8 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   const file = path.join(evidenceDir, EVIDENCE_FILE);
 
   // --- refusals, before anything runs ---
+  if (opts.wholeLibrary && !needsLibraryAt(evidenceDir))
+    throw new Refused('this repo has no acceptance library ("acceptance": false in .claude/orchestrator-kit.json), so there is nothing for --whole-library to run: run this again without it');
   const { data: old, errors } = readEvidence(file);
   if (!old) throw new Refused(`there's no evidence to re-verify: ${errors[0]}`);
   if (errors.length) throw new Refused(`${file} isn't a valid evidence file (${errors.join("; ")}): the verifier rebuilds it first`);
@@ -710,6 +824,7 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   const sha = head.out;
   const baseRef = [`origin/${old.base}`, old.base].find((ref) => git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], worktree).ok);
   if (!baseRef) throw new Refused(`neither origin/${old.base} nor ${old.base} is a branch git knows in ${worktree}`);
+  if (opts.baseCommit && !git(["rev-parse", "--verify", "--quiet", `${opts.baseCommit}^{commit}`], worktree).ok) throw new Refused(`--base-commit ${opts.baseCommit} isn't a commit in ${worktree}`);
 
   // The app: on this machine, started after the latest commit, and answering.
   const appUrls = opts.appUrls ?? [opts.appUrl];
@@ -717,9 +832,11 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   if (appUrls.includes("none") && hasAcceptance)
     throw new Refused("--app-url none is only for a ticket with no app checks, but its evidence has acceptance results: start the ticket's app (as the verification guide says) and pass its URL with --app-url");
   const running = appUrls.filter((u) => u !== "none");
+  let appsStarted = 0;
   for (const url of running) {
-    const { problem: stale } = checkApp(url, worktree, REVERIFY_WORDS);
+    const { problem: stale, app } = checkApp(url, worktree, REVERIFY_WORDS);
     if (stale) throw new Refused(stale);
+    appsStarted = Math.max(appsStarted, latestStart(app.started));
   }
   for (const url of running)
     if (!(await answers(url))) throw new Refused(`nothing answers at ${url}: start the ticket's app (as the verification guide says), then run this again`);
@@ -733,11 +850,11 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   const testFiles = [...new Set(judged.flatMap((i) => (i.evidence ?? []).filter((e) => isObj(e) && e.type === "test").map((e) => e.file)))];
 
   let cli = null;
-  if (hasAcceptance) {
+  if (hasAcceptance || opts.wholeLibrary) {
     try {
       cli = findPlaywright(worktree);
     } catch (e) {
-      if (e instanceof CouldNotRun) throw new Refused(`the ticket's acceptance cases can't be re-run: ${e.message}`);
+      if (e instanceof CouldNotRun) throw new Refused(`${opts.wholeLibrary ? "the library can't be run" : "the ticket's acceptance cases can't be re-run"}: ${e.message}`);
       throw e;
     }
   }
@@ -748,21 +865,84 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
   // --- the re-runs ---
   say(`Re-verifying ${old.ticket} at ${short(sha)} (the evidence was at ${short(old.commit)}), against ${baseRef}.`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "orch-kit-reverify-"));
+  let libraryRan = false; // a whole run that --use-last-run could take
   try {
     let run = null;
-    if (hasAcceptance) {
-      say(`Running the ticket's acceptance cases (tagged @${old.ticket}) against ${opts.appUrl}...`);
+    let sorted = null;
+    // Why the whole run can't be used, and what to do about it.
+    const unusable = (reason) =>
+      new Refused(
+        opts.useLastRun
+          ? `the last run in ${path.join(worktree, ...RESULTS_DIR.split("/"))} can't be used: ${reason}. The library has to run again: run this again without --use-last-run`
+          : `the library's run can't be used: ${reason}`,
+      );
+    if (opts.useLastRun) {
+      say("Using the library's last run.");
       try {
-        run = await runAcceptance({ worktree, ticket: old.ticket, url: opts.appUrl, cli });
+        run = readRun(worktree, old.ticket);
+      } catch (e) {
+        throw unusable(`there's no report to read (${e.code ?? e.message})`);
+      }
+    } else if (hasAcceptance || opts.wholeLibrary) {
+      // A run must start in a later moment than the apps may have.
+      await new Promise((r) => setTimeout(r, Math.max(0, appsStarted + 1 - Date.now())));
+      say(
+        opts.wholeLibrary
+          ? `Running the whole library against ${opts.appUrl} (at most ${LIBRARY_TIMEOUT_MS / 3600000} hours)...`
+          : `Running the ticket's acceptance cases (tagged @${old.ticket}) against ${opts.appUrl}...`,
+      );
+      try {
+        run = await runAcceptance({ worktree, ticket: old.ticket, url: opts.appUrl, cli, whole: opts.wholeLibrary, workers: opts.workers });
       } catch (e) {
         if (e instanceof CouldNotRun) throw new Refused(e.message);
         throw e;
       }
-      // None ran at all: Playwright, the browser or the specs are broken, not
-      // the items.
-      if (!run.results.length)
-        throw new Refused(`none of the ticket's acceptance cases ran (Playwright exit ${run.exit}${run.errors.length ? `: ${run.errors.join("; ")}` : ""}): fix that, then run this again`);
-      say(`  ${plural(run.results.length, "test")} ran.`);
+    }
+    if (opts.wholeLibrary) {
+      const problem = runProblem(run, { sha, url: opts.appUrl, appsStarted });
+      if (problem) throw unusable(problem);
+    }
+    // None ran at all: Playwright, the browser or the specs are broken, not
+    // the items.
+    if (hasAcceptance && !run.results.length) {
+      const why = run.errors.length ? `: ${run.errors.join("; ")}` : "";
+      if (opts.useLastRun) throw unusable(`none of the ticket's acceptance cases are in it${why}`);
+      throw new Refused(`none of the ticket's acceptance cases ran (Playwright exit ${run.exit}${why}): fix that, then run this again`);
+    }
+    if (run && !opts.wholeLibrary) say(`  ${plural(run.results.length, "test")} ran.`);
+
+    if (opts.wholeLibrary) {
+      // The re-runs, stopped like everything else this runs.
+      const exec = async (args, options) => {
+        const r = await runTree(process.execPath, args, { ...options, timeoutMs: LIBRARY_TIMEOUT_MS });
+        return r.timedOut ? { ...r, error: new Error(`it took over ${LIBRARY_TIMEOUT_MS / 3600000} hours, so it was stopped`) } : r;
+      };
+      if (opts.baseGiven) say("Sorting the failures outside the ticket's own cases, if any...");
+      try {
+        sorted = await classifyLibrary({
+          worktree,
+          report: run.report,
+          ticket: old.ticket,
+          branchUrl: opts.appUrl,
+          baseUrl: opts.baseUrl,
+          baseCommit: opts.baseCommit ?? null,
+          migrationSlot: opts.migrationSlot,
+          baseGiven: opts.baseGiven,
+          rerunner: (o) => rerun({ ...o, cli, workers: opts.workers, exec }),
+        });
+      } catch (e) {
+        if (e instanceof NotWhole) throw unusable(e.reason);
+        libraryRan = true;
+        if (e instanceof CouldNotRun) throw new Refused(`couldn't sort the library's failures: ${e.message}`);
+        throw e;
+      }
+      if (!sorted.library) {
+        if (!(await answers(opts.appUrl))) throw new Refused(`the ticket's app at ${opts.appUrl} no longer answers, so the library's failures may be its: restart it, then run the whole library again`);
+        needsBase(sorted, baseRef, print);
+        return 3;
+      }
+      if (sorted.library.commit !== sha) throw new Refused(`HEAD moved from ${short(sha)} to ${short(sorted.library.commit)} while this ran: restart the ticket's app, then run the whole library again`);
+      libraryRan = true;
     }
 
     const testRuns = new Map();
@@ -811,7 +991,10 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
     const changed = runKit("changed-cases.mjs", ["--worktree", worktree, "--base", baseRef, "--evidence", file, "--out", cc], worktree);
     if (changed.status !== 0) throw new Refused(`the changed-cases check couldn't run: ${changed.stderr.trim()}`);
     sections.changedCases = cc;
-    sections.library = opts.library ? path.resolve(opts.library) : writeSection("library", old.library);
+    if (sorted) {
+      sections.library = path.join(tmp, LIBRARY_FILE);
+      fs.writeFileSync(sections.library, `${JSON.stringify(sorted.library, null, 2)}\n`);
+    } else sections.library = opts.library ? path.resolve(opts.library) : writeSection("library", old.library);
 
     // The rebuild.
     const extra = {};
@@ -844,18 +1027,63 @@ export async function reverify(opts, { say = (m) => process.stderr.write(`${m}\n
     if (!lib) say(libraryRequired ? "Library: the whole library hasn't run for this ticket yet." : 'Library: this repo has none ("acceptance": false).');
     else {
       const n = lib.commit === sha ? 0 : Number(git(["rev-list", "--count", `${lib.commit}..${sha}`], worktree).out);
-      say(`Library: ${opts.library ? `from ${opts.library}` : "kept from the evidence"}; it ran at ${short(lib.commit)}, ${n === 0 ? "which is HEAD" : `${plural(n, "commit")} before HEAD`}.`);
+      say(`Library: ${sorted ? (opts.useLastRun ? "from its last run" : "from this run") : opts.library ? `from ${opts.library}` : "kept from the evidence"}; it ran at ${short(lib.commit)}, ${n === 0 ? "which is HEAD" : `${plural(n, "commit")} before HEAD`}.`);
     }
 
+    // Written with evidence.json, as the sort gave it.
+    if (sorted) copies = [...copies, { from: sections.library, to: LIBRARY_FILE }];
+    // A signal that came while this was busy (git, prove-tests) is acted on
+    // now, not after the write: two turns of the event loop see it.
+    for (let i = 0; i < 2; i++) await new Promise((r) => setImmediate(r));
     writeBuild({ data, copies }, evidenceDir);
-    summary(data, verdicts, sha, file, print, libraryRequired);
+    summary(data, verdicts, sha, file, print, libraryRequired, sorted);
     return 0;
+  } catch (e) {
+    if (e instanceof Refused && libraryRan)
+      e.message += "\nThe library's run is kept: once this is fixed, run the same command with --use-last-run. If the fix is a commit or restarts the ticket's app, run the whole library again instead.";
+    throw e;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-function summary(data, verdicts, sha, file, print, libraryRequired) {
+const caseName = (c) => `"${c.test}" (${c.file})`;
+
+// What to do about failures nothing says how to compare (exit 3).
+function needsBase({ outside, ownFailed }, baseRef, print) {
+  print(`Nothing written: ${plural(outside.length, "case")} outside this ticket's own failed, and no base app was given to compare with:`);
+  for (const c of outside) print(`  - ${caseName(c)}`);
+  if (ownFailed.length) {
+    print(`This ticket's own cases that failed (${ownFailed.length}):`);
+    for (const c of ownFailed) print(`  - ${caseName(c)}`);
+  }
+  print("Next: leave the ticket's app running, start the base app, then run the same command again with:");
+  print(`  --use-last-run --base-url '<the base app's URL>' --base-commit '${baseRef}'`);
+  print("If there can't be a base app, give --base-url 'none' instead, or --migration-slot when this ticket holds the migration slot.");
+}
+
+// The library's counts, each failure outside the ticket's own cases with
+// what the sort found, and what is left to do about them.
+function librarySummary(lib, { why, ownFailed }, base, print) {
+  const all = ["brokeIt", "alreadyBroken", "unreliable"].flatMap((k) => lib[k].map((c) => [k, c]));
+  print(`The whole library at ${short(lib.commit)}: ${lib.passed} of ${lib.total} passed, ${lib.failed} failed (${lib.ticketFailed} of them this ticket's own), ${lib.setAside} set aside as @flaky.`);
+  const found = (k, c) => {
+    if (k === "alreadyBroken") return `also fails on ${base}, so it was already broken`;
+    if (k === "unreliable") return `unreliable: re-run, it passed ${c.branch.passed} of ${c.branch.runs} times here and ${c.base.passed} of ${c.base.runs} on ${base}`;
+    if (c.base !== null) return `passes on ${base}, so this ticket broke it`;
+    return `couldn't be compared with ${base} (${why}); it passed ${c.branch.passed} of ${c.branch.runs} times here when re-run. ${c.override ? "The owner said it isn't this ticket's" : "It counts as broken by this ticket unless the owner says it isn't"}`;
+  };
+  const list = (title, cases, line) => {
+    print(`${title} (${cases.length})${cases.length ? ":" : ""}`);
+    for (const c of cases) print(`  - ${line(c)}`);
+  };
+  list("This ticket's own cases that failed", ownFailed, caseName);
+  list("Failed outside this ticket's own cases", all, ([k, c]) => `${caseName(c)}: ${found(k, c)}`);
+  list("Tag @flaky", lib.unreliable, caseName);
+  list("Needs a fix ticket", [...lib.alreadyBroken, ...lib.unreliable], caseName);
+}
+
+function summary(data, verdicts, sha, file, print, libraryRequired, sorted = null) {
   const at = short(sha);
   const pick = (v) => data.checklist.filter((i) => verdicts.get(i.id)?.verdict === v);
   const passed = pick("pass");
@@ -884,6 +1112,7 @@ function summary(data, verdicts, sha, file, print, libraryRequired) {
   print(`The owner's overrides on saved checks that couldn't be compared (${overridden.length})${overridden.length ? ":" : ""}`);
   for (const c of overridden)
     print(`  - "${c.test}" (${c.file}): not this ticket, given at ${short(c.override.givenAt)} for the run at ${short(data.library.commit)}: ${JSON.stringify(c.override.note)}`);
+  if (sorted) librarySummary(data.library, sorted, data.base, print);
   const missing = prReadiness(data, sha, { libraryRequired });
   if (!missing.length) print(`Ready for a PR at ${at}.`);
   else {

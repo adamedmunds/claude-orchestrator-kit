@@ -146,7 +146,7 @@ The tests-fail-before check: the branch's new and changed test files run against
 
 ## Library
 
-The last run of the whole acceptance library, with failures outside this ticket's checklist re-run 3 times on the branch and on the base.
+The last run of the whole acceptance library (`orchestrator-kit-reverify --whole-library`), with failures outside this ticket's checklist re-run 3 times on the branch and on the base.
 
 ```json
 {
@@ -161,14 +161,14 @@ The last run of the whole acceptance library, with failures outside this ticket'
 }
 ```
 
-- `total`, `passed`, `failed`: counts from the run, leaving out cases already tagged `@flaky` before it (cases found unreliable in this run are counted). `passed + failed` is at most `total` (the rest were skipped).
+- `total`, `passed`, `failed`: counts from the run, leaving out cases already tagged `@flaky` before it (cases found unreliable in this run are counted). `passed + failed` is at most `total` (the rest were skipped by their specs). A case that never ran because a `beforeAll`, or an earlier case in its serial group, failed counts by its re-runs on the branch: passed when it passes every one, skipped when its spec skips it, and otherwise failed, and sorted like any failure. One of the ticket's own that never ran is always a failure.
 - `ticketFailed`: how many of the failures were this ticket's own cases (tagged with its key); they show as the checklist items' FAILs.
 - Every failure gets sorted: `ticketFailed` plus the lengths of `brokeIt`, `alreadyBroken` and `unreliable` is at most `failed`. While it is less, some failures haven't been re-run against the base, and a PR can't open.
 - `brokeIt`: passes on the base, fails on the branch: this ticket broke it, and a PR can't open while this has entries. The one exception is a case with `base: null`, which wasn't compared with the base (below): it fails on the branch and counts as this ticket's, until the owner overrides it.
 - `alreadyBroken`: fails on the base too. `unreliable`: passed sometimes, on either side; tagged `@flaky`.
 - Each case: `file`, `test`, `branch` and `base` (`{ "passed": n, "runs": n }`, or `null` for a side that wasn't run), `fixTicket` (ticket key, or `null` while it's only drafted in `followUps`), and `override` (*optional*, below).
 - `setAside`: how many cases in the whole library are tagged `@flaky`, this ticket's and older ones. The page always shows it.
-- **Failures that couldn't be compared.** `classify-library` can't compare against the base for a ticket holding the migration slot (unless the verification guide gives a separate base database), without a base app (`--base-url none`), or when it can't tell the base app from the branch's. Then every outside failure goes in `brokeIt` with `base: null`, and `baseCommit` is `null`: such a run sorted nothing. A run either compared or didn't, for every failure, and anything else is an error: with `baseCommit` `null`, `alreadyBroken` and `unreliable` are empty and every `brokeIt` case has `base: null`; with `baseCommit` set, no case in any list has `base: null`. The page and the PR body then say nothing could be compared, instead of showing the rows with counts.
+- **Failures that couldn't be compared.** A run can't be compared with the base for a ticket holding the migration slot (unless the verification guide gives a separate base database), without a base app (`--base-url none`), or when the command can't tell the base app from the branch's. Then every outside failure goes in `brokeIt` with `base: null`, and `baseCommit` is `null`: such a run sorted nothing. A run either compared or didn't, for every failure, and anything else is an error: with `baseCommit` `null`, `alreadyBroken` and `unreliable` are empty and every `brokeIt` case has `base: null`; with `baseCommit` set, no case in any list has `base: null`. The page and the PR body then say nothing could be compared, instead of showing the rows with counts.
 
 **`override`**: the owner's word that a failure that couldn't be compared isn't this ticket's: `{ "note": "what they said", "givenAt": "<SHA>", "givenOn": "<time>" }`, as an `OWNER CONFIRMED` item records its `owner`. `givenAt` is the commit of the library run the owner was shown; `givenOn` is when they said it. No other keys.
 - Only on a `brokeIt` case with `base: null`. On a case that was compared (it passes on the base and fails on the branch, so this ticket broke it), or in `alreadyBroken` or `unreliable`, it is an error.

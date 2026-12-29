@@ -38,12 +38,15 @@ const firstLine = (s) => String(s ?? "").split(/\r?\n/).find((l) => l.trim())?.t
 // What the messages say, for each command: who checks, what to do once the
 // app is fixed, and what to add to "started before the latest commit". The
 // build's results must come from the app as it runs now, so after a restart
-// the ticket's cases (or the whole library) run again before the build.
-export const REVERIFY_WORDS = { checker: "re-verifying", next: "re-verify", stale: "" };
+// the ticket's cases run again before the build. `library` is what to do about
+// a whole-library run that can't be used: --whole-library refuses a draft that
+// hasn't been built from, so the build comes first, without that run.
+export const REVERIFY_WORDS = { checker: "re-verifying", next: "re-verify", stale: "", library: "the whole library has to run again (orchestrator-kit-reverify --whole-library)" };
 export const BUILD_WORDS = {
   checker: "the build",
-  next: "run the ticket's acceptance cases against it again, or the whole library and classify it again when the build includes --library, then build again",
+  next: "run the ticket's acceptance cases against it again, then build again",
   stale: "; every commit counts, a commit of acceptance/ too",
+  library: `build without --library, then ${REVERIFY_WORDS.library}`,
 };
 
 // When process `pid` started (a Date), or null when it isn't running or that

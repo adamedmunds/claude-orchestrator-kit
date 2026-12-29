@@ -93,7 +93,7 @@ Inspiration: Cursor's pstack plugin (`cursor/plugins/pstack`, MIT): "prove it wo
 - **Runs for every ticket.** Browser items (`web`) need the shared browser slot (one at a time); test-only, API and DB checks don't take the slot and may run for several tickets at once.
 - Gains narrow write access: only `<worktree>/acceptance/**` and the ticket's evidence folder in the notes folder (new `verifier-guard` hook, fails closed). Commits only files under `acceptance/` (`test(acceptance): …`).
 - `web` items: explore with MCP if needed, then write/extend the acceptance script and run it with video. `api` items: Playwright request API in the library where it fits, otherwise direct requests; evidence is the request/response. `db` items: read-only query and result. `unit` items: evidence is the named test and its fails-before result.
-- Runs the related library folders during the ticket and the **whole library before the PR** (fills the page's Risk section).
+- Runs the related library folders during the ticket and the **whole library before the PR** (fills the page's Risk section). *(Changed 2026-12-29: the orchestrator runs the whole library, with `orchestrator-kit-reverify --whole-library`, and the verifier gets only what failed.)*
 - Writes `<notes>/runs/<ticket>-<slug>/evidence/`: `evidence.json`, screenshots, video.
 - Preloads the repo's verification guide.
 

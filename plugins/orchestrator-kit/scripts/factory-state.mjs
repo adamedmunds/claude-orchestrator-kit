@@ -1,7 +1,7 @@
 // What the factory view shows for one repo, read from the ticket's own files:
 // status.json (status-lib.mjs), the verifier's draft.json and evidence.json,
 // brief.md or refined.md, decisions.tsv, and how recently the session's files
-// changed. It only reads, and nothing here throws for one ticket's bad file:
+// and the acceptance results in its worktree changed. It only reads, and nothing here throws for one ticket's bad file:
 // that ticket goes in `problems` and the rest are shown.
 //
 // Session files are Claude Code's own (<config folder>/projects/<project>/
@@ -43,8 +43,11 @@ const many = (n, one, more = `${one}s`) => `${n} ${n === 1 ? one : more}`;
 // When something last happened on a ticket, in ms, or null when its session's
 // files can't be found. An agent's description starts with its ticket's key
 // (agents/orchestrator.md), so one working on another ticket doesn't count:
-// the session can be stuck on this one meanwhile.
-function lastActivity(status, projects, pattern) {
+// the session can be stuck on this one meanwhile. A run of its acceptance
+// cases counts too: the orchestrator runs the whole library itself, with no
+// agent, and it can take longer than QUIET_MS. Playwright gives each case a
+// folder in test-output, so that folder's time moves as cases run.
+function lastActivity(status, root, projects, pattern) {
   if (!status.session || !/^[\w-]+$/.test(status.session)) return null;
   const home = subfolders(projects).find((p) => fs.existsSync(path.join(projects, p, `${status.session}.jsonl`)));
   if (!home) return null;
@@ -68,7 +71,8 @@ function lastActivity(status, projects, pattern) {
     // While its own agent is at work, only that says whether it is moving.
     if (mine && meta.finished !== true && at >= since) own = Math.max(own, at);
   }
-  return Math.max(own || session, Date.parse(status.updatedAt));
+  const cases = status.worktree ? mtime(path.join(path.resolve(root, status.worktree), "acceptance", ".results", "test-output")) : 0;
+  return Math.max(own || session, cases, Date.parse(status.updatedAt));
 }
 
 // The ticket's checks: { total, passed, failed, owner, ownerLeft }, from
@@ -175,7 +179,7 @@ export function repoState(root, { id, name = path.basename(root), now = Date.now
     if (!LIVE.includes(s.step)) continue;
 
     const state = stateOf(s);
-    const seen = state === "working" ? lastActivity(s, projects, config.ticketPattern) : null;
+    const seen = state === "working" ? lastActivity(s, root, projects, config.ticketPattern) : null;
     const quiet = seen !== null && now - seen > QUIET_MS;
     const agreed = agreedChecks(dir);
     const checks = checksOf(dir, agreed);

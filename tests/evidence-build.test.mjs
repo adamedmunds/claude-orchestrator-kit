@@ -882,7 +882,7 @@ describe("refusals: exit 1, every problem listed, nothing written", () => {
     refused(s, { draft: draftWith((d) => Object.assign(d.checklist[0].evidence[0], { path: escaping, from: png })) }, /isn't a path inside the evidence folder/);
     assert.ok(!fs.existsSync(path.join(s.dir, "escaped.png")));
   });
-  test("a library run that isn't in this branch's history (another ticket's)", () => {
+  test("a library run that isn't in this branch's history (another ticket's), saying how to go on: build without it first, which works", () => {
     const s = scenario();
     git(s.wt, "checkout", "-q", "-b", "other-ticket", "main");
     fs.writeFileSync(path.join(s.wt, "other.txt"), "another ticket\n");
@@ -891,7 +891,16 @@ describe("refusals: exit 1, every problem listed, nothing written", () => {
     git(s.wt, "checkout", "-q", "sample-12-refund-reason");
     const lib = path.join(s.files, "library.json");
     fs.writeFileSync(lib, JSON.stringify({ ...s.sections.library, commit: other }));
-    refused(s, {}, new RegExp(`the library ran at ${other.slice(0, 7)}, which isn't in this branch's history`));
+    refused(
+      s,
+      {},
+      new RegExp(
+        `the library ran at ${other.slice(0, 7)}, which isn't in this branch's history \\(another ticket's library\\?\\): build without --library, then the whole library has to run again \\(orchestrator-kit-reverify --whole-library\\)$`,
+        "m",
+      ),
+    );
+    const r = build(s, { without: ["--library"] });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
   });
   test("every problem at once, not just the first", () => {
     const s = scenario({ steps: [...GOOD_STEPS, ["AC 9: extra", "passed", 1, 2]] });

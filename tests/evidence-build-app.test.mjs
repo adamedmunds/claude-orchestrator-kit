@@ -352,7 +352,7 @@ describe("the build and the app the results ran against", () => {
       runs,
       "stale",
       new RegExp(
-        `the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.oldPid}\\) was started before HEAD's log was last written \\(a commit, or git housekeeping such as gc; every commit counts, a commit of acceptance/ too\\); restart it from the worktree, then run the ticket's acceptance cases against it again, or the whole library and classify it again when the build includes --library, then build again`,
+        `the app at http://127\\.0\\.0\\.1:\\d+ \\(node(\\.exe)?, pid ${runs.oldPid}\\) was started before HEAD's log was last written \\(a commit, or git housekeeping such as gc; every commit counts, a commit of acceptance/ too\\); restart it from the worktree, then run the ticket's acceptance cases against it again, then build again`,
       ),
     ));
   test("the app restarted after the commit, but the results are from the run against the old one: refused, for when they ran and for who answered", () => {
@@ -705,7 +705,7 @@ describe("the whole library, run at HEAD", () => {
   });
 
   test("a library run at HEAD that began before the app started: refused", () =>
-    refused(runs, "staleLibrary", /the whole library ran at HEAD from .*, before the app at .* started at .*: it ran against an app that has been restarted or replaced since: run the whole library against it again and classify it/));
+    refused(runs, "staleLibrary", /the whole library ran at HEAD from .*, before the app at .* started at .*: it ran against an app that has been restarted or replaced since: build without --library, then the whole library has to run again \(orchestrator-kit-reverify --whole-library\)/));
   test("a library run at HEAD after the app started: it builds", () => built(runs.freshLibrary));
   test("--app-url none with a library run at HEAD: refused (it ran against an app)", () =>
     refused(runs, "noneLibrary", /--app-url none is only for a build with no app checks, but the whole library ran at HEAD/));
