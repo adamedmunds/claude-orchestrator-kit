@@ -35,6 +35,7 @@
 //      how many there are, how many of them removed something, and at most 3
 //      of their reasons (those of the removals first), plus a line saying the
 //      full list is on the page. A file's only change keeps its own line.
+//      Skipped when it saves no line.
 // Never dropped or folded: a failing check, a check waiting for or confirmed
 // by the owner, a passing check with evidence from an earlier commit, a
 // change to agreed behaviour with no reason given, "not reviewed yet", the
@@ -176,10 +177,9 @@ function removedWords(changes) {
 }
 
 // The flagged changes grouped by file: a line for each change with no reason,
-// then one for the rest of the file's. `where` says where the full list is.
+// then one for the rest of the file's, then `where` the full list is.
 function flaggedByFile(flagged, where) {
   const lines = [];
-  let grouped = false;
   for (const file of new Set(flagged.map((f) => f.file))) {
     const changes = flagged.filter((f) => f.file === file);
     const rest = changes.filter(hasReason);
@@ -188,14 +188,13 @@ function flaggedByFile(flagged, where) {
       lines.push(...rest.map(flaggedLine));
       continue;
     }
-    grouped = true;
     const removalsFirst = [...REMOVALS.flatMap(({ is }) => rest.filter(is)), ...rest];
     const reasons = [...new Set(removalsFirst.map((f) => oneLine(f.reason).replace(/\.$/, "")))];
     const why = reasons.slice(0, 3).map(mdText);
     if (reasons.length > 3) why.push(`and ${plural(reasons.length - 3, "more reason")}`);
     lines.push(`> - ${rest.length}${rest.length < changes.length ? " other" : ""} changes in ${inlineCode(file)}${removedWords(rest)}. Why: ${why.join("; ")}.`);
   }
-  return grouped ? [...lines, `> - The full list, with the old and new text of each change, is on the proof page: ${where}`] : lines;
+  return [...lines, `> - The full list, with the old and new text of each change, is on the proof page: ${where}`];
 }
 
 // The body's lines with the given shortening steps applied: `collapse` is
@@ -319,11 +318,15 @@ function layout(data, page, libraryRequired, { collapse = 0, topRisks = false, f
 export function renderPrBody(data, { page, libraryRequired = true }) {
   const passing = data.checklist.filter((i) => i.status === "PASS").length;
   const opts = {};
-  const fits = () => layout(data, page, libraryRequired, opts).length <= MAX_LINES;
+  const count = (o) => layout(data, page, libraryRequired, o).length;
+  const fits = () => count(opts) <= MAX_LINES;
   if (!fits()) opts.tight = true;
   // Folding one passing line into one line saves nothing: start at 2.
   for (let k = 2; !fits() && k <= passing; k++) opts.collapse = k;
-  for (const step of ["topRisks", "followUpCount", "compactSummary", "releaseOnPage", "changesByFile"]) if (!fits()) opts[step] = true;
+  for (const step of ["topRisks", "followUpCount", "compactSummary", "releaseOnPage"]) if (!fits()) opts[step] = true;
+  // Grouping takes away old and new text, and adds a line of its own: only
+  // when the body gets shorter.
+  if (!fits() && count({ ...opts, changesByFile: true }) < count(opts)) opts.changesByFile = true;
   const lines = layout(data, page, libraryRequired, opts);
   return { lines, text: `${lines.join("\n")}\n`, over: lines.length > MAX_LINES, applied: opts };
 }
