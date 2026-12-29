@@ -195,12 +195,38 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(steps[11], /new commits into areas the ticket touches, that re-verify is the whole-library run \(step 10a\)/);
     assert.match(section(orch, "The board"), /^\| You start the whole library \(step 10a\) \| `--step pr --by tester` \|$/m);
   });
+  test("the whole-library command lines: every value in single quotes, and the command takes them", async () => {
+    const { parseArgs } = await import("../plugins/orchestrator-kit/scripts/reverify.mjs");
+    const command = codeSpans(section(orch, "Re-verifying")).find((s) => s.startsWith("orchestrator-kit-reverify --worktree "));
+    const compare = codeSpans(steps[10]).find((s) => s.startsWith("--use-last-run "));
+    assert.ok(command && compare, "no command line, or none for comparing");
+    // A line's arguments. Whatever isn't a flag must be a whole '...' value (a
+    // placeholder, '<the app's URL>', may have an apostrophe of its own).
+    const urls = { "--app-url": "http://127.0.0.1:3100", "--base-url": "http://127.0.0.1:3200" };
+    const argv = (line) => {
+      const flags = /(--[a-z-]+)(?: ('<[^>]*>'|'[^'<>]+'))?(?= |$)/g;
+      assert.equal(line.replace(flags, "").trim(), "", `not in single quotes: ${line}`);
+      return [...line.matchAll(flags)].flatMap(([, flag, value]) => (value ? [flag, urls[flag] ?? value.slice(1, -1)] : [flag]));
+    };
+    const first = [...argv(command.replace("orchestrator-kit-reverify ", "")), "--whole-library"];
+    const parsed = (args) => {
+      const { opts, error } = parseArgs(args);
+      assert.equal(error, undefined, args.join(" "));
+      return opts;
+    };
+    assert.equal(parsed(first).wholeLibrary, true);
+    assert.equal(parsed([...first, "--migration-slot"]).migrationSlot, true);
+    const again = parsed([...first, ...argv(compare)]);
+    assert.deepEqual([again.useLastRun, again.baseUrl, again.baseCommit], [true, urls["--base-url"], "<its commit>"]);
+  });
   test("the verifier gets the library's failures only, and never runs the whole library", () => {
     assert.match(steps[10], /\*\*Send the verifier only for failures, and with just those\*\* \(step 7\): an unreliable case to tag `@flaky`; .*needs a fix ticket, unless the draft's `followUps` has one for it already; or one of the ticket's own cases that is itself wrong/);
     assert.match(steps[7], /for failures from the whole library \(step 10a\), only those cases/);
     const evidence = section(verifier, "Evidence");
     assert.match(evidence, /\*\*When the orchestrator sends you library failures\*\*, deal with those cases and nothing else\. Don't run the whole library/);
     assert.match(evidence, /\*\*Unreliable:\*\* tag the case `@flaky`/);
+    // Its own builds keep the library's results.
+    assert.match(evidence, /orchestrator-kit-evidence build [^`]*--library '<evidence folder>\/library\.json'/);
     // What the old way needed is gone: a run of the library with no filter, and its sort.
     for (const [name, text] of Object.entries({ orch, verifier })) {
       assert.doesNotMatch(text, /orchestrator-kit-classify-library/, name);

@@ -321,23 +321,6 @@ describe("the command, without running Playwright", () => {
   const reportFile = path.join(tmp, "report.json");
   const args = (extra = []) => ["--worktree", repo, "--report", reportFile, "--ticket", "SAMPLE-7", "--branch-url", "http://127.0.0.1:1", "--base-url", "none", ...extra];
 
-  test("the verifier's prompt classifies with flags the command takes, single-quoted, writing to the evidence folder, with a fallback when there's no base app", () => {
-    const prompt = fs.readFileSync(path.join(plugin, "agents", "verifier.md"), "utf8");
-    const line = /`(orchestrator-kit-classify-library [^`]+)`/.exec(prompt)?.[1];
-    assert.ok(line, "no classify line");
-    const usage = runScript("classify-library.mjs", ["--help"], tmp).stdout;
-    const flags = [...line.matchAll(/(--[a-z-]+) ('[^']*'|\S+)/g)];
-    assert.deepEqual(flags.map(([, f]) => f).sort(), ["--base-commit", "--base-url", "--branch-url", "--out", "--report", "--ticket", "--worktree"]);
-    for (const [, flag, value] of flags) {
-      assert.ok(usage.includes(`${flag} <`), `${flag} isn't a classify-library flag`);
-      assert.match(value, /^'[^']+'$/, `${flag}'s value isn't in single quotes`);
-    }
-    assert.match(line, /--report '<worktree>\/acceptance\/\.results\/report\.json'/);
-    assert.match(line, /--out '<evidence folder>\/library\.json'/);
-    assert.match(prompt, /--library '<evidence folder>\/library\.json'/);
-    assert.match(prompt, /--base-url 'none'.*blocks the PR\. Whenever the sort says it couldn't compare against the base .*list in your report each such failure/);
-    assert.doesNotMatch(prompt, /run folder/);
-  });
   test("--help prints the usage on stdout and exits 0", () => {
     const res = runScript("classify-library.mjs", ["--help"], tmp);
     assert.equal(res.status, 0);
