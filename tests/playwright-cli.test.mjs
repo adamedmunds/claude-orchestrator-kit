@@ -3,8 +3,8 @@
 // playwright-cli keeps the browsers of two session names apart. Runs the real
 // command, and is skipped without it.
 //
-// Session names are shared by the whole computer, so these are random, and
-// each is closed by its name: close-all and kill-all would stop a ticket's.
+// Other folders can share the same session names, so these are random, and each
+// is closed by its name: close-all and kill-all would stop a ticket's browser.
 import assert from "node:assert/strict";
 import { exec } from "node:child_process";
 import crypto from "node:crypto";
