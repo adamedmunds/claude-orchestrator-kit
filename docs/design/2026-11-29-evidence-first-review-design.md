@@ -149,7 +149,7 @@ Statuses: `PASS`, `FAIL`, `OWNER CHECK` (needs the owner), `OWNER CONFIRMED` (ow
 
 ### 10. PR body
 
-Generated from `evidence.json`: Why, What changed, Scope, Tradeoffs, Risk, Verification (one line per item with status), release notes, the flagged-changes box if any, proof page link, follow-ups. At most 40 lines, empty sections dropped, readable without the page. *(Changed 2026-12-29: when nothing else makes it fit, the flagged changes are grouped by file, one line each. A change with no reason always keeps its own line.)*
+Generated from `evidence.json`: Why, What changed, Scope, Tradeoffs, Risk, Verification (one line per item with status), release notes, the flagged-changes box if any, proof page link, follow-ups. At most 40 lines, empty sections dropped, readable without the page. *(Changed 2026-12-29: when nothing else makes it fit, and it saves lines, the flagged changes are grouped by file, one line each. A change with no reason always keeps its own line.)*
 
 ### 11. Gates (hooks)
 
