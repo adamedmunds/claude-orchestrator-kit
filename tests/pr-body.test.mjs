@@ -483,6 +483,41 @@ describe("the 40-line limit", () => {
       `> - What the check expects changed in \`${FILES[3]}\` ("case 3-0"). Was \`old(3, 0)\`, now \`new(3, 0)\`. Why: Three`,
     ]);
   });
+  // Turns some of the changes into removals: `removals` gives the kind and the
+  // reason by the change's place in the list.
+  const withRemovals = (d, removals) => {
+    for (const [i, [change, reason]] of Object.entries(removals)) Object.assign(d.changedCases.flagged[i], { change, new: null, reason });
+    return d;
+  };
+  test("7: a removed check among many edited ones is counted on the file's line, and its reason comes first", () => {
+    const r = body(withRemovals(manyChanges([41], (f, i) => `AC ${(i % 4) + 1}`), { 40: ["case-removed", "The export page is gone"] }));
+    assert.equal(changeLines(r)[0], `> - 41 changes in \`${FILES[0]}\`, 1 of them a removed check. Why: The export page is gone; AC 1; AC 2; and 2 more reasons.`);
+  });
+  test("7: every kind of removal is counted by its kind, removed checks first, and their reasons before any other", () => {
+    const r = body(
+      withRemovals(manyChanges([40, 5], () => "AC 1"), {
+        3: ["assertion-changed", "No total any more"],
+        4: ["assertion-changed", "No total any more"],
+        5: ["assertion-changed", "No date any more"],
+        10: ["step-removed", "One page less"],
+        20: ["case-removed", "No export any more"],
+        21: ["case-removed", "No export any more"],
+        41: ["step-removed", "One page less"],
+        42: ["step-removed", "One page less"],
+      }),
+    );
+    assert.deepEqual(changeLines(r).slice(0, 2), [
+      `> - 40 changes in \`${FILES[0]}\`, 2 of them removed checks, 1 a removed step and 3 removed expectations. Why: No export any more; One page less; No total any more; and 2 more reasons.`,
+      `> - 5 changes in \`${FILES[1]}\`, 2 of them removed steps. Why: One page less; AC 1.`,
+    ]);
+  });
+  test("7: a removed check with no reason keeps its own line, and isn't counted again on the file's", () => {
+    const r = body(withRemovals(manyChanges([41], () => "AC 1"), { 7: ["case-removed", null], 8: ["case-removed", "No export any more"] }));
+    assert.deepEqual(changeLines(r).slice(0, 2), [
+      `> - The check was removed in \`${FILES[0]}\` ("case 0-7"). Was \`old(0, 7)\`, now removed. **No reason given.**`,
+      `> - 40 other changes in \`${FILES[0]}\`, 1 of them a removed check. Why: No export any more; AC 1.`,
+    ]);
+  });
   test("7: the reasons are escaped, as everywhere", () => {
     const r = body(manyChanges([71], (f, i) => (i % 2 ? "<!-- [a](https://e.x) @who" : "# h")));
     assert.equal(changeLines(r)[0], `> - 71 changes in \`${FILES[0]}\`. Why: \\# h; \\<\\!-- \\[a\\]\\(https\\://e.x\\) @\u200bwho.`);
