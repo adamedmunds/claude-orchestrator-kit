@@ -90,7 +90,7 @@ Old and new can run side by side: the plugin stays quiet in a repo without `.cla
 | `orchestrator-kit-wt` | `add <ticket> <slug>`, `list`, `remove <ticket>`: one worktree per ticket, with env files copied and packages installed; `remove` refuses while anything would be lost. |
 | `orchestrator-kit-status` | `<ticket> --step build --part 2/4`, and so on: records where a ticket is, who has it and what it waits for, in the ticket's `status.json`, and writes `board.md` from every ticket's. On its own it prints the board. The orchestrator runs it at each step. |
 | Factory page | A local web page of every ticket in flight, in the repos you switch it on for. Off until you type `/factory on`: see [The factory page](#the-factory-page). |
-| Evidence commands | `orchestrator-kit-prove-tests` (do the ticket's new tests fail without its change?), `-changed-cases` (which acceptance changes alter agreed behaviour), `-classify-library` (whose fault is each library failure), `-evidence` (the `evidence.json` format, building and checking it), `-reverify` (after a new commit), `-proof-page` and `-pr-body`. |
+| Evidence commands | `orchestrator-kit-prove-tests` (do the ticket's new tests fail without its change?), `-changed-cases` (which acceptance changes alter agreed behaviour), `-classify-library` (whose fault is each library failure), `-evidence` (the `evidence.json` format, building and checking it), `-reverify` (check everything again after a new commit; with `--whole-library`, run every saved check too, before a PR), `-proof-page` and `-pr-body`. |
 | `orchestrator-kit-log-decision` | Appends a row to a ticket's decision log, with the principle that shaped the decision. |
 
 ### Skills
@@ -183,7 +183,7 @@ Branches are kept current: after any merge, before a ticket takes the migration 
 - Nothing runs until the first `/factory on`. After a restart of the computer, `/factory` starts the page again.
 - It answers on this computer only, asks other sites for nothing, and changes nothing. You still answer in Claude Code.
 - A ticket shows once the orchestrator has recorded it with `orchestrator-kit-status`, so a session that started before you updated the plugin needs starting again.
-- "Gone quiet" means nothing in the ticket's session has changed for 15 minutes. Often it waits for you to allow a command.
+- "Gone quiet" means nothing has happened for 15 minutes: nothing in the ticket's session has changed, and none of its acceptance cases has run. Often it waits for you to allow a command.
 - The list of repos is in `~/.claude/orchestrator-kit/factory/` (or the same place under `CLAUDE_CONFIG_DIR`). If port 4680 is taken, the command says which port it used.
 
 ## Things learned the hard way

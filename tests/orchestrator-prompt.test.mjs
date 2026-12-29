@@ -167,25 +167,77 @@ describe("the orchestrator's flow: what it must do", () => {
   test("a repo with no acceptance library: only the library run goes, and only the owner says so", () => {
     const rule = /^- \*\*A repo with no acceptance library\*\*.*$/m.exec(section(orch, "Apps"))?.[0] ?? "";
     assert.match(rule, /`"acceptance": false` in `\.claude\/orchestrator-kit\.json`/);
-    assert.match(rule, /skip the whole-library run, its sort and the base app; everything else in the flow stays, the tests-fail-before and changed-cases checks included/);
+    assert.match(rule, /skip the whole-library run and the base app; everything else in the flow stays, the tests-fail-before and changed-cases checks included/);
     assert.match(rule, /`--app-url 'none'`, alone, unless the ticket's tests reach an app/);
     assert.match(rule, /items there are `unit`, `db` or `owner`/);
     assert.match(rule, /Never change it yourself: it decides what a PR needs/);
     assert.match(steps[1], /no `web` or `api` in a repo with no acceptance library/);
-    assert.match(steps[7], /on every run, that the repo has no acceptance library/);
-    assert.match(steps[10], /In a repo with no acceptance library, write your parts of the draft and re-verify instead/);
+    assert.match(steps[7], /in a repo with no acceptance library \(Apps, above\), that it has none/);
+    assert.match(steps[10], /In a repo with no acceptance library, re-verify and go on to b\./);
     assert.match(section(orch, "Re-verifying"), /no acceptance results, and no library run at HEAD, give `--app-url 'none'`, alone, instead/);
-    assert.match(section(verifier, "Inputs"), /\*\*no acceptance library\*\* .*no whole-library run or sort .*its items are `unit`, `db` or `owner`, and the build takes `--app-url 'none'` and no `--acceptance` or `--library`/);
+    assert.match(section(verifier, "Inputs"), /\*\*no acceptance library\*\* .*there is nothing to write under `acceptance\/`.*its items are `unit`, `db` or `owner`, and the build takes `--app-url 'none'` and no `--acceptance` or `--library`/);
   });
-  test("the base app: a worktree of origin/<base>, its URL and commit to the verifier, the migration-slot exception", () => {
+  test("the base app: started only when the library run asks for it, from a worktree of origin/<base>, with the migration-slot exception", () => {
     const apps = section(orch, "Apps");
     assert.match(apps, /`git -C '<main checkout>' worktree add --detach '<worktreesDir>\/_base-<base>' 'origin\/<base>'`/);
     assert.match(apps, /`git -C '<base worktree>' checkout --detach 'origin\/<base>'`/);
-    assert.match(apps, /Give the verifier its URL and its commit \(`git -C '<base worktree>' rev-parse HEAD`\)/);
+    assert.match(apps, /\*\*The base app\*\* .*Start it, from a worktree of `origin\/<base>`, only when the whole-library run asks for it \(exit 3, step 10a\)/);
+    assert.match(apps, /Give the command its URL and its commit \(`git -C '<base worktree>' rev-parse HEAD`\)/);
+    assert.match(apps, /Give the command `--migration-slot` from the start\./);
     assert.match(apps, /\*\*A ticket holding the migration slot\*\* can't be compared this way/);
-    assert.match(apps, /a verification guide that says how to run the base against a separate database/);
-    assert.match(steps[7], /the whole library, with the base app's URL and commit, and whether the ticket holds the migration slot/);
-    assert.match(verifier, /unless the orchestrator says its base app runs against a separate database/);
+    assert.match(apps, /a verification guide that says how to run the base against a separate database: then leave `--migration-slot` out/);
+  });
+  test("the orchestrator runs the whole library itself, in the background, and compares failures only when asked to", () => {
+    const run = steps[10];
+    assert.match(run, /\*\*run the library yourself, with no agent\*\*: the re-verify command \(below\) with `--whole-library` added, and `--migration-slot` too when the ticket holds the slot/);
+    assert.match(run, /up to 2 hours, so run it in the background, and leave this ticket's worktree and app alone until it ends/);
+    assert.match(run, /\*\*Exit 3:\*\* cases outside the ticket's own failed, and nothing is written\. Leave the ticket's app running, start the base app .*run the same command with `--use-last-run --base-url '<the base app's URL>' --base-commit '<its commit>'` added/);
+    assert.match(steps[11], /new commits into areas the ticket touches, that re-verify is the whole-library run \(step 10a\)/);
+    assert.match(section(orch, "The board"), /^\| You start the whole library \(step 10a\) \| `--step pr --by tester` \|$/m);
+  });
+  test("the whole-library command lines: every value in single quotes, and the command takes them", async () => {
+    const { parseArgs } = await import("../plugins/orchestrator-kit/scripts/reverify.mjs");
+    const command = codeSpans(section(orch, "Re-verifying")).find((s) => s.startsWith("orchestrator-kit-reverify --worktree "));
+    const compare = codeSpans(steps[10]).find((s) => s.startsWith("--use-last-run "));
+    assert.ok(command && compare, "no command line, or none for comparing");
+    // A line's arguments. Whatever isn't a flag must be a whole '...' value (a
+    // placeholder, '<the app's URL>', may have an apostrophe of its own).
+    const urls = { "--app-url": "http://127.0.0.1:3100", "--base-url": "http://127.0.0.1:3200" };
+    const argv = (line) => {
+      const flags = /(--[a-z-]+)(?: ('<[^>]*>'|'[^'<>]+'))?(?= |$)/g;
+      assert.equal(line.replace(flags, "").trim(), "", `not in single quotes: ${line}`);
+      return [...line.matchAll(flags)].flatMap(([, flag, value]) => (value ? [flag, urls[flag] ?? value.slice(1, -1)] : [flag]));
+    };
+    const first = [...argv(command.replace("orchestrator-kit-reverify ", "")), "--whole-library"];
+    const parsed = (args) => {
+      const { opts, error } = parseArgs(args);
+      assert.equal(error, undefined, args.join(" "));
+      return opts;
+    };
+    assert.equal(parsed(first).wholeLibrary, true);
+    assert.equal(parsed([...first, "--migration-slot"]).migrationSlot, true);
+    const again = parsed([...first, ...argv(compare)]);
+    assert.deepEqual([again.useLastRun, again.baseUrl, again.baseCommit], [true, urls["--base-url"], "<its commit>"]);
+  });
+  test("the verifier gets the library's failures only, and never runs the whole library", () => {
+    assert.match(steps[10], /\*\*Send the verifier only for failures, and with just those\*\* \(step 7\): an unreliable case to tag `@flaky`; .*needs a fix ticket, unless the draft's `followUps` has one for it already; or one of the ticket's own cases that is itself wrong/);
+    assert.match(steps[7], /for failures from the whole library \(step 10a\), only those cases/);
+    const evidence = section(verifier, "Evidence");
+    assert.match(evidence, /\*\*When the orchestrator sends you library failures\*\*, deal with those cases and nothing else\. Don't run the whole library/);
+    assert.match(evidence, /\*\*Unreliable:\*\* tag the case `@flaky`/);
+    // Its own builds keep the library's results.
+    assert.match(evidence, /orchestrator-kit-evidence build [^`]*--library '<evidence folder>\/library\.json'/);
+    // What the old way needed is gone: a run of the library with no filter, and its sort.
+    for (const [name, text] of Object.entries({ orch, verifier })) {
+      assert.doesNotMatch(text, /orchestrator-kit-classify-library/, name);
+      assert.doesNotMatch(text, /send the verifier to (run|sort)/, name);
+    }
+    for (const span of codeSpans(verifier)) assert.doesNotMatch(span, /npm run acceptance$/, "a run with no filter");
+  });
+  test("tagging runs the library again at the new commit, and the orchestrator stops the rounds", () => {
+    assert.match(steps[10], /If it committed, restart every app process and run the whole library again, without `--use-last-run`/);
+    assert.match(steps[10], /When that run finds new unreliable cases, go round once more; if the next still does, stop and tell the owner what keeps changing/);
+    assert.doesNotMatch(verifier, /go round once more/);
   });
   test("before the PR: the whole library at the tip, ready at HEAD, page and body, then push and gh pr create as separate commands", () => {
     const pr = steps[10];
@@ -200,8 +252,6 @@ describe("the orchestrator's flow: what it must do", () => {
       assert.ok(!(/git[^`]*\bpush\b/.test(span) && /gh pr (create|new)/.test(span)), `push and PR on one line: ${span}`);
       assert.ok(!(/\bgit[^`]*\bcommit\b/.test(span) && /(\bpush\b|gh pr create)/.test(span)), `commit and push/PR on one line: ${span}`);
     }
-    // The library-at-the-tip rule reaches the verifier too.
-    assert.match(verifier, /the PR gate needs the whole library to have run at the latest commit/);
   });
   test("after the PR opens, the orchestrator re-verifies, republishes, edits the body, comments, and pushes only when covered", () => {
     const after = steps[11];
@@ -235,7 +285,7 @@ describe("the orchestrator's flow: what it must do", () => {
     for (const when of [/a ticket holding the migration slot/, /`--base-url 'none'`/, /a ticket with no acceptance cases of its own/, /whose own cases all pass on the base too/])
       assert.match(apps, when);
     // Show, ask, and record only on the owner's yes, in their words.
-    assert.match(apps, /otherwise show the owner each failure: the case and its file \(as in `library\.json`\), what the failure says, why the sort couldn't compare .*and what you tried\. Ask, for each, whether it is this ticket's/);
+    assert.match(apps, /Show the owner each failure: the case and its file \(as in `library\.json`\), what the failure says .*and why it couldn't be compared .*Ask, for each, whether it is this ticket's/);
     assert.match(apps, /Only when the owner says a failure isn't this ticket's, record it in the verifier's draft \(`<evidence folder>\/draft\.json`\) under `overrides`, in their words/);
     assert.match(apps, /Never write one the owner didn't give, and never for a failure that was compared \(the build refuses it\)/);
     assert.match(apps, /Give the facts and leave the call to them: don't suggest an answer/);
@@ -246,12 +296,10 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(apps, /or the run the owner was shown is no longer on the branch \(a rebase or amend since\), the build refuses until you take the entry out of the draft/);
     assert.match(apps, /If the case still fails, or fails again later, without a comparison, ask the owner again: a lapsed override is never brought back without them, and never by changing an entry's `givenAt`/);
     assert.match(section(orch, "Re-verifying"), /\*\*The owner's overrides\*\* in force/);
-    assert.match(verifier, /If the build refuses because of one of them, don't edit it: report the build's message to the orchestrator/);
+    assert.match(verifier, /if the build refuses because of one, don't edit it: report the build's message to the orchestrator/);
     assert.match(apps, /Never change unrelated checks or code on the ticket's branch to get past it/);
     assert.match(steps[10], /a failure that couldn't be compared with the base goes to the owner \(Apps, above\)/);
-    // The verifier lists them for the owner and never writes an override.
-    assert.match(verifier, /Whenever the sort says it couldn't compare against the base .*list in your report each such failure with its file and test as in `library\.json`, what the failure says, and why the sort couldn't compare/);
-    assert.match(verifier, /Never write `overrides` in the draft yourself: they are the owner's word, recorded by the orchestrator/);
+    assert.match(verifier, /The `overrides` are the owner's word: never write one/);
   });
   test("the override the orchestrator writes is the shape the draft format and the build take", async () => {
     const { checkDraft } = await import("../plugins/orchestrator-kit/scripts/evidence-build.mjs");
@@ -281,7 +329,7 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.match(parts, /run the `orchestrator-kit:teach` skill/);
     assert.match(parts, /"confidence": 1-5/);
     assert.match(parts, /Never edit `evidence\.json` itself/);
-    assert.match(steps[10], /Write your parts of the draft \(below\): `review`, `risk`, `howItWorks` where it applies/);
+    assert.match(steps[10], /[Ww]rite your parts of the draft \(below\): `review`, `risk`, `howItWorks` where it applies/);
     assert.match(verifier, /Some parts are the orchestrator's: the owner's answers .*`followUps`, `review`, `risk` and `howItWorks`\. Keep them as they are/);
   });
   test("a blocked push on an open PR: no PR edit or comment until the commit is pushed", () => {
@@ -295,8 +343,8 @@ describe("the orchestrator's flow: what it must do", () => {
     assert.doesNotMatch(verifier, /After your last commit, run the two checks/);
   });
   test("commit, restart, run the cases, build: in that order", () => {
-    assert.match(verifier, /after every commit, always in this order: \(1\) restart every process the guide starts for the ticket's app, from the worktree, on the same ports; \(2\) run the ticket's cases \(or the whole library and the sort, for the run before the PR\) against them; \(3\) build\./);
-    assert.match(section(orch, "Apps"), /after every commit the order is always: restart every app process from the worktree, run the cases against them \(a re-verify runs them itself; before the PR, the whole library and its sort\), then build/);
+    assert.match(verifier, /after every commit, always in this order: \(1\) restart every process the guide starts for the ticket's app, from the worktree, on the same ports; \(2\) run the ticket's cases against them; \(3\) build\./);
+    assert.match(section(orch, "Apps"), /after every commit the order is always: restart every app process from the worktree, run the cases against them, then build \(a re-verify does both, the whole-library run included\)/);
   });
   test("a ticket that spans repos: one part per repo, each in its own session; from here only if the owner asks, and they open that PR", () => {
     const rule = /^- \*\*A ticket that needs changes in another repo\.\*\* (.*)$/m.exec(section(orch, "Several tickets at once"))?.[1] ?? "";

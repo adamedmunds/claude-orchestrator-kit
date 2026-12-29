@@ -289,6 +289,21 @@ describe("the base app is checked before anything is sorted", () => {
     await assert.rejects(classify({ lister: bothProjects, rerunner: runner("base", log), probe: async () => true }), /3 of the library's tests aren't in it \("passes" \(acceptance\/a\.spec\.ts, firefox\)/);
     assert.deepEqual(log, []);
   });
+  test("a run stopped before some of its tests ran, or while one was running: refused, naming them", async () => {
+    for (const results of [[], [{ status: "interrupted" }]]) {
+      const log = [];
+      const stopped = structuredClone(rep);
+      Object.assign(stopped.suites[0].specs[0].tests[0], { status: "skipped", results });
+      await assert.rejects(classify({ report: stopped, rerunner: runner("base", log), probe: async () => true }), /it was stopped before 1 of its tests had run \("passes"\)/);
+      assert.deepEqual(log, []);
+    }
+  });
+  test("a run in which no test ran because a spec didn't load: refused, saying why; a library with no specs yet isn't", async () => {
+    const none = (message) => ({ ...report([]), errors: [{ message }] });
+    await assert.rejects(classify({ report: none("Error: Cannot find module './nope'\n  at x"), probe: async () => true }), /none of its tests ran: Error: Cannot find module '\.\/nope'\)/);
+    const { library } = await classify({ report: none("Error: No tests found"), probe: async () => true });
+    assert.deepEqual([library.total, library.failed], [0, 0]);
+  });
   test("a report from part of the library: refused before anything runs", async () => {
     const log = [];
     const filtered = { ...rep, config: { argv: [...WHOLE_RUN, "--grep", "@SAMPLE-7"] } };
@@ -306,23 +321,6 @@ describe("the command, without running Playwright", () => {
   const reportFile = path.join(tmp, "report.json");
   const args = (extra = []) => ["--worktree", repo, "--report", reportFile, "--ticket", "SAMPLE-7", "--branch-url", "http://127.0.0.1:1", "--base-url", "none", ...extra];
 
-  test("the verifier's prompt classifies with flags the command takes, single-quoted, writing to the evidence folder, with a fallback when there's no base app", () => {
-    const prompt = fs.readFileSync(path.join(plugin, "agents", "verifier.md"), "utf8");
-    const line = /`(orchestrator-kit-classify-library [^`]+)`/.exec(prompt)?.[1];
-    assert.ok(line, "no classify line");
-    const usage = runScript("classify-library.mjs", ["--help"], tmp).stdout;
-    const flags = [...line.matchAll(/(--[a-z-]+) ('[^']*'|\S+)/g)];
-    assert.deepEqual(flags.map(([, f]) => f).sort(), ["--base-commit", "--base-url", "--branch-url", "--out", "--report", "--ticket", "--worktree"]);
-    for (const [, flag, value] of flags) {
-      assert.ok(usage.includes(`${flag} <`), `${flag} isn't a classify-library flag`);
-      assert.match(value, /^'[^']+'$/, `${flag}'s value isn't in single quotes`);
-    }
-    assert.match(line, /--report '<worktree>\/acceptance\/\.results\/report\.json'/);
-    assert.match(line, /--out '<evidence folder>\/library\.json'/);
-    assert.match(prompt, /--library '<evidence folder>\/library\.json'/);
-    assert.match(prompt, /--base-url 'none'.*blocks the PR\. Whenever the sort says it couldn't compare against the base .*list in your report each such failure/);
-    assert.doesNotMatch(prompt, /run folder/);
-  });
   test("--help prints the usage on stdout and exits 0", () => {
     const res = runScript("classify-library.mjs", ["--help"], tmp);
     assert.equal(res.status, 0);
