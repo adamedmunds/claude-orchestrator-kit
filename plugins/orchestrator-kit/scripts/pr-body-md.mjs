@@ -30,12 +30,15 @@
 //   4. follow-ups become a count;
 //   5. why, what changed, scope and tradeoffs become one list under
 //      "## Summary", a line each;
-//   6. the release notes become a pointer to the proof page.
+//   6. the release notes become a pointer to the proof page;
+//   7. the changes to agreed behaviour become one line for each file, with
+//      how many there are and at most 3 of their reasons, plus a line saying
+//      the full list is on the page. A file's only change keeps its own line.
 // Never dropped or folded: a failing check, a check waiting for or confirmed
 // by the owner, a passing check with evidence from an earlier commit, a
-// change to agreed behaviour, "not reviewed yet", the not-ready list, and
-// the library line (with each owner's override on a failure that couldn't
-// be compared).
+// change to agreed behaviour with no reason given, "not reviewed yet", the
+// not-ready list, and the library line (with each owner's override on a
+// failure that couldn't be compared).
 // When those alone are more than MAX_LINES, the body keeps them and `over`
 // is true.
 import { prReadiness } from "./evidence-format.mjs";
@@ -143,18 +146,41 @@ function itemLine(item, commit) {
   }
 }
 
+const hasReason = (f) => !!f.reason?.trim();
 function flaggedLine(f) {
   const where = `${inlineCode(f.file)}${f.test ? ` ("${mdText(f.test)}")` : ""}`;
   const was = f.old === null ? "" : ` Was ${inlineCode(f.old)}`;
   // A line with nothing before it was added: "Added `x`.", not "now `x`".
   const now = f.new === null ? (f.old === null ? " Removed." : ", now removed.") : was ? `, now ${inlineCode(f.new)}.` : ` Added ${inlineCode(f.new)}.`;
-  const reason = f.reason && f.reason.trim() ? ` Why: ${mdText(f.reason)}` : " **No reason given.**";
+  const reason = hasReason(f) ? ` Why: ${mdText(f.reason)}` : " **No reason given.**";
   return `> - ${changeWords(f.change)} in ${where}.${was}${now}${reason}`;
+}
+
+// The flagged changes grouped by file: a line for each change with no reason,
+// then one for the rest of the file's. `where` says where the full list is.
+function flaggedByFile(flagged, where) {
+  const lines = [];
+  let grouped = false;
+  for (const file of new Set(flagged.map((f) => f.file))) {
+    const changes = flagged.filter((f) => f.file === file);
+    const rest = changes.filter(hasReason);
+    lines.push(...changes.filter((f) => !hasReason(f)).map(flaggedLine));
+    if (rest.length < 2) {
+      lines.push(...rest.map(flaggedLine));
+      continue;
+    }
+    grouped = true;
+    const reasons = [...new Set(rest.map((f) => oneLine(f.reason).replace(/\.$/, "")))];
+    const why = reasons.slice(0, 3).map(mdText);
+    if (reasons.length > 3) why.push(`and ${plural(reasons.length - 3, "more reason")}`);
+    lines.push(`> - ${rest.length}${rest.length < changes.length ? " other" : ""} changes in ${inlineCode(file)}. Why: ${why.join("; ")}.`);
+  }
+  return grouped ? [...lines, `> - The full list, with the old and new text of each change, is on the proof page: ${where}`] : lines;
 }
 
 // The body's lines with the given shortening steps applied: `collapse` is
 // how many passing checks are folded into one line; the rest are booleans.
-function layout(data, page, libraryRequired, { collapse = 0, topRisks = false, followUpCount = false, tight = false, compactSummary = false, releaseOnPage = false }) {
+function layout(data, page, libraryRequired, { collapse = 0, topRisks = false, followUpCount = false, tight = false, compactSummary = false, releaseOnPage = false, changesByFile = false }) {
   const sections = [];
   const add = (lines) => lines.length && sections.push(lines);
 
@@ -239,17 +265,14 @@ function layout(data, page, libraryRequired, { collapse = 0, topRisks = false, f
   if (!data.review) verify.push("- Not reviewed yet: no code review has run.");
   add(["## Verification", ...verify]);
 
+  const pageAt = page.url ? linkTarget(page.url) : `${inlineCode(page.path)} in the notes folder (not published).`;
   const flagged = data.changedCases?.flagged ?? [];
-  if (flagged.length) add(["> [!WARNING]", "> **Changes to agreed behaviour.** These existing checks now test something different:", ...flagged.map(flaggedLine)]);
+  if (flagged.length) add(["> [!WARNING]", "> **Changes to agreed behaviour.** These existing checks now test something different:", ...(changesByFile ? flaggedByFile(flagged, pageAt) : flagged.map(flaggedLine))]);
 
   if (data.releaseNotes && data.releaseNotes.trim())
     add(releaseOnPage ? ["Release notes: on the proof page."] : ["## Release notes", ...releaseNotesLines(data.releaseNotes)]);
 
-  add([
-    page.url
-      ? `Proof page, with the walkthrough video and the evidence for each check: ${linkTarget(page.url)}`
-      : `Proof page: ${inlineCode(page.path)} in the notes folder (not published).`,
-  ]);
+  add([`Proof page${page.url ? ", with the walkthrough video and the evidence for each check" : ""}: ${pageAt}`]);
 
   const fu = data.followUps ?? [];
   if (fu.length)
@@ -280,7 +303,7 @@ export function renderPrBody(data, { page, libraryRequired = true }) {
   if (!fits()) opts.tight = true;
   // Folding one passing line into one line saves nothing: start at 2.
   for (let k = 2; !fits() && k <= passing; k++) opts.collapse = k;
-  for (const step of ["topRisks", "followUpCount", "compactSummary", "releaseOnPage"]) if (!fits()) opts[step] = true;
+  for (const step of ["topRisks", "followUpCount", "compactSummary", "releaseOnPage", "changesByFile"]) if (!fits()) opts[step] = true;
   const lines = layout(data, page, libraryRequired, opts);
   return { lines, text: `${lines.join("\n")}\n`, over: lines.length > MAX_LINES, applied: opts };
 }

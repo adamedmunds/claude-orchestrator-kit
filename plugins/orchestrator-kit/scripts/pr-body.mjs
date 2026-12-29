@@ -75,7 +75,7 @@ else {
 const { text, lines, over } = renderPrBody(data, { page, libraryRequired: needsLibraryAt(path.dirname(evidenceFile)) });
 if (over)
   console.error(
-    `warning: the PR body is ${lines.length} lines, over ${MAX_LINES}. Its failing checks, owner checks, changes to agreed behaviour and not-ready list alone need that many, and none of them is dropped.`,
+    `warning: the PR body is ${lines.length} lines, over ${MAX_LINES}. Its failing checks, owner checks, changes to agreed behaviour (one line for each file, and for each change with no reason) and not-ready list alone need that many, and none of them is dropped.`,
   );
 
 if (!opts.out) process.stdout.write(text);
